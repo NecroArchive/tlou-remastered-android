@@ -104,6 +104,7 @@ final class TlouDevicePolicy {
      */
     static String configureA6xxCompatibility(Map<String,String> env, String renderer) {
         if(!isAdreno6xx(renderer))return "unchanged";
+        env.put("TLOU_A6XX_EOP_COMPACT","1");
         env.put("GOW3_ARENA_PAGE_MB","512");
         env.put("GOW3_RESIDENCY_CHUNKS","0");
         return "a6xx-crash-compat";
@@ -125,6 +126,7 @@ final class TlouDevicePolicy {
         env.put("GOW3_RESIDENCY_CHUNKS","0");
         env.put("GOW3_GC_HEADROOM_MB","384");
         env.put("GOW3_GC_LOW_RAM_EARLY","1");
+        if(isAdreno6xx(renderer))env.put("TLOU_A6XX_GC_WALL_AGE","1");
         env.put("GOW3_ARENA_RECLAIM_AGE_S","12");
         env.put("GOW3_STAGING_IDLE_FRAMES","90");
         env.put("GOW3_STAGING_IDLE_LIMIT_MB","32");

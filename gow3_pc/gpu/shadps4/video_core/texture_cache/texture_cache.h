@@ -567,6 +567,14 @@ private:
     u64 pressure_gc_samplers = 0;
     u64 critical_gc_samplers = 0;
     u64 gc_tick = 0;
+    // Separate submission memoization from the low-RAM image LRU clock.
+    u64 image_lru_tick = 0;
+    const bool image_wall_age = [] {
+        const char* env = std::getenv("TLOU_A6XX_GC_WALL_AGE");
+        return env && env[0] == '1';
+    }();
+    const std::chrono::steady_clock::time_point image_lru_epoch =
+        std::chrono::steady_clock::now();
     Common::LeastRecentlyUsedCache<ImageId, u64> lru_cache;
     Common::LeastRecentlyUsedCache<u64, u64> sampler_lru_cache;
     const bool readback_linear_images;

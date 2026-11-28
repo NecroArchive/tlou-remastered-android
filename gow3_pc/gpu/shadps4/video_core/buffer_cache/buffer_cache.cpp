@@ -3175,8 +3175,12 @@ bool BufferCache::DownloadRangesAsync(std::span<const std::pair<VAddr, u64>> ran
     // or adjacent ranges separately copies/protects identical guest bytes twice.
     // Do not merge across a producer fence, across arenas, or with normal
     // deferred readbacks. Preserve the exact union, guard and landing policy.
+    static const bool a6xx_compact = [] {
+        const char* env = std::getenv("TLOU_A6XX_EOP_COMPACT");
+        return env && env[0] == '1';
+    }();
     if (yield_to_cpu && (protect || never_protect) &&
-        instance.GetDriverID() == vk::DriverId::eQualcommProprietary &&
+        (instance.GetDriverID() == vk::DriverId::eQualcommProprietary || a6xx_compact) &&
         pending.size() > 1) {
         const size_t old_count = pending.size();
         const u64 old_bytes = total_size_bytes;
@@ -3221,7 +3225,7 @@ bool BufferCache::DownloadRangesAsync(std::span<const std::pair<VAddr, u64>> ran
         stats.bytes += old_bytes - total_size_bytes;
         if ((stats.calls & 255u) == 0 &&
             std::chrono::steady_clock::now() - report_time >= std::chrono::seconds(5)) {
-            std::printf("TLOU Qualcomm EOP compact: calls=%llu pieces=%llu->%llu staging-saved=%llu bytes\n",
+            std::printf("TLOU EOP compact: calls=%llu pieces=%llu->%llu staging-saved=%llu bytes\n",
                         (unsigned long long)stats.calls, (unsigned long long)stats.before,
                         (unsigned long long)stats.after, (unsigned long long)stats.bytes);
             std::fflush(stdout);
@@ -5134,8 +5138,10 @@ void BufferCache::CompleteReadbacks(bool wait, u64 wait_until, bool force_poll) 
         IndexReadbackWindows(readback, false);
         pending_readbacks.pop_front();
         for (auto& fn : landed) {
-            --deferred_signals;
+            // Publication includes the fence write, not just landing its
+            // data. Other threads must not observe zero pending early.
             fn();
+            --deferred_signals;
         }
     }
 }
@@ -5186,6 +5192,9 @@ bool BufferCache::DeferUntilLastReadback(std::function<void()> fn, VAddr label, 
             deferred_label_filter[LabelSlot(dword)].fetch_add(1, std::memory_order_acq_rel);
         }
         pending_readbacks.back().on_landed.emplace_back([this, label, label_bytes, fn = std::move(fn)] {
+            // Keep the label visible in the pending index until its guest
+            // value is published. Do not hold the index lock across fn().
+            fn();
             {
                 std::scoped_lock lock{deferred_mutex};
                 if (const auto it = deferred_labels.find(label); it != deferred_labels.end()) {
@@ -5198,7 +5207,6 @@ bool BufferCache::DeferUntilLastReadback(std::function<void()> fn, VAddr label, 
             for (VAddr dword = label; dword < label + label_bytes; dword += 4) {
                 deferred_label_filter[LabelSlot(dword)].fetch_sub(1, std::memory_order_acq_rel);
             }
-            fn();
         });
     } else {
         pending_readbacks.back().on_landed.emplace_back(std::move(fn));

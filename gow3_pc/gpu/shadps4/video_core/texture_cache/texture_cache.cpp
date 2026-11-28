@@ -1614,7 +1614,7 @@ void TextureCache::RegisterImage(ImageId image_id) {
     total_used_memory += Common::AlignUp(image.MemoryBytes(), 1024);
     Gow3Stats::image_bytes += Common::AlignUp(image.MemoryBytes(), 1024);
     ++Gow3Stats::images_live;
-    image.lru_id = lru_cache.Insert(image_id, gc_tick);
+    image.lru_id = lru_cache.Insert(image_id, image_wall_age ? image_lru_tick : gc_tick);
     image.lru_touched_tick = gc_tick;
 
     AliasState* state{};
@@ -1882,7 +1882,15 @@ void TextureCache::GarbageCollectImages() {
         ticks_to_destroy = a6xx_early_gc
             ? (aggresive ? 4 : pressured ? 12 : 16)
             : (aggresive ? 160 : pressured ? 80 : 16);
-        ticks_to_destroy = std::min(ticks_to_destroy, gc_tick);
+        if (image_wall_age && a6xx_early_gc) {
+            // 10 ms units: guest submissions are not display frames. Keep
+            // actively reused images for a bounded time, while retaining the
+            // emergency path under severe pressure and unchanged budget.
+            const bool severe = total_used_memory >= critical_gc_memory + 256_MB;
+            ticks_to_destroy = aggresive ? (severe ? 4 : 15) : pressured ? 35 : 50;
+        } else {
+            ticks_to_destroy = std::min(ticks_to_destroy, gc_tick);
+        }
         num_deletions = a6xx_early_gc
             ? (aggresive ? 96 : pressured ? 32 : 10)
             : (aggresive ? 40 : pressured ? 20 : 10);
@@ -1893,6 +1901,9 @@ void TextureCache::GarbageCollectImages() {
         }
         --num_deletions;
         auto& image = slot_images[image_id];
+        // Never evict an image touched in the current submission, even
+        // after a long CPU stall advances the wall-clock LRU.
+        if (image_wall_age && image.lru_touched_tick == gc_tick) return false;
         ResolveReadbacks(image.info.guest_address, image.info.guest_size, true,
                          ReadbackSource::CacheCleanup);
         const bool download = image.SafeToDownload();
@@ -1928,13 +1939,16 @@ void TextureCache::GarbageCollectImages() {
     };
 
     // Try to remove anything old enough and not high priority.
+    const u64 age_now = image_wall_age ? image_lru_tick : gc_tick;
     configure(false);
-    lru_cache.ForEachItemBelow(gc_tick - ticks_to_destroy, clean_up);
+    if (age_now >= ticks_to_destroy)
+        lru_cache.ForEachItemBelow(age_now - ticks_to_destroy, clean_up);
 
     if (total_used_memory >= critical_gc_memory) {
         // If we are still over the critical limit, run an aggressive GC
         configure(true);
-        lru_cache.ForEachItemBelow(gc_tick - ticks_to_destroy, clean_up);
+        if (age_now >= ticks_to_destroy)
+            lru_cache.ForEachItemBelow(age_now - ticks_to_destroy, clean_up);
     }
     // gow3: evictions under memory pressure, at most every 5 s (GOW3_FRAME_STATS or not).
     if (pressured || gc_downloads != 0) {
@@ -2015,6 +2029,10 @@ void TextureCache::GarbageCollectSamplers() {
 }
 
 void TextureCache::RunGarbageCollector() {
+    if (image_wall_age) {
+        image_lru_tick = static_cast<u64>(std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - image_lru_epoch).count()) / 10;
+    }
     SCOPE_EXIT {
         ++gc_tick;
     };
@@ -2028,7 +2046,7 @@ void TextureCache::TouchImage(const Image& image) {
         return;
     }
     image.lru_touched_tick = gc_tick;
-    lru_cache.Touch(image.lru_id, gc_tick);
+    lru_cache.Touch(image.lru_id, image_wall_age ? image_lru_tick : gc_tick);
 }
 
 void TextureCache::DeleteImage(ImageId image_id) {

@@ -586,6 +586,32 @@ def port(upstream: Path, out: Path) -> None:
                 "    TlouTraceFiberRun(s, fn, ret, true);\n"
                 "    --t->host_depth;\n",
                 "TLOU fiber run HLE return diagnostics")
+    # Failure-only readout of the exact scheduler wait records from the
+    # verified 1.11 deadlock trap. Never alter counters or bypass the watchdog.
+    trap_site = '    Fatal("guest trap (signal | trap number << 8 | si_code << 16 | error << 32, rip offset)", kind, s->rip - E.base);'
+    trap_snapshot = r'''
+    if (s->rip - E.base == 0xc88286 && (ReadGuest(E.base + 0xc88286) & 0xffffffffULL) == 0x41cd41cdULL) {
+        const uint64_t scheduler = ReadGuest(E.base + 0x1aa4780);
+        if (scheduler) {
+            const uint64_t jobs = ReadGuest(scheduler + 0x4ed8);
+            const uint64_t count = ReadGuest(scheduler + 0x4ee0);
+            std::fprintf(stderr, "TLOU deadlock snapshot: scheduler=%#llx jobs=%#llx count=%llu\n",
+                (unsigned long long)scheduler, (unsigned long long)jobs, (unsigned long long)count);
+            for (uint64_t i = 0; jobs && i < count && i < 16; ++i) {
+                const uint64_t record = jobs + i * 128;
+                const uint64_t barrier = ReadGuest(record + 0x18);
+                const uint64_t counter = barrier ? barrier : ReadGuest(record + 0x20);
+                const int32_t wanted = static_cast<int32_t>(ReadGuest(record + (barrier ? 0x28 : 0x30)));
+                std::fprintf(stderr, "TLOU deadlock wait: job=%llu counter=%#llx wanted=%d raw-qwords=",
+                    (unsigned long long)ReadGuest(record + 0x50), (unsigned long long)counter, wanted);
+                for (uint64_t offset = 0; counter && offset < 64; offset += 8)
+                    std::fprintf(stderr, "%016llx ", (unsigned long long)ReadGuest(counter + offset));
+                std::fprintf(stderr, "\n");
+            }
+        }
+    }
+'''
+    main = once(main, trap_site, trap_snapshot + trap_site, "1.11 failure-only job wait snapshot")
     (out / "guest_cpu_aot.cpp").write_text(main)
     print(f"TLOU AOT backend: upstream {UPSTREAM}, PS4 fiber ABI ported; source generated at {out}")
 

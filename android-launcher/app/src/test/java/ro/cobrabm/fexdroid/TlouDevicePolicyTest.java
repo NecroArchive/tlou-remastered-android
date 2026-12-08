@@ -73,7 +73,10 @@ public final class TlouDevicePolicyTest {
             ok("0".equals(e.get("GOW3_STAGING_LARGE_MB")), "large staging for "+gpu);
             ok("1".equals(e.get("GOW3_STAGING_PREWARM_BLOCKS")), "prewarm for "+gpu);
             ok("0".equals(e.get("GOW3_RESIDENCY_CHUNKS")), "speculative pools for "+gpu);
-            ok("384".equals(e.get("GOW3_GC_HEADROOM_MB")), "image GC for "+gpu);
+            ok("768".equals(e.get("GOW3_GC_HEADROOM_MB")), "image GC for "+gpu);
+            ok("128".equals(e.get("GOW3_RECORDER_FREE_LIMIT")), "recorder retention for "+gpu);
+            ok("16".equals(e.get("GOW3_DENSE_RECLAIM_BURST")), "dense retirement burst for "+gpu);
+            ok(TlouDevicePolicy.usePatchedJobSleep(gpu)==!TlouDevicePolicy.isAdreno6xx(gpu), "A6xx job policy for "+gpu);
             ok("1".equals(e.get("GOW3_GC_LOW_RAM_EARLY")), "early GC for "+gpu);
             ok("12".equals(e.get("GOW3_ARENA_RECLAIM_AGE_S")), "arena idle for "+gpu);
             ok("90".equals(e.get("GOW3_STAGING_IDLE_FRAMES")), "staging idle for "+gpu);

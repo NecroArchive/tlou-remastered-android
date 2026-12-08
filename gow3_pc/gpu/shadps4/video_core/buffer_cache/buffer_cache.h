@@ -270,10 +270,20 @@ public:
         for (const auto& [page, writes] : page_writes) {
             entries += writes.size();
         }
+        std::size_t live_arenas = 0;
+        u64 live_bytes = 0;
+        for (const auto& arena : arenas) {
+            if (arena.Handle()) {
+                ++live_arenas;
+                live_bytes += arena.SizeBytes();
+            }
+        }
         return std::format("{} page write records ({} entries), {} lazy pages, {} hot windows, {} "
-                           "arenas, {} pending readbacks, {} GPU-written ranges",
+                           "arenas, {} pending readbacks, {} GPU-written ranges; {} live arenas, "
+                           "{} MiB live arena address ranges",
                            page_writes.size(), entries, lazy_pages.size(), cpu_write_hot.size(),
-                           arenas.size(), pending_readbacks.size(), gpu_modified_ranges.Count());
+                           arenas.size(), pending_readbacks.size(), gpu_modified_ranges.Count(),
+                           live_arenas, live_bytes >> 20);
     }
     /// Labels NoteCpuWrite found inside a pending readback since the last call (statistics).
     static u32 TakeLabelsInReadbacks();

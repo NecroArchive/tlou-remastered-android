@@ -390,17 +390,23 @@ def prepare_native_animation_patch(boot: Path, self_digest: str,
         # Validating selected options here is useful, but NEVER bake those
         # optional options into the AOT image.
         module.selected_options(options, "01.11", self_digest)
-        baseline = {"job_sleep": True} if catalog_mode else options
+        baseline = {"job_sleep": options.get("job_sleep", True)} if catalog_mode else options
         groups = module.base_patches_for(baseline, "01.11")
         if not catalog_mode:
             groups.update(module.selected_options(options, "01.11", self_digest))
-        # Generic 1.11 AOT job-worker idle-loop optimization. This is not
-        # selected by GPU/SoC/device identity; keep the existing codegen and
-        # launch compatibility unchanged while expanding jump coverage.
+        # The launcher selects the worker policy. Keep the native baseline
+        # and runtime patches in agreement; never disable the job watchdog.
         if options.get("job_sleep", True):
             groups["native-job-idle-backoff"] = [
                 (0xC87D71, "483de8030000", "483d80000000"),
             ]
+        else:
+            # Verify every restored instruction against the known SELF profile.
+            # Guard-only spans leave the original bytes unchanged.
+            groups["original-job-wake-guards"] = [
+                (addr, original, None)
+                for addr, original, _ in module.BASE_PATCHES_111["job-sleep"]
+            ] + [(0xC87D71, "483de8030000", None)]
         if "invalid-animation-output-pointer" not in groups:
             raise ValueError("Required native animation guard was disabled")
     cave = groups["invalid-animation-output-pointer"]

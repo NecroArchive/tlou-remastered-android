@@ -135,6 +135,16 @@ final class RuntimeAot {
         return true;
     }
 
+    static boolean hasMatching111JobPolicy(JSONObject source, boolean patched) {
+        JSONArray patches=source.optJSONArray("native_patches");
+        if(patches==null)return false;
+        java.util.Set<String> names=new java.util.HashSet<>();
+        for(int i=0;i<patches.length();i++)names.add(patches.optString(i));
+        return names.contains("job-sleep")==patched &&
+            names.contains("native-job-idle-backoff")==patched &&
+            names.contains("original-job-wake-guards")==!patched;
+    }
+
     static String missingCheatVariants(JSONObject source, JSONObject selected) {
         java.util.Set<String> groups=new java.util.HashSet<>();
         JSONObject catalog=source.optJSONObject("variant_catalog");
@@ -282,6 +292,7 @@ final class RuntimeAot {
                 ("1.00".equals(profile)||"1.11".equals(profile)) &&
                 hasCompleteVariantCatalog(report) &&
                 (!"1.00".equals(profile) || hasVerified100MidCall(report)) &&
+                (!"1.11".equals(profile) || hasMatching111JobPolicy(report,PortSettings.patchedJobSleep())) &&
                 meta.optInt("abi_version",-1)==2 &&
                 (meta.optLong("abi_flags",0)&6)==6 &&
                 TsoProfile.version(TsoProfile.RELAXED).equals(meta.optString("compiler_version")) &&
@@ -304,6 +315,8 @@ final class RuntimeAot {
         if(hasCompleteVariantCatalog(source)) {
             JSONObject selected=new JSONObject(new String(Files.readAllBytes(
                 PortSettings.patchOptions(context).toPath()),StandardCharsets.UTF_8));
+            if("1.11".equals(version) && !hasMatching111JobPolicy(source,selected.optBoolean("job_sleep",true)))
+                return "política de workers ARM64 mudou (recompile uma vez)";
             return missingCheatVariants(source,selected);
         }
         if("aarch64_generated_native_ready".equals(source.optString("status")))
@@ -376,12 +389,11 @@ final class RuntimeAot {
         String pendingPatches="";
         if("1.11".equals(source.optString("version"))) {
             JSONArray nativePatches=source.optJSONArray("native_patches");
-            boolean hasAnimationGuard=false,hasTimeout=false,hasIdleBackoff=false;
+            boolean hasAnimationGuard=false,hasTimeout=false;
             if(nativePatches!=null)for(int i=0;i<nativePatches.length();i++) {
                 String patch=nativePatches.optString(i);
                 if("invalid-animation-output-pointer".equals(patch))hasAnimationGuard=true;
                 if("frame-timeout".equals(patch))hasTimeout=true;
-                if("native-job-idle-backoff".equals(patch))hasIdleBackoff=true;
             }
             // One LLVM -O2 image contains ALL verified 1.11 patches as
             // bb-recomp function variants, not one static selected profile.
@@ -425,14 +437,14 @@ final class RuntimeAot {
                 builtVariants.optInt("variants_skipped",-1)!=0)
                 throw new java.io.IOException(
                     "Algumas variantes ARM64 não foram compiladas. Recompile a CPU.");
-            if(!hasAnimationGuard || !hasTimeout || !hasIdleBackoff)
+            if(!hasAnimationGuard || !hasTimeout)
                 throw new java.io.IOException(
                     "Faltam correções obrigatórias dos workers/animação no ARM64.");
             JSONObject actual=new JSONObject(new String(Files.readAllBytes(
                 PortSettings.patchOptions(context).toPath()),StandardCharsets.UTF_8));
             pendingPatches=missingCheatVariants(source,actual);
-            if(!actual.optBoolean("job_sleep",false))
-                throw new java.io.IOException("Política de workers incompatível.");
+            if(!hasMatching111JobPolicy(source,actual.optBoolean("job_sleep",true)))
+                throw new java.io.IOException("Política de workers ARM64 mudou. Recompile a CPU uma vez.");
             compiledResolution=actual.optString("resolution","original");
             if(!java.util.Arrays.asList("original","720","540","360").contains(compiledResolution))
                 throw new java.io.IOException("Resolução não disponível no catálogo ARM64.");

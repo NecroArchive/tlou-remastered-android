@@ -10,6 +10,17 @@ import java.util.Map;
 
 /** Log 32 launch profile. Experimental A/B switches are NOT user preferences. */
 final class PortSettings {
+    private static volatile String jobPolicyRenderer;
+    static boolean patchedJobSleep() {
+        String renderer=jobPolicyRenderer;
+        if(renderer==null) {
+            try {
+                renderer=BuiltinDrivers.renderer();
+                if(renderer!=null&&!renderer.isEmpty())jobPolicyRenderer=renderer;
+            } catch(RuntimeException unavailable) { renderer=null; }
+        }
+        return TlouDevicePolicy.usePatchedJobSleep(renderer);
+    }
     static final String[] EFFECTS={"ssao","motion_blur","depth_of_field","bloom","sunlight_shadows","subsurface","omni_light_shadows","spot_light_shadows","distant_geometry_lod","ssr"};
     static final String[] CHEATS={"cheat_ammo","cheat_flashlight"};
     static SharedPreferences prefs(Context context) {
@@ -63,9 +74,9 @@ final class PortSettings {
         // Never silently change the saved resolution.
         final String resolution=p.getString("resolution","original");
         options.put("resolution",resolution);
-        // Generic 1.11 job-worker wait patch: not a hardware-specific workaround.
-        // Preserve the existing CPU policy and FEX/AOT native wake behavior.
-        options.put("job_sleep",true);
+        // A6xx: use the original guest wake predicates and idle threshold.
+        // The AOT baseline must agree with these runtime-selected patches.
+        options.put("job_sleep",patchedJobSleep());
         for(String key:EFFECTS) options.put(key,p.getBoolean(key,false));
         for(String key:CHEATS) options.put(key,p.getBoolean(key,false));
         File file=new File(context.getFilesDir(),"patch-options.json");
@@ -240,7 +251,7 @@ final class PortSettings {
         result.append("; aot-split-prime=").append(env.getOrDefault("TLOU_AOT_SPLIT_PRIME","0"));
         result.append("; compute-exact-memo=").append(env.getOrDefault("GOW3_TLOU_COMPUTE_MEMO","0"));
         result.append("; host-copy-batching=").append(env.getOrDefault("GOW3_TLOU_HOST_COPY_BATCH","0"));
-        result.append("; guest-job-worker-wake=patched-sleep");
+        result.append("; guest-job-worker-wake=").append(patchedJobSleep()?"patched-sleep":"original");
         return result.toString();
     }
 

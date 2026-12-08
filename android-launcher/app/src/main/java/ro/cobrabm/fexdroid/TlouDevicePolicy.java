@@ -91,6 +91,12 @@ final class TlouDevicePolicy {
         return totalMemBytes >= 7L * GIB && totalMemBytes <= 9L * GIB;
     }
 
+    // Restore the game's verified original job-wake branches on A6xx.
+    // This is independent of RAM size and leaves newer GPUs unchanged.
+    static boolean usePatchedJobSleep(String renderer) {
+        return !isAdreno6xx(renderer);
+    }
+
     static boolean isAdreno6xx(String renderer) {
         String gpu=renderer==null?"":renderer.toLowerCase(Locale.ROOT);
         return gpu.matches(".*adreno[^0-9]*6[0-9]{2}([^0-9]|$).*");
@@ -124,7 +130,11 @@ final class TlouDevicePolicy {
         env.put("GOW3_STAGING_LARGE_MB","0");
         env.put("GOW3_STAGING_PREWARM_BLOCKS","1");
         env.put("GOW3_RESIDENCY_CHUNKS","0");
-        env.put("GOW3_GC_HEADROOM_MB","384");
+        env.put("GOW3_GC_HEADROOM_MB","768");
+        // Long A640 sessions retained 855-977 idle 128 KiB recorder chunks.
+        env.put("GOW3_RECORDER_FREE_LIMIT","128");
+        // Schedule more already-clean, timeline-safe dense BOs per sweep.
+        env.put("GOW3_DENSE_RECLAIM_BURST","16");
         env.put("GOW3_GC_LOW_RAM_EARLY","1");
         if(isAdreno6xx(renderer))env.put("TLOU_A6XX_GC_WALL_AGE","1");
         env.put("GOW3_ARENA_RECLAIM_AGE_S","12");

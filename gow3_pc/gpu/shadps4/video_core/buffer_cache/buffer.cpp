@@ -136,6 +136,19 @@ void UniqueBuffer::Create(vk::BufferCreateInfo& buffer_ci, MemoryType mem_type,
         VkBuffer unsafe_buffer{};
         VkResult result = vmaCreateBuffer(allocator, &buffer_ci_unsafe, &alloc_ci, &unsafe_buffer,
                                           &allocation, out_alloc_info);
+        if (result != VK_SUCCESS) {
+            std::fprintf(stderr, "Vulkan buffer allocation failed: bytes=%llu usage=%#x dedicated=%d memory_type=%d\n",
+                         static_cast<unsigned long long>(buffer_ci.size), u32(buffer_ci.usage),
+                         int(with_bda), static_cast<int>(mem_type));
+            VmaBudget budgets[VK_MAX_MEMORY_HEAPS]{};
+            vmaGetHeapBudgets(allocator, budgets);
+            for (u32 heap = 0; heap < VK_MAX_MEMORY_HEAPS; ++heap) {
+                if (!budgets[heap].budget && !budgets[heap].usage) continue;
+                std::fprintf(stderr, "VMA heap %u: usage=%llu MiB budget=%llu MiB\n", heap,
+                             static_cast<unsigned long long>(budgets[heap].usage >> 20),
+                             static_cast<unsigned long long>(budgets[heap].budget >> 20));
+            }
+        }
         ASSERT_MSG(result == VK_SUCCESS, "Failed allocating buffer with error {}",
                    vk::to_string(vk::Result{result}));
         buffer = vk::Buffer{unsafe_buffer};

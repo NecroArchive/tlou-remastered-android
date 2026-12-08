@@ -526,7 +526,18 @@ void Scheduler::RecorderThread(std::stop_token stoken) {
                 recorder_host_copy_groups.fetch_add(host_groups, std::memory_order_relaxed);
             }
             std::scoped_lock lk{recorder_mutex};
-            free_chunks.push_back(std::move(chunk));
+            static const size_t free_limit = [] {
+                const char* env = std::getenv("GOW3_RECORDER_FREE_LIMIT");
+                return env && env[0] ? std::clamp<size_t>(std::strtoull(env, nullptr, 10), 16, 1024)
+                                     : size_t(-1);
+            }();
+            if (free_chunks.size() < free_limit) {
+                free_chunks.push_back(std::move(chunk));
+            } else {
+                // Execute has finished; only unused CPU storage is released.
+                // Clear chunk before the loop's FIFO/idle decision.
+                chunk.reset();
+            }
             if (recorder_queue.empty()) {
                 recorder_busy = false;
                 recorder_idle_cv.notify_all();

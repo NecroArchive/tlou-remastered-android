@@ -6903,12 +6903,23 @@ void BufferCache::ReclaimArenaMemory() {
         if (Gow3Stats::arena_memory_bytes.load(std::memory_order_relaxed) <= dense_limit) {
             return;
         }
+        static const u32 dense_burst = [] {
+            const char* env = std::getenv("GOW3_DENSE_RECLAIM_BURST");
+            return env && env[0] ? std::clamp<u32>(std::strtoul(env, nullptr, 10), 4, 32) : 4u;
+        }();
+        const u64 live_bytes = Gow3Stats::arena_memory_bytes.load(std::memory_order_relaxed);
+        const u64 target = dense_limit - dense_limit / 8;
+        u64 pending_bytes = 0;
+        for (const auto& retired : retired_dense_arenas) {
+            pending_bytes += retired.buffer->SizeBytes();
+        }
         u64 reclaimed = 0;
         u32 evicted = 0;
         for (Buffer& arena : arenas) {
-            if (Gow3Stats::arena_memory_bytes.load(std::memory_order_relaxed) <=
-                    dense_limit - dense_limit / 8 ||
-                evicted >= 4) break;
+            // Pending retirement is not a real memory release yet. Count it
+            // only when selecting candidates so we do not evict extra BOs.
+            if (live_bytes <= target || pending_bytes + reclaimed >= live_bytes - target ||
+                evicted >= dense_burst) break;
             if (!arena.Handle()) continue;
             const VAddr begin = arena.CpuAddr();
             const u64 bytes = arena.SizeBytes();

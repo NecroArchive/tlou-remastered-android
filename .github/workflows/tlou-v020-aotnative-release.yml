@@ -1,5 +1,5 @@
 name: TLOU 0.2.1 AOTNative v2 APK (release source, original signer)
-# A6xx log 19: cache lifetime, same-fence readback compaction and deferred publication ordering. c9490a616e5dffa5b570be769d78a45345054476.
+# A6xx log 19: cache lifetime, same-fence readback compaction and deferred publication ordering. 2853475c069de6d2f001b77994ff8ea03e0d9505.
 on:
   push:
     branches: [experiment/tlou-local-aot-20261112]
@@ -32,7 +32,7 @@ jobs:
         run: |
           set -euo pipefail
           echo "V021_RELEASE_SOURCE_COMMIT=$(git rev-parse HEAD)"
-          test "$(git rev-parse HEAD)" = "c9490a616e5dffa5b570be769d78a45345054476"
+          test "$(git rev-parse HEAD)" = "2853475c069de6d2f001b77994ff8ea03e0d9505"
           grep -Fq 'TLOU readback wake:' gow3_pc/gpu/shadps4/video_core/amdgpu/liverpool.cpp
           grep -Fq 'env.put("GOW3_READBACK_WAKE","1")' android-launcher/app/src/main/java/ro/cobrabm/fexdroid/PortSettings.java
           grep -Fq 'TLOU recorder wait site (5 s):' gow3_pc/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp
@@ -56,24 +56,6 @@ jobs:
           grep -Fq 'tlou-aot-native-launcher' android-launcher/app/src/main/java/ro/cobrabm/fexdroid/GameActivity.java
           ! grep -Fq 'FEX_APP_CONFIG_LOCATION' android-launcher/app/src/main/java/ro/cobrabm/fexdroid/GameActivity.java
           grep -Fq 'TLOU_CPU_BACKEND' android/bionic/build_runtime.sh
-      - name: Restore exact EXISTING AOTNative v2 private signing identity
-        uses: actions/cache/restore@v4
-        with:
-          path: ~/.android/debug.keystore
-          key: tlou-aotnative-development-signing-v1
-          restore-keys: |
-            tlou-aotnative-v2-signer-backup-20261118-a
-            tlou-aotnative-v2-signer-backup-20261118-b
-          fail-on-cache-miss: true
-      - name: Certify signer; never auto-create a debug key
-        run: |
-          set -euo pipefail
-          test -s "$HOME/.android/debug.keystore"
-          cert=$(keytool -exportcert -alias androiddebugkey -keystore "$HOME/.android/debug.keystore" -storepass android 2>/dev/null | sha256sum | cut -d ' ' -f1)
-          test "$cert" = "adbdd4efd7cb981ce6a30303de83b635800b0960c68276d9247962918cc7328c" || {
-            echo "::error::AOTNative v2 signer mismatch; no new identity may be shipped"; exit 8;
-          }
-          echo "Original AOTNative v2 signer verified; private key stays inside GitHub Actions caches"
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -216,6 +198,87 @@ jobs:
           python3 android/bionic/verify_bionic.py --ndk "$TLOU_NDK" --root out/android-bionic
           cmp out/android-bionic/lib/libgow3cpu.so out/android-bionic/aot-backend/libgow3cpu.so
           gradle -p android-launcher :app:testDebugUnitTest :app:lintVitalRelease --no-daemon --max-workers=2
+      # Preserve the completed and verified native payload even if a signing
+      # cache has expired. Never publish an APK with a replacement signer.
+      - name: Remove only the ephemeral runner's generated debug key
+        run: rm -f "$HOME/.android/debug.keystore"
+      - name: Restore exact EXISTING AOTNative v2 private signing identity
+        id: signer_cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: tlou-aotnative-development-signing-v1
+          restore-keys: |
+            tlou-aotnative-v2-signer-backup-20261118-a
+            tlou-aotnative-v2-signer-backup-20261118-b
+          fail-on-cache-miss: false
+      - name: Retrieve existing encrypted signer backup only on cache miss
+        if: steps.signer_cache.outputs.cache-hit != 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: .github/key-backups/tlou-aotnative-v2-signer.box
+          sparse-checkout-cone-mode: false
+          path: signer-recovery-backup
+          persist-credentials: false
+      - name: Recover original signer from encrypted backup if available
+        env:
+          TLOU_AOTNATIVE_RECOVERY_KEY_HEX: ${{ secrets.TLOU_AOTNATIVE_RECOVERY_KEY_HEX }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          target="$HOME/.android/debug.keystore"
+          if test -s "$target"; then
+            echo 'Existing signing cache restored; no recovery required.'
+            exit 0
+          fi
+          if test -z "${TLOU_AOTNATIVE_RECOVERY_KEY_HEX:-}"; then
+            echo "::error::Original signing cache missing. Add the original external X25519 recovery key as the TLOU_AOTNATIVE_RECOVERY_KEY_HEX Actions secret. Native build results have already been cached; no APK will be signed with a replacement key."
+            exit 8
+          fi
+          python3 -m pip install 'cryptography>=43,<47'
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+          from cryptography.hazmat.primitives import hashes
+          from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+          try:
+              private = X25519PrivateKey.from_private_bytes(bytes.fromhex(os.environ["TLOU_AOTNATIVE_RECOVERY_KEY_HEX"].strip()))
+              expected_public = bytes.fromhex("824996ca60658d422517bfed852053e89838e43abb81a5c9ba82b3d5f750446e")
+              if private.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw) != expected_public:
+                  raise ValueError("Wrong recovery key")
+              blob = Path("signer-recovery-backup/.github/key-backups/tlou-aotnative-v2-signer.box").read_bytes()
+              magic = b"TLOU-AOTNATIVE2-KEYBOX-20261118-v1\n"
+              if not blob.startswith(magic) or len(blob) < len(magic)+32+12+16:
+                  raise ValueError("Invalid backup")
+              pos = len(magic)
+              shared = private.exchange(X25519PublicKey.from_public_bytes(blob[pos:pos+32]))
+              key = HKDF(algorithm=hashes.SHA256(), length=32, salt=None,
+                         info=b"tlou-aotnative-v2-signer-recovery-v1").derive(shared)
+              plaintext = AESGCM(key).decrypt(blob[pos+32:pos+44], blob[pos+44:], magic)
+              if len(plaintext) <= 1024:
+                  raise ValueError("Invalid keystore")
+              target = Path.home() / ".android" / "debug.keystore"
+              target.parent.mkdir(parents=True, exist_ok=True)
+              fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+              with os.fdopen(fd, "wb") as file:
+                  file.write(plaintext)
+          except Exception:
+              raise SystemExit("Original signer recovery failed; verify the external recovery key and encrypted backup.")
+          print("Encrypted original keystore recovered; certificate validation follows.")
+          PY
+      - name: Certify signer; never auto-create a debug key
+        run: |
+          set -euo pipefail
+          test -s "$HOME/.android/debug.keystore"
+          cert=$(keytool -exportcert -alias androiddebugkey -keystore "$HOME/.android/debug.keystore" -storepass android 2>/dev/null | sha256sum | cut -d ' ' -f1)
+          test "$cert" = "adbdd4efd7cb981ce6a30303de83b635800b0960c68276d9247962918cc7328c" || {
+            echo "::error::AOTNative v2 signer mismatch; no new identity may be shipped"; exit 8;
+          }
+          echo "Original AOTNative v2 signer verified."
       - name: Package 0.2.1 with AOTNative v2 package and ORIGINAL debug signing certificate
         shell: bash -el {0}
         run: bash android/bionic/package_aotnative_v020.sh

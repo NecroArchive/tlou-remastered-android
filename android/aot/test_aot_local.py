@@ -280,6 +280,36 @@ class TestBridge(unittest.TestCase):
                         applied.seek(start+addr)
                         self.assertEqual(applied.read(len(bytes.fromhex(new))),
                                          bytes.fromhex(new),name+" "+hex(addr))
+            # A6xx uses the original wake branches and idle threshold.
+            # The original byte guards must pass, and neither job patch may
+            # be baked into the catalog baseline. Visual patches are still
+            # independent variants, not hardcoded native bytes.
+            original_policy = dict(options, job_sleep=False)
+            restored = folder / "original-wake-111.bin"
+            selected_original = mod.prepare_native_animation_patch(
+                boot,mod.TLOU_111_SWITCH_SHA256,restored,
+                original_policy,catalog_mode=True)
+            self.assertIn("original-job-wake-guards",selected_original)
+            self.assertIn("invalid-animation-output-pointer",selected_original)
+            self.assertIn("frame-timeout",selected_original)
+            self.assertNotIn("job-sleep",selected_original)
+            self.assertNotIn("native-job-idle-backoff",selected_original)
+            self.assertNotIn("resolution-720",selected_original)
+            self.assertNotIn("disable-ssao",selected_original)
+            with restored.open("rb") as image:
+                for address, original, _ in profile.BASE_PATCHES_111["job-sleep"] + groups["native-job-idle-backoff"]:
+                    image.seek(start+address)
+                    self.assertEqual(image.read(len(bytes.fromhex(original))),bytes.fromhex(original))
+            with boot.open("r+b") as io:
+                io.seek(start+0xC87D71)
+                io.write(b"\\xcc")
+            with self.assertRaisesRegex(ValueError,"original-job-wake-guards"):
+                mod.prepare_native_animation_patch(
+                    boot,mod.TLOU_111_SWITCH_SHA256,restored,
+                    original_policy,catalog_mode=True)
+            with boot.open("r+b") as io:
+                io.seek(start+0xC87D71)
+                io.write(bytes.fromhex("483de8030000"))
             # Any invalid original instruction in ANY selected group must
             # reject the whole compilation, not silently omit one patch.
             with boot.open("r+b") as io:

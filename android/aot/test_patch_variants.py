@@ -152,7 +152,9 @@ class AllPatchVariants(unittest.TestCase):
         # to --variants; neither +720 nor +omni may be hardcoded at build time.
         code=(ROOT/"aot_local.py").read_text()
         self.assertIn("catalog_mode = version == \"1.11\" and native_options is not None",code)
-        self.assertIn("baseline = {\"job_sleep\": True} if catalog_mode else options",code)
+        # Only the device-selected job policy is baked into the baseline.
+        # Resolution and visual options must remain independent of it.
+        self.assertIn('baseline = {"job_sleep": options.get("job_sleep", True)} if catalog_mode else options',code)
         self.assertIn('command += ["--variants", variant_info["catalog"]]',code)
         self.assertNotIn('AOT_111_PERFORMANCE_FLAGS = ("-O2", "--no-dirty-check")',code)
         self.assertIn('AOT_111_PERFORMANCE_FLAGS = ("-O2",)',code)

@@ -18,9 +18,13 @@ class PocoF5WorkerPolicyTest(unittest.TestCase):
     def test_launcher_selects_sleep_without_silently_excluding_f5(self):
         java = (ROOT / "android-launcher/app/src/main/java/ro/cobrabm/fexdroid/"
                 "PortSettings.java").read_text(encoding="utf-8")
-        self.assertIn('options.put("job_sleep",true);', java)
+        policy = (ROOT / "android-launcher/app/src/main/java/ro/cobrabm/fexdroid/"
+                  "TlouDevicePolicy.java").read_text(encoding="utf-8")
+        self.assertIn('options.put("job_sleep",patchedJobSleep());', java)
+        self.assertIn("return TlouDevicePolicy.usePatchedJobSleep(renderer);", java)
+        self.assertIn("return !isAdreno6xx(renderer);", policy)
         self.assertNotIn("conservativeJobWorkers()", java)
-        self.assertIn("; guest-job-worker-wake=patched-sleep", java)
+        self.assertIn('append(patchedJobSleep()?"patched-sleep":"original")', java)
         self.assertIn('env.put("TLOU_AUTO_SMALL_CS_READBACK","2")', java)
         self.assertIn('env.put("GOW3_EOP_READBACK","1")', java)
 

@@ -1767,7 +1767,8 @@ void TemporalUpscaler::RunUiOnly(VideoCore::ImageId color_id, VideoCore::ImageId
 // Timestamp the actual motion preparation and FidelityFX work, not CPU waits.
 // Do not enable the heavyweight per-draw profiler or wait on timestamp results.
 int TemporalUpscaler::BeginUnifiedTiming(vk::CommandBuffer cmd) {
-    if (!unified_fsr || (++unified_timer_attempts % 32) != 1) return -1;
+    if (!unified_fsr || Gow3Settings::Get().upscaler != Gow3Settings::UpscalerFsr3 ||
+        (++unified_timer_attempts % 32) != 1) return -1;
     const auto device = instance.GetDevice();
     if (!unified_timer_pool) {
         const auto physical = instance.GetPhysicalDevice();

@@ -23,7 +23,10 @@ void main() {
     ivec2 origin=ivec2(gl_WorkGroupID.xy)*8;
     int lane=int(gl_LocalInvocationIndex);
     ivec2 src=textureSize(displayFrame,0);
-    ivec2 q=clamp((2*p+1)*src/(2*size),ivec2(0),src-1);
+    // The direct VideoOut path normally has the exact render extent.
+    // Avoid two per-pixel integer divisions on that common path.
+    ivec2 q=all(equal(src,size)) ? clamp(p,ivec2(0),src-1)
+                               : clamp((2*p+1)*src/(2*size),ivec2(0),src-1);
     vec4 c=texelFetch(displayFrame,q,0);
     // VideoOut caches the packed pixels as A2B10G10R10, but presentation
     // interprets them as A2R10G10B10. Swap once, before luma and RGBA8 storage.

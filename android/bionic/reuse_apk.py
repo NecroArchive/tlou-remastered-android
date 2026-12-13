@@ -24,7 +24,7 @@ def unchanged():
     # reused, even when a commit changes only interface/translations.
     # Preserve the proven full-native release job, not the launcher-only path.
     gradle=(ROOT / "android-launcher/app/build.gradle").read_text()
-    if "versionName '0.2.1'" in gradle:
+    if "versionName '0.2.1'" in gradle or "versionName '0.3.0'" in gradle:
         return False
     paths = subprocess.check_output([
         "git", "diff", "--name-only", BASE, "HEAD", "--", "gow3_pc", "ci",

@@ -1453,13 +1453,13 @@ void TemporalUpscaler::TrackUnifiedDepth(VideoCore::ImageId id, bool depth_only)
 
 // VideoOut owns the completed frame even when compute/copy produced it.
 // Resolve once per flip, on the same scheduler, before presentation samples it.
-bool TemporalUpscaler::ResolveUnifiedScene(VideoCore::ImageId frame, Display& display, bool srgb) {
+bool TemporalUpscaler::ResolveUnifiedScene(VideoCore::ImageId frame, Display& display, bool srgb, bool sdr) {
     if (unified_srgb != srgb) reset = true;
     unified_srgb = srgb;
     const auto& c = texture_cache.GetImage(frame).info;
     const bool depth = camera_motion.CurrentDepthReady();
     const auto format = LdrFormat(c.pixel_format);
-    const bool supported = (format == vk::Format::eR8G8B8A8Unorm ||
+    const bool supported = sdr && (format == vk::Format::eR8G8B8A8Unorm ||
                             format == vk::Format::eA2B10G10R10UnormPack32) &&
         c.num_samples == 1 && c.size.width >= render_width && c.size.height >= render_height &&
         c.size.width * render_height == c.size.height * render_width;
@@ -1863,7 +1863,7 @@ void TemporalUpscaler::RunScaled() {
         failed = true;
         return;
     }
-    // The motion pass converts VideoOut to RGBA8 before FSR reads history.
+    // The motion pass converts VideoOut to linear FP16 before FSR reads history.
     // Keep the original packed format only on the sampled guest view.
     const auto input_format = LdrFormat(color.info.pixel_format);
     const auto fsr_format = unified_fsr ? vk::Format::eR16G16B16A16Sfloat : input_format;

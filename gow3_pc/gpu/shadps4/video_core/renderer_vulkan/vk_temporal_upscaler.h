@@ -124,7 +124,7 @@ public:
         vk::Format format;
         u32 width, height;
     };
-    bool ResolveUnifiedScene(VideoCore::ImageId frame, Display& display, bool srgb);
+    bool ResolveUnifiedScene(VideoCore::ImageId frame, Display& display, bool srgb, bool sdr);
     vk::ImageView UnifiedPresentView(vk::Format format);
     bool DisplayOverride(VAddr address, Display& display);
 

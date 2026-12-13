@@ -438,11 +438,10 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
             const auto pf = attribute.attrib.pixel_format;
             // PQ is not sRGB and needs a separate HDR integration. Do not feed
             // encoded HDR pixels to the SDR temporal context.
-            if (pf != PixelFormat::A2R10G10B10Bt2020Pq) {
-                const bool encoded = pf == PixelFormat::A2R10G10B10Srgb ||
-                    pf == PixelFormat::A8B8G8R8Srgb || pf == PixelFormat::A8R8G8B8Srgb;
-                upscaled = upscaler.ResolveUnifiedScene(image_id, display, encoded);
-            }
+            const bool encoded = pf == PixelFormat::A2R10G10B10Srgb ||
+                pf == PixelFormat::A8B8G8R8Srgb || pf == PixelFormat::A8R8G8B8Srgb;
+            upscaled = upscaler.ResolveUnifiedScene(image_id, display, encoded,
+                pf != PixelFormat::A2R10G10B10Bt2020Pq);
         }
     }
 

@@ -9,10 +9,11 @@ layout(binding=1,rg16f) uniform writeonly image2D motion;
 layout(binding=2,r8) uniform writeonly image2D reactive;
 layout(binding=3) uniform texture2D displayFrame;
 layout(binding=4) uniform texture2D previousFrame;
-layout(push_constant) uniform Params { uint flags; };
+layout(push_constant) uniform Params { uint flags; uint pad; vec2 jitterDelta; };
 shared float tile[64];
 shared float cost[9];
 shared ivec2 best;
+shared vec2 fraction;
 // The first two searches only visit odd coordinates in [-5,13].
 // The last search uses a 9x9 neighborhood around the even coarse winner.
 shared float previousLuma[100];
@@ -33,7 +34,7 @@ void main() {
     if ((flags & 2u) != 0u) c=c.bgra;
     bool resetHistory=(flags & 1u) != 0u;
     tile[lane]=luma(c.rgb);
-    if(lane==0) best=ivec2(0);
+    if(lane==0) { best=ivec2(0); fraction=vec2(0.0); }
     barrier();
     // Coarse-to-fine search. Penalize motion on flat tiles and static HUD.
     if(!resetHistory) {
@@ -74,6 +75,21 @@ void main() {
                 int winner=4;
                 for(int k=0;k<9;k++) if(cost[k]<cost[winner]) winner=k;
                 best+=ivec2(winner%3-1,winner/3-1)*stridePx;
+                // Fit an interior minimum along either axis of the final
+                // 3x3 search. No new texture reads, no extrapolation at edges.
+                if(stridePx==1) {
+                    float centerCost=cost[winner];
+                    if(winner%3==1) {
+                        float l=cost[winner-1], r=cost[winner+1];
+                        float curvature=l+r-2.0*centerCost;
+                        if(curvature>0.0001) fraction.x=clamp(0.5*(l-r)/curvature,-0.5,0.5);
+                    }
+                    if(winner/3==1) {
+                        float l=cost[winner-3], r=cost[winner+3];
+                        float curvature=l+r-2.0*centerCost;
+                        if(curvature>0.0001) fraction.y=clamp(0.5*(l-r)/curvature,-0.5,0.5);
+                    }
+                }
             }
             barrier();
         }
@@ -81,14 +97,18 @@ void main() {
     // All lanes must reach the barriers, including the last partial 540p tile.
     if(any(greaterThanEqual(p,size))) return;
     ivec2 delta=best;
+    vec2 vector=vec2(0.0);
     float mismatch=0.0;
     if(!resetHistory) {
         float still=abs(tile[lane]-luma(texelFetch(previousFrame,p,0).rgb));
         float moved=abs(tile[lane]-luma(texelFetch(previousFrame,clamp(p+delta,ivec2(0),size-1),0).rgb));
-        if(still<=moved+0.01) delta=ivec2(0);
+        // The SDK expects current-to-previous motion excluding projection jitter.
+        // Apply correction only where matching supports motion; static pixels
+        // keep zero vectors rather than inheriting neighboring motion.
+        if(still>moved+0.01) vector=vec2(delta)+fraction-jitterDelta;
         mismatch=smoothstep(0.04,0.24,min(still,moved));
     }
     imageStore(nextFrame,p,c);
-    imageStore(motion,p,vec4(vec2(delta),0,0));
+    imageStore(motion,p,vec4(vector,0,0));
     imageStore(reactive,p,vec4(mismatch));
 }

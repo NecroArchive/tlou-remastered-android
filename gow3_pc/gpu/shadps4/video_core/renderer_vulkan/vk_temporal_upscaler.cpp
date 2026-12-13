@@ -687,7 +687,7 @@ void TemporalUpscaler::CreatePipelines() {
         }));
         const vk::PushConstantRange push{.stageFlags = vk::ShaderStageFlagBits::eCompute,
                                          .offset = 0,
-                                         .size = sizeof(u32)};
+                                         .size = unified_fsr ? 16u : u32(sizeof(u32))};
         merge_pipeline_layout = Check(device.createPipelineLayoutUnique({
             .setLayoutCount = 1,
             .pSetLayouts = &*merge_desc_layout,
@@ -1465,6 +1465,8 @@ bool TemporalUpscaler::ResolveUnifiedScene(VideoCore::ImageId frame, Display& di
         ldr_target = frame;
         RunScaled();
     }
+    if (!depth) ++unified_skip_depth;
+    else if (!supported) ++unified_skip_format;
     const bool resolved = ui_phase;
     if (resolved) {
         display = {vk::Image(ui_image), ui_format, ui_width, ui_height};
@@ -1473,10 +1475,12 @@ bool TemporalUpscaler::ResolveUnifiedScene(VideoCore::ImageId frame, Display& di
     ++unified_frames;
     if (unified_frames == 1 || (resolved && unified_resolves == 1) || unified_frames % 300 == 0) {
         std::printf("TLOU FSR 3.1 VideoOut: dispatched=%u/%u active=%d depth=%d "
-                    "display=%ux%u format=%u supported=%d render=%ux%u output=%ux%u phase=%u\n",
+                    "display=%ux%u format=%u supported=%d render=%ux%u output=%ux%u phase=%u "
+                    "jitter=(%.3f,%.3f) history-resets=%u skip-depth=%u skip-format=%u\n",
                     unified_resolves, unified_frames, int(Active()), int(depth),
                     c.size.width, c.size.height, u32(c.pixel_format), int(supported), render_width,
-                    render_height, target_width, target_height, jitter_index);
+                    render_height, target_width, target_height, jitter_index,
+                    jitter[0], jitter[1], unified_history_resets, unified_skip_depth, unified_skip_format);
         std::fflush(stdout);
     }
     depth_prepass = false;
@@ -1932,7 +1936,16 @@ void TemporalUpscaler::RunScaled() {
         const bool packed = input_format == vk::Format::eA2B10G10R10UnormPack32;
         if (previous_input != input_format) reset = true;
         previous_input = input_format;
-        const u32 flags = (reset ? 1u : 0u) | (packed ? 2u : 0u);
+        struct MotionParams {
+            u32 flags, pad;
+            std::array<float,2> jitter_delta;
+        };
+        static_assert(sizeof(MotionParams)==16);
+        const MotionParams params{
+            (reset ? 1u : 0u) | (packed ? 2u : 0u), 0,
+            {unified_previous_jitter[0]-jitter[0], unified_previous_jitter[1]-jitter[1]}};
+        unified_previous_jitter = jitter;
+        if (reset) ++unified_history_resets;
         barrier(vk::Image(unified_history[slot]), aspect, vk::ImageLayout::eUndefined,
                 all, {}, general, compute, write);
         if (reset) {
@@ -1957,7 +1970,7 @@ void TemporalUpscaler::RunScaled() {
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, *unified_pipeline);
         cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *merge_pipeline_layout, 0, writes);
         cmdbuf.pushConstants(*merge_pipeline_layout, vk::ShaderStageFlagBits::eCompute,
-                            0, sizeof(flags), &flags);
+                            0, sizeof(params), &params);
         cmdbuf.dispatch((w + 7) / 8, (h + 7) / 8, 1);
         color_image = vk::Image(unified_history[slot]);
         source_width = w;

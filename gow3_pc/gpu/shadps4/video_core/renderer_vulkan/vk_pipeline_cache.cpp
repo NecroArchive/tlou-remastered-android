@@ -37,6 +37,7 @@
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/tlou_compute_cached_hit_gate.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
+#include "video_core/renderer_vulkan/tlou_fsr_native_shader_trace.h"
 
 extern thread_local bool gow3_assert_throws; // shim/common/assert.cpp
 
@@ -582,8 +583,9 @@ bool PipelineCache::QueueShader(Program& program, HwStage stage, SwStage l_stage
         DumpShader(spv, build->info.pgm_hash, build->info.hw_stage, build->permutation, "spv");
         auto patch = GetShaderPatch(build->info.pgm_hash, build->info.hw_stage,
                                     build->permutation, "spv");
-        build->module = CompileSPV(patch && EmulatorSettings.IsPatchShaders() ? *patch : spv,
-                                    instance.GetDevice());
+        const auto& effective_spv = patch && EmulatorSettings.IsPatchShaders() ? *patch : spv;
+        TlouNativeFsrTrace::Capture(build->info.pgm_hash, build->permutation, effective_spv);
+        build->module = CompileSPV(effective_spv, instance.GetDevice());
         build->binary = std::move(spv);
         build->ir.reset();
         compiler_pools.Recycle(std::move(build->pools));
@@ -1980,6 +1982,7 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
 
     auto patch = GetShaderPatch(info.pgm_hash, info.hw_stage, perm_idx, "spv");
     const bool is_patched = patch && EmulatorSettings.IsPatchShaders();
+    TlouNativeFsrTrace::Capture(info.pgm_hash, perm_idx, is_patched ? *patch : spv);
     if (is_patched) {
         LOG_INFO(Loader, "Loaded patch for {} shader {:#x}", info.hw_stage, info.pgm_hash);
         module = CompileSPV(*patch, instance.GetDevice());

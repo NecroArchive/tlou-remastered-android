@@ -49,6 +49,11 @@ final class RunLog {
         // Two small render graphs and at most two exact variants of each
         // native motion blur/possible combine shader. No image dumps.
         for(int i=1;i<=2;i++)paths.add("fsr-native-graph-"+i+".txt");
+        for(String hash:new String[]{"dbdfaf50","f5cc405e","e496ff45","440ca07c","01c6d4a7","15d34dcb"})
+            for(int i=0;i<2;i++) {
+                paths.add("fsr-native-stage-"+hash+"-"+i+".spv");
+                paths.add("fsr-native-stage-"+hash+"-"+i+".txt");
+            }
         for(String hash:new String[]{"dd3851a0","0eeec117","9a9cf8a9"})
             for(int i=0;i<2;i++) {
                 paths.add("fsr-native-cs-"+hash+"-"+i+".spv");

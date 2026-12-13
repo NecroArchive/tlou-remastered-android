@@ -12,6 +12,7 @@
 
 #include "core/memory.h"
 #include "video_core/renderer_vulkan/vk_common.h"
+#include "video_core/renderer_vulkan/tlou_fsr_native_shader_trace.h"
 #include "video_core/texture_cache/image_info.h"
 
 namespace Vulkan {
@@ -378,8 +379,11 @@ void FrameCapture::Buffer(u64 stage_hash, u32 slot, VAddr address, const void* d
         // constant buffers. Only the explicitly identified motion blur readers
         // get a small constant prefix for analyzing their vector convention.
         if (pending_buffers.size() >= 32) return;
-        if (stage_hash != 0xdd3851a0 && stage_hash != 0x0eeec117) return;
-        size = std::min<u64>(size, 128);
+        const bool producer = TlouNativeFsrTrace::IsInputStage(stage_hash);
+        if (!producer && stage_hash != 0xdd3851a0 && stage_hash != 0x0eeec117) return;
+        // Matrix/scale fields may be beyond the first 128 bytes. The six
+        // verified input stages get up to 1 KiB, within the existing cap.
+        size = std::min<u64>(size, producer ? 1024 : 128);
     }
     u64 bytes = std::min<u64>(size, 1024) & ~u64(3);
     std::string out = std::format("  buffer stage {:016x} slot {} at {:#x} size {}:", stage_hash,

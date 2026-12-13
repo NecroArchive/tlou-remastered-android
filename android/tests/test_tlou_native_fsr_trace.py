@@ -11,7 +11,7 @@ class NativeFsrTrace(unittest.TestCase):
         self.assertIn('unified_resolves == 120 || unified_resolves == 2000',s)
         self.assertIn('env.put("GOW3_CAPTURE_PASSES","512")',p)
         self.assertIn('entry.sampled.size() < 96',f)
-        self.assertIn('size = std::min<u64>(size, 128)',f)
+        self.assertIn('size = std::min<u64>(size, producer ? 1024 : 128)',f)
     def test_actual_shader_capture(self):
         c=(V/'vk_compute_pipeline.cpp').read_text()
         self.assertIn('LoadRecoverySpirv(device,module,hash,key,code,fresh)',c)

@@ -32,6 +32,7 @@
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
+#include "video_core/renderer_vulkan/tlou_fsr_native_shader_trace.h"
 #include "video_core/renderer_vulkan/vk_warmup_inbox.h"
 
 namespace Serialization {
@@ -1149,6 +1150,7 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) 
         return false;
     }
 
+    TlouNativeFsrTrace::Capture(program->info.pgm_hash, perm_idx, spv);
     // Permutation hash depends on shader variation index. To prevent collisions, we need insert it
     // at the exact position rather than append
 
@@ -1575,6 +1577,7 @@ void PipelineCache::ReadWarmEntry(BackgroundWarmup& warm, std::vector<u8>&& data
                     if (!spv.empty() && BinaryMatchesMeta(spv, binary_hash,
                                                           stage->program->info.pgm_hash,
                                                           stage->perm_idx)) {
+                        TlouNativeFsrTrace::Capture(stage->program->info.pgm_hash, stage->perm_idx, spv);
                         const auto module_started = std::chrono::steady_clock::now();
                         stage->module = CompileSPV(spv, stage->device);
                         module_time = ElapsedNs(module_started);

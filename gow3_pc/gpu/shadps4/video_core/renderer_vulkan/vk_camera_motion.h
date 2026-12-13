@@ -96,7 +96,7 @@ public:
     void OnConstants(const float* data);
 
     /// The G-buffer pass (5+ color targets): its depth is the scene depth.
-    [[nodiscard]] bool CurrentSceneReady() const;
+    [[nodiscard]] bool CurrentDepthReady() const;
     void OnGBufferPass(VideoCore::ImageId depth);
 
     /// The pass copying the finished frame (`frame`, the last target drawn) to the display: the

@@ -78,6 +78,7 @@ final class TlouDevicePolicy {
     static String configureFsrPresent(Map<String,String> env) {
         try {
             int w=Integer.parseInt(env.get("GOW3_SCREEN_W")),h=Integer.parseInt(env.get("GOW3_SCREEN_H"));
+            if("1280x720".equals(env.get("GOW3_OUTPUT_RES"))) return configureCompactPresent(env);
             if(w>=1920&&h>=1080) {
                 env.put("GOW3_SCREEN_W","1920");env.put("GOW3_SCREEN_H","1080");
                 return "fsr-1920x1080";

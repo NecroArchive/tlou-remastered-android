@@ -1298,7 +1298,11 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
     // gow3: the G-buffer pass (5+ color targets) holds the scene depth, and its constants the
     // main camera (shadow passes bind the same layout with the light's camera).
     gbuffer_draw = camera_motion->Enabled() && std::popcount(key.mrt_mask) >= 5 && db_desc.first;
-    if (gbuffer_draw) {
+    if (upscaler->UnifiedFsr()) {
+        if (db_desc.first && regs.depth_control.depth_write_enable) {
+            upscaler->TrackUnifiedDepth(db_desc.first, key.mrt_mask == 0);
+        }
+    } else if (gbuffer_draw) {
         camera_motion->OnGBufferPass(db_desc.first);
     } else if (camera_motion->VelocityMode() && db_desc.first && !camera_motion->Depth()) {
         // Without a G-buffer of 5 targets, the frame's first pass at the render size that is
@@ -2900,7 +2904,6 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     const auto& regs = Regs();
     const auto frame_start = [&] {
         scene_started = false;
-        upscaler->ResolveUnifiedScene();
         camera_motion->OnDisplayPass(cb_descs[0].first);
         if (upscaler->OnFrameStart()) {
             object_motion->InvalidateHistory();
@@ -2924,7 +2927,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     // Below the output size such frames start at the upscale instead
     // (TemporalUpscaler::OnComposite): its finished frame, the copy back and the HUD are
     // several draws into the display buffer.
-    if (camera_motion->Enabled() && !upscaler->CompositeFrames() && regs.color_buffers[0] &&
+    if (!upscaler->UnifiedFsr() && camera_motion->Enabled() && !upscaler->CompositeFrames() && regs.color_buffers[0] &&
         FrameCapture::IsDisplayBuffer(regs.color_buffers[0].Address()) &&
         (scene_started || regs.color_buffers[0].Address() != frame_display_address ||
          Gow3Toggle::Disabled(Gow3Toggle::OneFrameStart))) {

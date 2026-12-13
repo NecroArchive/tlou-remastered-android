@@ -64,15 +64,9 @@ final class PortSettings {
     static File patchOptions(Context context) throws Exception {
         SharedPreferences p=prefs(context);
         JSONObject options=new JSONObject();
-        // GPU-heavy proxy scaling kept the game native at 1080p and resolved
-        // intermediate targets repeatedly. Direct 01.00 executable scaling
-        // reduces ALL scene/post allocations; the existing Vulkan UI composer
-        // expands the completed LDR background before drawing the HUD at 1080p.
-        // "proxy" is the earlier fallback with separately allocated Vulkan
-        // targets. The user has tested the direct-performance method at 720p
-        // and original 1080p, NOT the proxy fallback in this build.
-        // Never silently change the saved resolution.
-        final String resolution=p.getString("resolution","original");
+        // The AOT variant and Vulkan must agree on the scene and HUD size.
+        // Keep the manual setting intact when a temporal preset overrides it.
+        final String resolution=effectiveResolution(p);
         options.put("resolution",resolution);
         // A6xx: use the original guest wake predicates and idle threshold.
         // The AOT baseline must agree with these runtime-selected patches.
@@ -82,6 +76,26 @@ final class PortSettings {
         File file=new File(context.getFilesDir(),"patch-options.json");
         Files.write(file.toPath(),options.toString().getBytes(StandardCharsets.UTF_8));
         return file;
+    }
+
+    static boolean fsr3(SharedPreferences p) {
+        return "fsr3".equals(upscaler(p));
+    }
+
+    static String output(SharedPreferences p) {
+        return "720".equals(p.getString("fsr3_output","1080"))?"720":"1080";
+    }
+
+    static String effectiveResolution(SharedPreferences p) {
+        if(!fsr3(p)) return p.getString("resolution","original");
+        boolean performance="performance".equals(p.getString("fsr3_preset","quality"));
+        // Only use resolutions already covered by both AOT variant catalogs.
+        if("720".equals(output(p))) return performance?"360":"540";
+        return performance?"540":"720";
+    }
+
+    static String fsrSummary(SharedPreferences p) {
+        return "FSR 3.1 · "+effectiveResolution(p)+"p → "+output(p)+"p";
     }
 
     static String upscaler(SharedPreferences p) {
@@ -96,22 +110,24 @@ final class PortSettings {
     static void environment(Context context,Map<String,String> env,String compiledAotResolution) {
         SharedPreferences p=prefs(context);
         String resolution=compiledAotResolution!=null?compiledAotResolution:
-                p.getString("resolution","original");
+                effectiveResolution(p);
         // The proven unified path is mandatory: no legacy proxy/composite mode.
         // Keep the original movie decoder, scale scene/HUD/aim as one domain.
         final String scaledPreset=resolution.equals("720")?"1":
             resolution.equals("540")?"3":resolution.equals("360")?"4":null;
         env.put("TLOU_EXPECT_SCENE_SIZE","1920x1080");
         String mode=upscaler(p);
-        boolean temporal="fsr3".equals(mode) && scaledPreset!=null;
+        boolean temporal="fsr3".equals(mode) && scaledPreset!=null
+                && resolution.equals(effectiveResolution(p));
         String spatial="fsr1".equals(mode)?"1":"0";
         env.put("GOW3_FSR1",spatial);
         env.put("GOW3_RCAS",spatial);
         env.put("GOW3_OBJECT_MOTION","0");
         env.put("GOW3_JITTER",temporal?"1":"0");
         env.put("GOW3_UPSCALER","off");
-        env.put("GOW3_OUTPUT_RES","1920x1080");
+        env.put("GOW3_OUTPUT_RES",temporal && "720".equals(output(p))?"1280x720":"1920x1080");
         env.remove("GOW3_RENDER_RES");
+        env.remove("GOW3_SCENE_SIZE");
         env.remove("GOW3_UPSCALE_PRESET");
         env.remove("TLOU_SPATIAL_SCENE");
         env.remove("TLOU_HOST_SCENE_MODE");
@@ -121,6 +137,7 @@ final class PortSettings {
             if(temporal) {
                 env.put("GOW3_UPSCALER","fsr3");
                 env.put("GOW3_RENDER_RES",actualSize);
+                env.put("GOW3_SCENE_SIZE",actualSize);
             }
             env.put("TLOU_UNIFIED_GUEST_UI","1");
             env.put("TLOU_EXPECT_SCENE_SIZE",actualSize);
@@ -237,7 +254,7 @@ final class PortSettings {
 
     static String experimentReport(Context context,Map<String,String> env) {
         StringBuilder result=new StringBuilder("TLOU launch settings: resolution=")
-            .append(prefs(context).getString("resolution","original"));
+            .append(effectiveResolution(prefs(context)));
         result.append("; renderer=Vulkan; CPU=native AOT ARM64");
         result.append("; shader-scan-diagnostic=").append(env.containsKey("TLOU_SHADER_SCAN_PROFILE")?"on":"off");
         result.append("; shader-scan-method=NEON");
@@ -255,6 +272,8 @@ final class PortSettings {
                       env.containsKey("TLOU_SPATIAL_SCENE")?"proxy-spatial-compat":"native");
         result.append("; spatial-fsr=").append("1".equals(env.get("GOW3_FSR1"))?"on":"off")
               .append("; requested-upscaler=").append(upscaler(prefs(context)))
+              .append("; fsr3-preset=").append(prefs(context).getString("fsr3_preset","quality"))
+              .append("; output=").append(env.get("GOW3_OUTPUT_RES"))
               .append("; temporal-fsr=").append(env.getOrDefault("GOW3_UPSCALER","off"));
         result.append("; frames-in-flight=").append(env.getOrDefault("GOW3_FRAMES_IN_FLIGHT","0"));
         result.append("; geometry-sync=full");
@@ -280,7 +299,7 @@ final class PortSettings {
         SharedPreferences p=prefs(context);
         String r=p.getString("resolution","original"), limit=fpsLimit(context);
         String res=r.equals("original")?"Original":r+"p";
-        return res+"  ·  "+(limit+" FPS")+"  ·  "+
+        return (fsr3(p)?fsrSummary(p):res)+"  ·  "+(limit+" FPS")+"  ·  "+
             ("120".equals(limit)?TlouLanguage.t(context,"VSync OFF (desbloqueio)"):
              p.getBoolean("vsync",true)?"VSync ON":"VSync OFF");
     }

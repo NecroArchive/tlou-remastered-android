@@ -1,0 +1,62 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// TLOU VideoOut: estimate previous-minus-current motion without assuming the
+// camera constant layout of another game. One workgroup per 8x8 render tile.
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+layout(local_size_x=8,local_size_y=8) in;
+layout(binding=0,rgba8) uniform writeonly image2D nextFrame;
+layout(binding=1,rg16f) uniform writeonly image2D motion;
+layout(binding=2,r8) uniform writeonly image2D reactive;
+layout(binding=3) uniform texture2D displayFrame;
+layout(binding=4) uniform texture2D previousFrame;
+layout(push_constant) uniform Params { uint resetHistory; };
+shared float tile[64];
+shared float cost[9];
+shared ivec2 best;
+float luma(vec3 c) { return dot(c,vec3(0.299,0.587,0.114)); }
+void main() {
+    ivec2 size=imageSize(nextFrame);
+    ivec2 p=ivec2(gl_GlobalInvocationID.xy);
+    ivec2 origin=ivec2(gl_WorkGroupID.xy)*8;
+    int lane=int(gl_LocalInvocationIndex);
+    ivec2 src=textureSize(displayFrame,0);
+    ivec2 q=clamp((2*p+1)*src/(2*size),ivec2(0),src-1);
+    vec4 c=texelFetch(displayFrame,q,0);
+    tile[lane]=luma(c.rgb);
+    if(lane==0) best=ivec2(0);
+    barrier();
+    // Coarse-to-fine search. Penalize motion on flat tiles and static HUD.
+    if(resetHistory==0u) {
+        for(int stridePx=4;stridePx>0;stridePx/=2) {
+            if(lane<9) {
+                ivec2 delta=best+ivec2(lane%3-1,lane/3-1)*stridePx;
+                float error=0.018*float(abs(delta.x)+abs(delta.y));
+                for(int y=1;y<8;y+=2) for(int x=1;x<8;x+=2) {
+                    ivec2 samplePos=clamp(origin+ivec2(x,y)+delta,ivec2(0),size-1);
+                    error+=abs(tile[y*8+x]-luma(texelFetch(previousFrame,samplePos,0).rgb));
+                }
+                cost[lane]=error;
+            }
+            barrier();
+            if(lane==0) {
+                int winner=4;
+                for(int k=0;k<9;k++) if(cost[k]<cost[winner]) winner=k;
+                best+=ivec2(winner%3-1,winner/3-1)*stridePx;
+            }
+            barrier();
+        }
+    }
+    // All lanes must reach the barriers, including the last partial 540p tile.
+    if(any(greaterThanEqual(p,size))) return;
+    ivec2 delta=best;
+    float mismatch=0.0;
+    if(resetHistory==0u) {
+        float still=abs(tile[lane]-luma(texelFetch(previousFrame,p,0).rgb));
+        float moved=abs(tile[lane]-luma(texelFetch(previousFrame,clamp(p+delta,ivec2(0),size-1),0).rgb));
+        if(still<=moved+0.01) delta=ivec2(0);
+        mismatch=smoothstep(0.04,0.24,min(still,moved));
+    }
+    imageStore(nextFrame,p,c);
+    imageStore(motion,p,vec4(vec2(delta),0,0));
+    imageStore(reactive,p,vec4(mismatch));
+}

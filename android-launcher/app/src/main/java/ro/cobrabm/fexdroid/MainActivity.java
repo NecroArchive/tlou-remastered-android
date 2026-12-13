@@ -132,7 +132,8 @@ public final class MainActivity extends Activity {
             public void onItemSelected(AdapterView<?> parent,View view,int index,long id){
                 if((Integer)spinner.getTag()==index)return;
                 spinner.setTag(index);prefs.edit().putString(key,values[index]).apply();
-                refresh();
+                if(key.equals("upscaler"))buildHome();
+                else refresh();
             }
         });parent.addView(spinner,new LinearLayout.LayoutParams(-1,dp(46)));
     }
@@ -264,7 +265,8 @@ public final class MainActivity extends Activity {
             add(game,"Sair do aplicativo",false,this::finishAffinity);
         } else if(currentTab.equals("patches")) {
             LinearLayout box=card(root,"PATCHES");
-            choice(box,"resolution","Resolução interna",
+            if(PortSettings.fsr3(prefs))box.addView(text(PortSettings.fsrSummary(prefs),14,ACCENT));
+            else choice(box,"resolution","Resolução interna",
                 new String[]{"Original (1080p)","1280 × 720","960 × 540","640 × 360"},
                 new String[]{"original","720","540","360"},"original");
             toggleSetting(box,"ssao","Desativar SSAO",true);
@@ -302,8 +304,14 @@ public final class MainActivity extends Activity {
                 new String[]{"30","60","120"},"60");
             toggleSetting(video,"vsync","VSync",true);
             choice(video,"upscaler","Reconstrução de imagem (experimental)",
-                new String[]{"Desativado","FSR 1 + RCAS","FSR 3.1 temporal (360p, 540p ou 720p → 1080p)"},
+                new String[]{"Desativado","FSR 1 + RCAS","FSR 3.1 temporal"},
                 new String[]{"off","fsr1","fsr3"},PortSettings.upscaler(prefs));
+            if(PortSettings.fsr3(prefs)) {
+                choice(video,"fsr3_preset","Preset do FSR 3.1",
+                    new String[]{"Qualidade","Desempenho"},new String[]{"quality","performance"},"quality");
+                choice(video,"fsr3_output","Resolução de saída",
+                    new String[]{"720p","1080p"},new String[]{"720","1080"},"1080");
+            }
             LinearLayout drivers=card(root,"DRIVER VULKAN");
             driverInfo=text("",12,MUTED);drivers.addView(driverInfo);
             add(drivers,"Selecionar driver Vulkan",false,this::selectDriver);

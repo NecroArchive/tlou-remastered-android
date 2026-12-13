@@ -121,6 +121,7 @@ final class PortMenu {
                 if((Integer)spinner.getTag()==index)return;
                 spinner.setTag(index);
                 prefs.edit().putString(key,values[index]).apply();actions.changed();
+                if(key.equals("upscaler")||key.startsWith("fsr3_"))render();
             }
         });
         content.addView(spinner,new LinearLayout.LayoutParams(-1,dp(48)));
@@ -197,7 +198,16 @@ final class PortMenu {
                 if(inGame) choice("game_orientation_v3","Orientação da tela",
                     new String[]{"Paisagem","Paisagem invertida","Automática (sensor)"},
                     new String[]{"landscape","reverse","sensor"},"landscape");
-                choice("resolution","Resolução interna",
+                choice("upscaler","Reconstrução de imagem (experimental)",
+                    new String[]{"Desativado","FSR 1 + RCAS","FSR 3.1 temporal"},
+                    new String[]{"off","fsr1","fsr3"},PortSettings.upscaler(prefs));
+                if(PortSettings.fsr3(prefs)) {
+                    choice("fsr3_preset","Preset do FSR 3.1",
+                        new String[]{"Qualidade","Desempenho"},new String[]{"quality","performance"},"quality");
+                    choice("fsr3_output","Resolução de saída",
+                        new String[]{"720p","1080p"},new String[]{"720","1080"},"1080");
+                    heading(PortSettings.fsrSummary(prefs)+(inGame?" · Próxima inicialização":""));
+                } else choice("resolution","Resolução interna",
                     new String[]{"Original (1080p)","1280 × 720","960 × 540","640 × 360"},
                     new String[]{"original","720","540","360"},"original");
                 choice("fps_limit","Limite de FPS",

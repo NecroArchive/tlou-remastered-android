@@ -429,8 +429,8 @@ void CameraMotion::OnGBufferPass(VideoCore::ImageId depth) {
     depth_uid = texture_cache.GetImage(depth).image_uid;
 }
 
-bool CameraMotion::CurrentSceneReady() const {
-    return frame_has_camera && Ready() && texture_cache.TryGetImage(depth_id, depth_uid);
+bool CameraMotion::CurrentDepthReady() const {
+    return depth_id && texture_cache.TryGetImage(depth_id, depth_uid);
 }
 
 void CameraMotion::OnDisplayPass(VideoCore::ImageId frame) {

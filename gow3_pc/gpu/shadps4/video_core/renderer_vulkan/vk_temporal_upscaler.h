@@ -67,7 +67,8 @@ public:
 
     /// Start of a frame in the command stream (display pass).
     bool OnFrameStart();
-    void ResolveUnifiedScene();
+    bool UnifiedFsr() const { return unified_fsr; }
+    void TrackUnifiedDepth(VideoCore::ImageId id, bool depth_only);
     bool RasterScaling() const;
     /// gow3: LOD bias for scene materials, log2(render / output) while a reduced scene is
     /// upscaled (0 at native size, for TAA and without an upscaler).
@@ -123,6 +124,7 @@ public:
         vk::Format format;
         u32 width, height;
     };
+    bool ResolveUnifiedScene(VideoCore::ImageId frame, Display& display);
     bool DisplayOverride(VAddr address, Display& display);
 
     /// gow3: a game drawn below the output size (velocity mode, GOW3_RENDER_RES smaller than
@@ -238,9 +240,12 @@ private:
     bool depth_blit = false;
     bool scaled_session = false;
     bool unified_fsr = false;
-    u64 unified_color_uid = 0;
-    bool unified_dispatched = false;
-    bool unified_wait_logged = false;
+    bool depth_prepass = false;
+    u32 unified_frames = 0;
+    u32 unified_resolves = 0;
+    std::array<VideoCore::UniqueImage, 2> unified_history;
+    std::array<vk::UniqueImageView, 2> unified_views;
+    u32 history_slot = 0;
     // TLOU Android: scaled host raster targets and native 1080p HUD, without
     // FSR/temporal reconstruction. The already existing RunUiOnly path uses
     // a linear Vulkan blit to combine the scene and UI.
@@ -301,6 +306,7 @@ private:
     vk::UniqueDescriptorSetLayout merge_desc_layout;
     vk::UniquePipelineLayout merge_pipeline_layout;
     vk::UniquePipeline merge_pipeline;
+    vk::UniquePipeline unified_pipeline;
     std::array<VideoCore::UniqueImage, 2> taa_history;
     std::array<vk::UniqueImageView, 2> taa_history_views;
     u32 taa_next = 0;

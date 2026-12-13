@@ -8,9 +8,12 @@ class Daedalus030(unittest.TestCase):
         self.assertIn("applicationId 'com.daedalus.tlou.remastered.daedalus'",b)
         self.assertIn("signingConfig null",b)
     def test_fsr_gated(self):
-        a=(J/'GameActivity.java').read_text()
+        a=(J/'PortSettings.java').read_text()
         p=(R/'gow3_pc/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.cpp').read_text()
         self.assertIn('getBoolean("fsr1",false)',a)
+        self.assertIn('boolean temporal="fsr3".equals(mode) && scaledPreset!=null;',a)
+        self.assertIn('env.put("GOW3_RENDER_RES",actualSize);',a)
+        self.assertIn('env.put("GOW3_UPSCALER","fsr3");',a)
         self.assertIn('if (fsr_available)',p)
         self.assertIn('eFragmentShader | vk::PipelineStageFlagBits2::eComputeShader',p)
     def test_driver_provenance(self):

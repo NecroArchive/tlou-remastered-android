@@ -96,6 +96,7 @@ public:
     void OnConstants(const float* data);
 
     /// The G-buffer pass (5+ color targets): its depth is the scene depth.
+    [[nodiscard]] bool CurrentSceneReady() const;
     void OnGBufferPass(VideoCore::ImageId depth);
 
     /// The pass copying the finished frame (`frame`, the last target drawn) to the display: the
@@ -124,6 +125,7 @@ private:
 
     ObjectMotion* object_motion = nullptr;
     Camera current, previous;
+    u64 depth_uid = 0;
     bool frame_has_camera = false;
     std::array<float, 2> jitter{}, previous_jitter{};
     std::array<u32, 2> render_size{};

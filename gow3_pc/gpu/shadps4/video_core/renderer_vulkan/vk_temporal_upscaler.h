@@ -67,6 +67,7 @@ public:
 
     /// Start of a frame in the command stream (display pass).
     bool OnFrameStart();
+    void ResolveUnifiedScene();
     bool RasterScaling() const;
     /// gow3: LOD bias for scene materials, log2(render / output) while a reduced scene is
     /// upscaled (0 at native size, for TAA and without an upscaler).
@@ -236,6 +237,10 @@ private:
     vk::UniqueImageView ui_depth_view;
     bool depth_blit = false;
     bool scaled_session = false;
+    bool unified_fsr = false;
+    u64 unified_color_uid = 0;
+    bool unified_dispatched = false;
+    bool unified_wait_logged = false;
     // TLOU Android: scaled host raster targets and native 1080p HUD, without
     // FSR/temporal reconstruction. The already existing RunUiOnly path uses
     // a linear Vulkan blit to combine the scene and UI.

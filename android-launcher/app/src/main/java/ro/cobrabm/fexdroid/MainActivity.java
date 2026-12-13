@@ -301,7 +301,9 @@ public final class MainActivity extends Activity {
                 new String[]{"30 FPS","60 FPS","120 FPS"},
                 new String[]{"30","60","120"},"60");
             toggleSetting(video,"vsync","VSync",true);
-            toggleSetting(video,"fsr1","FSR 1 + RCAS (experimental)",false);
+            choice(video,"upscaler","Reconstrução de imagem (experimental)",
+                new String[]{"Desativado","FSR 1 + RCAS","FSR 3.1 temporal (360p, 540p ou 720p → 1080p)"},
+                new String[]{"off","fsr1","fsr3"},PortSettings.upscaler(prefs));
             LinearLayout drivers=card(root,"DRIVER VULKAN");
             driverInfo=text("",12,MUTED);drivers.addView(driverInfo);
             add(drivers,"Selecionar driver Vulkan",false,this::selectDriver);

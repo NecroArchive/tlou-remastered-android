@@ -193,6 +193,8 @@ TemporalUpscaler::TemporalUpscaler(const Instance& instance_, Scheduler& schedul
     // Explicit resolution overrides retain the old compatibility path. Normal presets
     // keep guest allocations/UI native and change only host raster targets at frame boundaries.
     scaled_session = std::getenv("GOW3_RENDER_RES") && std::getenv("GOW3_RENDER_RES")[0];
+    unified_fsr = scaled_session && std::getenv("TLOU_UNIFIED_GUEST_UI") &&
+                  env && std::strcmp(env, "fsr3") == 0;
     // Independently select spatial-only scaling without activating a temporal
     // reconstruction provider. Retain guest camera/aim/UI coordinates at 1080p.
     const char* spatial_env = std::getenv("TLOU_SPATIAL_SCENE");
@@ -1375,6 +1377,17 @@ bool TemporalUpscaler::Scaled() const {
 }
 
 void TemporalUpscaler::OnColorTarget(VideoCore::ImageId color) {
+    if (unified_fsr) {
+        if (!Active()) return;
+        const auto& image = texture_cache.GetImage(color);
+        if (LdrFormat(image.info.pixel_format) == vk::Format::eR8G8B8A8Unorm &&
+            RenderTarget(image.info.size.width, image.info.size.height) &&
+            !FrameCapture::IsDisplayBuffer(image.info.guest_address)) {
+            ldr_target = color;
+            unified_color_uid = image.image_uid;
+        }
+        return;
+    }
     if (composite_frames) {
         // The copy of the finished frame (RGBA8 at the render size) that the composite
         // draw puts back into the display buffer; also in menus without a 3D scene.
@@ -1408,8 +1421,35 @@ void TemporalUpscaler::OnColorTarget(VideoCore::ImageId color) {
     }
 }
 
+// The Android guest draws its HUD into the low-resolution scene. Resolve the
+// finished frame before OnDisplayPass clears depth and OnFrameStart switches
+// the display draw to the reconstructed image. Never redirect a partial frame.
+void TemporalUpscaler::ResolveUnifiedScene() {
+    if (!unified_fsr || !Active()) return;
+    const auto* color = ldr_target ? texture_cache.TryGetImage(ldr_target, unified_color_uid) : nullptr;
+    const bool ready = camera_motion.CurrentSceneReady();
+    const auto size = camera_motion.RenderSize();
+    if (color && ready && size[0] == render_width && size[1] == render_height) {
+        RunScaled();
+        if (ui_phase) {
+            if (!unified_dispatched) {
+                std::printf("TLOU FSR 3.1 dispatched: %ux%u -> %ux%u\n",
+                            render_width, render_height, target_width, target_height);
+                unified_dispatched = true;
+            }
+            return;
+        }
+    }
+    if (!unified_wait_logged) {
+        std::printf("TLOU FSR 3.1 direct fallback: color=%d camera/depth=%d scene=%ux%u\n",
+                    int(color != nullptr), int(ready), size[0], size[1]);
+        unified_wait_logged = true;
+    }
+}
+
 void TemporalUpscaler::OnDraw(u64 vs_hash, VideoCore::ImageId color,
                               VideoCore::ImageId depth, bool native_viewport) {
+    if (unified_fsr) return;
     if (composite_frames) {
         return; // the UI starts at OnComposite, not at Bloodborne's Scaleform draws
     }
@@ -2264,15 +2304,18 @@ bool TemporalUpscaler::RedirectDepth(VideoCore::ImageId depth, Target& target) {
 bool TemporalUpscaler::RedirectSampled(VideoCore::ImageId image,
                                        const VideoCore::ImageViewInfo& info, vk::ImageView& view,
                                        vk::ImageLayout& layout) {
-    if (!display_redirect || image != ui_color) {
+    if (!display_redirect || image != ui_color ||
+        (unified_fsr && !texture_cache.TryGetImage(image, unified_color_uid))) {
         return false;
     }
     if (!ui_read_barrier) {
         ui_read_barrier = true;
         scheduler.EndRendering();
         const vk::ImageMemoryBarrier2 b{
-            .srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
-            .srcAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
+            .srcStageMask = unified_fsr ? vk::PipelineStageFlagBits2::eAllCommands
+                                       : vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+            .srcAccessMask = unified_fsr ? vk::AccessFlagBits2::eMemoryWrite
+                                        : vk::AccessFlagBits2::eColorAttachmentWrite,
             .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
             .dstAccessMask = vk::AccessFlagBits2::eShaderRead,
             .oldLayout = vk::ImageLayout::eGeneral,

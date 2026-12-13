@@ -84,6 +84,10 @@ final class PortSettings {
         return file;
     }
 
+    static String upscaler(SharedPreferences p) {
+        return p.getString("upscaler",p.getBoolean("fsr1",false)?"fsr1":"off");
+    }
+
     static void environment(Context context,Map<String,String> env) {
         environment(context,env,null);
     }
@@ -98,6 +102,13 @@ final class PortSettings {
         final String scaledPreset=resolution.equals("720")?"1":
             resolution.equals("540")?"3":resolution.equals("360")?"4":null;
         env.put("TLOU_EXPECT_SCENE_SIZE","1920x1080");
+        String mode=upscaler(p);
+        boolean temporal="fsr3".equals(mode) && scaledPreset!=null;
+        String spatial="fsr1".equals(mode)?"1":"0";
+        env.put("GOW3_FSR1",spatial);
+        env.put("GOW3_RCAS",spatial);
+        env.put("GOW3_OBJECT_MOTION","0");
+        env.put("GOW3_JITTER",temporal?"1":"0");
         env.put("GOW3_UPSCALER","off");
         env.put("GOW3_OUTPUT_RES","1920x1080");
         env.remove("GOW3_RENDER_RES");
@@ -107,6 +118,10 @@ final class PortSettings {
         if(scaledPreset!=null) {
             final String actualSize=resolution.equals("720")?"1280x720":
                 resolution.equals("540")?"960x540":"640x360";
+            if(temporal) {
+                env.put("GOW3_UPSCALER","fsr3");
+                env.put("GOW3_RENDER_RES",actualSize);
+            }
             env.put("TLOU_UNIFIED_GUEST_UI","1");
             env.put("TLOU_EXPECT_SCENE_SIZE",actualSize);
             env.put("TLOU_EXPECT_HOST_SCENE",actualSize);
@@ -238,7 +253,9 @@ final class PortSettings {
         result.append("; scene-composite=")
               .append(env.containsKey("TLOU_UNIFIED_GUEST_UI")?"unified-direct-no-ui-blit":
                       env.containsKey("TLOU_SPATIAL_SCENE")?"proxy-spatial-compat":"native");
-        result.append("; spatial-fsr=").append(prefs(context).getBoolean("fsr1",false)?"on":"off").append("; temporal-fsr=off");
+        result.append("; spatial-fsr=").append("1".equals(env.get("GOW3_FSR1"))?"on":"off")
+              .append("; requested-upscaler=").append(upscaler(prefs(context)))
+              .append("; temporal-fsr=").append(env.getOrDefault("GOW3_UPSCALER","off"));
         result.append("; frames-in-flight=").append(env.getOrDefault("GOW3_FRAMES_IN_FLIGHT","0"));
         result.append("; geometry-sync=full");
         result.append("; async-global-protect=").append(env.containsKey("GOW3_ASYNC_READBACK")?"on":"off");

@@ -591,6 +591,11 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
     vk::Extent2D image_size{};
     if (upscaled) {
         const auto device = instance.GetDevice();
+        // Packed VideoOut was converted and swizzled by tlou_motion.comp.
+        // Preserve the original sRGB decode in pp_settings below.
+        if (upscaler.UnifiedFsr() && view_info.format == vk::Format::eA2R10G10B10UnormPack32) {
+            view_info.format = display.format;
+        }
         image_view = Check(device.createImageView({
             .image = display.image,
             .viewType = vk::ImageViewType::e2D,

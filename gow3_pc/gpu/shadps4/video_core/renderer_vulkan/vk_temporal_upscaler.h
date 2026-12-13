@@ -246,6 +246,7 @@ private:
     std::array<VideoCore::UniqueImage, 2> unified_history;
     std::array<vk::UniqueImageView, 2> unified_views;
     u32 history_slot = 0;
+    vk::Format previous_input = vk::Format::eUndefined;
     // TLOU Android: scaled host raster targets and native 1080p HUD, without
     // FSR/temporal reconstruction. The already existing RunUiOnly path uses
     // a linear Vulkan blit to combine the scene and UI.

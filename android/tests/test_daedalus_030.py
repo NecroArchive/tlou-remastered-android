@@ -17,6 +17,20 @@ class Daedalus030(unittest.TestCase):
         self.assertIn('env.put("GOW3_UPSCALER","fsr3");',a)
         self.assertIn('if (fsr_available)',p)
         self.assertIn('eFragmentShader | vk::PipelineStageFlagBits2::eComputeShader',p)
+    def test_fsr_packed_videoout(self):
+        core=R/'gow3_pc/gpu/shadps4/video_core'
+        fsr=(core/'renderer_vulkan/vk_temporal_upscaler.cpp').read_text()
+        present=(core/'renderer_vulkan/vk_presenter.cpp').read_text()
+        shader=(core/'host_shaders/tlou_motion.comp').read_text()
+        # Android VideoOut format 64 must be sampled as packed pixels.
+        # The FSR dispatch and final presentation both consume RGBA8.
+        self.assertIn('format == vk::Format::eA2B10G10R10UnormPack32',fsr)
+        self.assertIn('fsr_format = unified_fsr ? vk::Format::eR8G8B8A8Unorm',fsr)
+        self.assertIn('info.color = Describe(color_image, fsr_format',fsr)
+        self.assertIn('EnsureUiResources(ow, oh, fsr_format',fsr)
+        self.assertLess(shader.index('c=c.bgra'),shader.index('tile[lane]=luma(c.rgb)'))
+        self.assertIn('view_info.format = display.format;',present)
+
     def test_driver_provenance(self):
         d=(J/'OnlineDrivers.java').read_text()
         self.assertIn('StevenMXZ/Adreno-Tools-Drivers/releases',d)

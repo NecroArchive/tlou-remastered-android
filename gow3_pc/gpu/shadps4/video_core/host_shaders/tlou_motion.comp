@@ -9,7 +9,7 @@ layout(binding=1,rg16f) uniform writeonly image2D motion;
 layout(binding=2,r8) uniform writeonly image2D reactive;
 layout(binding=3) uniform texture2D displayFrame;
 layout(binding=4) uniform texture2D previousFrame;
-layout(push_constant) uniform Params { uint resetHistory; };
+layout(push_constant) uniform Params { uint flags; };
 shared float tile[64];
 shared float cost[9];
 shared ivec2 best;
@@ -22,11 +22,15 @@ void main() {
     ivec2 src=textureSize(displayFrame,0);
     ivec2 q=clamp((2*p+1)*src/(2*size),ivec2(0),src-1);
     vec4 c=texelFetch(displayFrame,q,0);
+    // VideoOut caches the packed pixels as A2B10G10R10, but presentation
+    // interprets them as A2R10G10B10. Swap once, before luma and RGBA8 storage.
+    if ((flags & 2u) != 0u) c=c.bgra;
+    bool resetHistory=(flags & 1u) != 0u;
     tile[lane]=luma(c.rgb);
     if(lane==0) best=ivec2(0);
     barrier();
     // Coarse-to-fine search. Penalize motion on flat tiles and static HUD.
-    if(resetHistory==0u) {
+    if(!resetHistory) {
         for(int stridePx=4;stridePx>0;stridePx/=2) {
             if(lane<9) {
                 ivec2 delta=best+ivec2(lane%3-1,lane/3-1)*stridePx;
@@ -50,7 +54,7 @@ void main() {
     if(any(greaterThanEqual(p,size))) return;
     ivec2 delta=best;
     float mismatch=0.0;
-    if(resetHistory==0u) {
+    if(!resetHistory) {
         float still=abs(tile[lane]-luma(texelFetch(previousFrame,p,0).rgb));
         float moved=abs(tile[lane]-luma(texelFetch(previousFrame,clamp(p+delta,ivec2(0),size-1),0).rgb));
         if(still<=moved+0.01) delta=ivec2(0);

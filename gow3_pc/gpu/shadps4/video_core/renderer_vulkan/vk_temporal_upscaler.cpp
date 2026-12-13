@@ -1436,7 +1436,9 @@ void TemporalUpscaler::TrackUnifiedDepth(VideoCore::ImageId id, bool depth_only)
 bool TemporalUpscaler::ResolveUnifiedScene(VideoCore::ImageId frame, Display& display) {
     const auto& c = texture_cache.GetImage(frame).info;
     const bool depth = camera_motion.CurrentDepthReady();
-    const bool supported = LdrFormat(c.pixel_format) == vk::Format::eR8G8B8A8Unorm &&
+    const auto format = LdrFormat(c.pixel_format);
+    const bool supported = (format == vk::Format::eR8G8B8A8Unorm ||
+                            format == vk::Format::eA2B10G10R10UnormPack32) &&
         c.num_samples == 1 && c.size.width >= render_width && c.size.height >= render_height &&
         c.size.width * render_height == c.size.height * render_width;
     if (Active() && depth && supported) {
@@ -1451,9 +1453,9 @@ bool TemporalUpscaler::ResolveUnifiedScene(VideoCore::ImageId frame, Display& di
     ++unified_frames;
     if (unified_frames == 1 || (resolved && unified_resolves == 1) || unified_frames % 300 == 0) {
         std::printf("TLOU FSR 3.1 VideoOut: dispatched=%u/%u active=%d depth=%d "
-                    "display=%ux%u format=%u render=%ux%u output=%ux%u phase=%u\n",
+                    "display=%ux%u format=%u supported=%d render=%ux%u output=%ux%u phase=%u\n",
                     unified_resolves, unified_frames, int(Active()), int(depth),
-                    c.size.width, c.size.height, u32(c.pixel_format), render_width,
+                    c.size.width, c.size.height, u32(c.pixel_format), int(supported), render_width,
                     render_height, target_width, target_height, jitter_index);
         std::fflush(stdout);
     }
@@ -1766,7 +1768,11 @@ void TemporalUpscaler::RunScaled() {
         failed = true;
         return;
     }
-    EnsureUiResources(ow, oh, LdrFormat(color.info.pixel_format), depth.info.pixel_format);
+    // The motion pass converts VideoOut to RGBA8 before FSR reads history.
+    // Keep the original packed format only on the sampled guest view.
+    const auto input_format = LdrFormat(color.info.pixel_format);
+    const auto fsr_format = unified_fsr ? vk::Format::eR8G8B8A8Unorm : input_format;
+    EnsureUiResources(ow, oh, fsr_format, depth.info.pixel_format);
     if (!unified_fsr) PrepareUiDepth(camera_motion.Depth());
     const auto depth_format = depth.info.pixel_format;
     // Views kept across frames: FSR 4 registers images by view in a registry of eight.
@@ -1787,7 +1793,7 @@ void TemporalUpscaler::RunScaled() {
         source_height = h;
     } else {
         depth_view = CachedView(depth, depth_format, vk::ImageAspectFlagBits::eDepth);
-        color_view = CachedView(color, LdrFormat(color.info.pixel_format), vk::ImageAspectFlagBits::eColor);
+        color_view = CachedView(color, input_format, vk::ImageAspectFlagBits::eColor);
         runtime.Transit(&depth, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
                         vk::AccessFlagBits2::eShaderRead);
         runtime.Transit(&color, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
@@ -1833,7 +1839,10 @@ void TemporalUpscaler::RunScaled() {
         history_slot ^= 1;
         if (std::chrono::steady_clock::now() - last_frame > std::chrono::milliseconds(250))
             reset = true;
-        const u32 discard = reset ? 1u : 0u;
+        const bool packed = input_format == vk::Format::eA2B10G10R10UnormPack32;
+        if (previous_input != input_format) reset = true;
+        previous_input = input_format;
+        const u32 flags = (reset ? 1u : 0u) | (packed ? 2u : 0u);
         barrier(vk::Image(unified_history[slot]), aspect, vk::ImageLayout::eUndefined,
                 all, {}, general, compute, write);
         if (reset) {
@@ -1858,7 +1867,7 @@ void TemporalUpscaler::RunScaled() {
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, *unified_pipeline);
         cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *merge_pipeline_layout, 0, writes);
         cmdbuf.pushConstants(*merge_pipeline_layout, vk::ShaderStageFlagBits::eCompute,
-                            0, sizeof(discard), &discard);
+                            0, sizeof(flags), &flags);
         cmdbuf.dispatch((w + 7) / 8, (h + 7) / 8, 1);
         color_image = vk::Image(unified_history[slot]);
         source_width = w;
@@ -1988,7 +1997,7 @@ void TemporalUpscaler::RunScaled() {
     FfxVkPortableUpscaleDispatchInfo info{};
     info.structSize = sizeof(info);
     info.commandBuffer = cmdbuf;
-    info.color = Describe(color_image, LdrFormat(color.info.pixel_format), source_width, source_height,
+    info.color = Describe(color_image, fsr_format, source_width, source_height,
                           unified_fsr ? (vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eStorage)
                                       : color.usage_flags, vk::ImageAspectFlagBits::eColor,
                           FFX_VK_PORTABLE_RESOURCE_STATE_GENERIC_READ);

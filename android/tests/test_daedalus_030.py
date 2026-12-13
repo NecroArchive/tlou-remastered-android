@@ -1,0 +1,24 @@
+from pathlib import Path
+import unittest
+R=Path(__file__).resolve().parents[2]
+J=R/'android-launcher/app/src/main/java/ro/cobrabm/fexdroid'
+class Daedalus030(unittest.TestCase):
+    def test_new_package(self):
+        b=(R/'android-launcher/app/build.gradle').read_text()
+        self.assertIn("applicationId 'com.daedalus.tlou.remastered.daedalus'",b)
+        self.assertIn("signingConfig null",b)
+    def test_fsr_gated(self):
+        a=(J/'GameActivity.java').read_text()
+        p=(R/'gow3_pc/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.cpp').read_text()
+        self.assertIn('getBoolean("fsr1",false)',a)
+        self.assertIn('if (fsr_available)',p)
+        self.assertIn('eFragmentShader | vk::PipelineStageFlagBits2::eComputeShader',p)
+    def test_driver_provenance(self):
+        d=(J/'OnlineDrivers.java').read_text()
+        self.assertIn('StevenMXZ/Adreno-Tools-Drivers/releases',d)
+        self.assertIn('DriverArchive.install',d)
+        self.assertIn('Driver SHA-256 mismatch',d)
+    def test_signer(self):
+        w=(R/'.github/workflows/tlou-daedalus-030.yml').read_text()
+        self.assertIn('8bb0455f6225c63a259de25227f205b08b54c92d2ef3f04bb1e85b5f1ac85719',w)
+        self.assertNotIn('keytool -genkey',w)

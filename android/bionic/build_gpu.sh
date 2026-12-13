@@ -29,6 +29,7 @@ done
 # Let CMake discover include/vma as well as include; discard the old forced cache path.
 mkdir -p "$build/.cmake/api/v1/query"
 touch "$build/.cmake/api/v1/query/codemodel-v2"
+python3 android/bionic/fsr_dispatch.py "$prefix/share/vulkan/registry/vk.xml" "$build/fsr_dispatch.cpp"
 cmake -S gow3_pc/gpu -B "$build" -G Ninja \
     -DCMAKE_TOOLCHAIN_FILE="$ndk/build/cmake/android.toolchain.cmake" \
   -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM="android-$api" -DANDROID_STL=c++_shared \

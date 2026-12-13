@@ -32,6 +32,10 @@
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/texture_cache/texture_cache.h"
 
+#ifdef __ANDROID__
+extern "C" const char* TlouMissingFsrProc();
+#endif
+
 namespace Vulkan {
 
 namespace {
@@ -224,6 +228,17 @@ TemporalUpscaler::TemporalUpscaler(const Instance& instance_, Scheduler& schedul
         std::printf("Upscaler: shaderStorageImageWriteWithoutFormat unsupported, FSR 3 off\n");
         enabled = false;
     }
+#ifdef __ANDROID__
+    if (enabled && unified_fsr) {
+        if (const char* missing = TlouMissingFsrProc()) {
+            std::printf("TLOU FSR 3.1 disabled: selected Vulkan driver lacks %s\n", missing);
+            enabled = false;
+        } else {
+            std::printf("TLOU FSR 3.1: selected Vulkan dispatch verified\n");
+        }
+        std::fflush(stdout);
+    }
+#endif
     Gow3Settings::Get().temporal_aa_available = enabled && !spatial_session && trigger_hash != 0;
     // Games drawn below the output size (see OnComposite).
     if (const char* ps = std::getenv("GOW3_UI_COMPOSITE_PS")) {
@@ -490,9 +505,14 @@ bool TemporalUpscaler::EnsureResources(u32 w, u32 h, u32 ow, u32 oh, bool hdr) {
             PrintIssues("create info", issues);
             return false;
         }
-        if (ffxVkPortableUpscaleContextCreate(&device_info, &create_info, &context) !=
-            FFX_VK_PORTABLE_OK) {
-            std::printf("Upscaler: FSR 3 context creation failed\n");
+        if (unified_fsr) {
+            std::printf("TLOU FSR 3.1: creating context %ux%u -> %ux%u\n", w, h, ow, oh);
+            std::fflush(stdout);
+        }
+        const auto result = ffxVkPortableUpscaleContextCreate(&device_info, &create_info, &context);
+        if (result != FFX_VK_PORTABLE_OK) {
+            std::printf("Upscaler: FSR 3 context creation failed (%d)\n", int(result));
+            std::fflush(stdout);
             context = nullptr;
             return false;
         }

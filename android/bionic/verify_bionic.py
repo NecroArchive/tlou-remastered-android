@@ -42,11 +42,15 @@ def main():
             if '/system/bin/linker64' not in output(readelf, '-l', str(f)):
                 raise SystemExit(f'Not an Android executable: {f}')
         needed = set(re.findall(r'NEEDED.*?\[(.*?)\]', output(readelf, '-d', str(f))))
+        if f.name == 'libgow3gpu.so' and 'libvulkan.so' in needed:
+            raise SystemExit('GPU must use the selected Vulkan driver, not a second loader')
         if needed - allowed:
             raise SystemExit(f'{f}: disallowed NEEDED: {sorted(needed-allowed)}')
         missing = set()
         for line in output(nm, '-D', '--undefined-only', str(f)).splitlines():
             fields = line.split()
+            if f.name == 'libgow3gpu.so' and fields and re.match(r'vk[A-Z]', fields[-1]):
+                raise SystemExit(f'GPU bypasses the selected Vulkan driver: {fields[-1]}')
             if len(fields) >= 2 and fields[-2] == 'U':
                 symbol = fields[-1].split('@')[0]
                 if symbol not in providers:

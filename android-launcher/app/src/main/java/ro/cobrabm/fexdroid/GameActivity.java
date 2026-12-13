@@ -405,6 +405,11 @@ public final class GameActivity extends Activity {
             }
             String memoryProfile=TlouDevicePolicy.configureMemory(env,totalRam,memoryRenderer);
             String compatibilityProfile=TlouDevicePolicy.configureA6xxCompatibility(env,memoryRenderer);
+            if(TlouDevicePolicy.isEightGiBClass(totalRam) && TlouDevicePolicy.isAdreno6xx(memoryRenderer)) {
+                env.put("TLOU_VMA_BLOCK_MIB","64");
+                env.put("GOW3_GC_HEADROOM_MB","1024");
+                env.put("TLOU_NO_BACKGROUND_WARMUP","1");
+            }
             RunLog.write(this,"GPU memory policy="+memoryProfile+
                 " • A6xx crash compatibility="+compatibilityProfile+
                 " • physical="+(totalRam/(1024L*1024L))+" MiB"+
@@ -477,7 +482,7 @@ public final class GameActivity extends Activity {
             String cortexStatus=TlouDevicePolicy.configureCortexPerformance(env,eglRenderer);
             RunLog.write(this,"Cortex render performance="+cortexStatus);
             String compactStatus=fsr?TlouDevicePolicy.configureFsrPresent(env):TlouDevicePolicy.configureCompactPresent(env);
-            RunLog.write(this,"Android 720p Vulkan presentation="+compactStatus+
+            RunLog.write(this,"Android Vulkan presentation="+compactStatus+
                 " • output="+displayBefore+" -> "+
                 env.get("GOW3_SCREEN_W")+"x"+env.get("GOW3_SCREEN_H")+
                 " • SurfaceControl scales to physical screen");

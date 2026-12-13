@@ -1075,10 +1075,21 @@ void Instance::CreateAllocator() {
         .vkGetDeviceProcAddr = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr,
     };
 
+    // Prefer bounded suballocation blocks on memory-constrained Android devices.
+    // VMA may still allocate dedicated or larger blocks for real large resources.
+    VkDeviceSize preferred_block_size = 0;
+    if (const char* selected = std::getenv("TLOU_VMA_BLOCK_MIB")) {
+        char* end = nullptr;
+        const auto mib = std::strtoul(selected, &end, 10);
+        if (end != selected && *end == '\0' && (mib == 32 || mib == 64 || mib == 128))
+            preferred_block_size = static_cast<VkDeviceSize>(mib) << 20;
+    }
+    std::printf("TLOU VMA preferred block=%llu MiB\n", static_cast<unsigned long long>(preferred_block_size >> 20));
     const VmaAllocatorCreateInfo allocator_info = {
         .flags = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT,
         .physicalDevice = physical_device,
         .device = *device,
+        .preferredLargeHeapBlockSize = preferred_block_size,
         .pVulkanFunctions = &functions,
         .instance = *instance,
         .vulkanApiVersion = TargetVulkanApiVersion,

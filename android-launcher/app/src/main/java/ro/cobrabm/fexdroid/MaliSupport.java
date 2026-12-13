@@ -14,6 +14,7 @@ final class MaliSupport {
     }
     static void configure(Map<String,String> env) {
         env.put("TLOU_NO_BACKGROUND_WARMUP","1");
+        env.put("TLOU_VMA_BLOCK_MIB","128");
         env.put("GOW3_RESIDENCY_CHUNKS","0");
         env.put("PANVK_UPLOAD_CACHE","1");
         env.put("PANVK_TEXTURE_CACHE","1");

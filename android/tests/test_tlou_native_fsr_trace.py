@@ -17,7 +17,8 @@ class NativeFsrTrace(unittest.TestCase):
         self.assertIn('LoadRecoverySpirv(device,module,hash,key,code,fresh)',c)
         self.assertIn('slot<2',c)
         self.assertIn('hash != 0xdd3851a0 && hash != 0x0eeec117',c)
-        self.assertIn('desc.info.guest_address',(V/'vk_rasterizer.cpp').read_text())
+        self.assertIn('sharp.Address()),int(sharp.Valid())',(V/'vk_rasterizer.cpp').read_text())
+        self.assertIn('vk_binding+=count',(V/'vk_rasterizer.cpp').read_text())
     def test_export(self):
         r=(J/'RunLog.java').read_text()
         self.assertIn('fsr-native-graph-',r)

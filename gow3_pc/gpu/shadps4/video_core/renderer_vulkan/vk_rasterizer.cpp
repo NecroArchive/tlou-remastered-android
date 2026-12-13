@@ -3610,14 +3610,19 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
         const unsigned which = cs.pgm_hash==0xdd3851a0?0:cs.pgm_hash==0x0eeec117?1:2;
         if (trace && reports[which] < 3) {
             ++reports[which];
-            u32 slot=0;
+            u32 slot=0, vk_binding=u32(cs.buffers.size());
             for (const auto& resource : cs.images) {
                 const auto sharp=resource.GetSharp(cs);
-                const VideoCore::TextureCache::ImageDesc desc(sharp,resource);
-                std::printf("TLOU native FSR input cs=%08x slot=%u %s addr=%llx format=%u size=%ux%u groups=%ux%ux%u\n",
-                    u32(cs.pgm_hash),slot++,resource.is_written?"write":"read",
-                    static_cast<unsigned long long>(desc.info.guest_address),u32(desc.info.pixel_format),
-                    desc.info.size.width,desc.info.size.height,cs_program.dim_x,cs_program.dim_y,cs_program.dim_z);
+                const u32 count=resource.NumBindings(cs);
+                // Raw T# only: no extra ImageDesc, texture allocation or
+                // cache lookup in this diagnostic. Binding order matches
+                // ComputePipeline's descriptor-layout construction.
+                std::printf("TLOU native FSR input cs=%08x slot=%u binding=%u count=%u %s addr=%llx valid=%d datafmt=%u numfmt=%u size=%ux%u groups=%ux%ux%u\n",
+                    u32(cs.pgm_hash),slot++,vk_binding,count,resource.is_written?"write":"read",
+                    static_cast<unsigned long long>(sharp.Address()),int(sharp.Valid()),
+                    u32(sharp.GetDataFmt()),u32(sharp.GetNumberFmt()),
+                    u32(sharp.width)+1,u32(sharp.height)+1,u32(cs_program.dim_x),u32(cs_program.dim_y),u32(cs_program.dim_z));
+                vk_binding+=count;
             }
         }
     }

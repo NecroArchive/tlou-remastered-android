@@ -342,6 +342,17 @@ void FrameCapture::Dispatch(u64 cs_hash, u32 x, u32 y, u32 z) {
         pending_buffers.clear();
         return;
     }
+    // Bound the trace even if hundreds of compute-only passes arrive
+    // without another BeginPass() callback.
+    if (NativeTrace() && entries.size() >= 512) {
+        Write(last_presented.load(std::memory_order_relaxed));
+        entries.clear();
+        pending_sampled.clear();
+        pending_buffers.clear();
+        pass_open = false;
+        state.store(Idle, std::memory_order_release);
+        return;
+    }
     if (!entries.empty() && entries.back().compute && !entries.back().shaders.empty() &&
         entries.back().shaders[0] == cs_hash) {
         ++entries.back().draws;

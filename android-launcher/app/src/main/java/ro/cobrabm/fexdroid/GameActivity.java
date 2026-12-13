@@ -473,6 +473,7 @@ public final class GameActivity extends Activity {
             String displayBefore=env.get("GOW3_SCREEN_W")+"x"+env.get("GOW3_SCREEN_H");
             String cortexStatus=TlouDevicePolicy.configureCortexPerformance(env,eglRenderer);
             RunLog.write(this,"Cortex render performance="+cortexStatus);
+            boolean fsr="1".equals(env.get("GOW3_FSR1")) || "fsr3".equals(env.get("GOW3_UPSCALER"));
             String compactStatus=fsr?TlouDevicePolicy.configureFsrPresent(env):TlouDevicePolicy.configureCompactPresent(env);
             RunLog.write(this,"Android Vulkan presentation="+compactStatus+
                 " • output="+displayBefore+" -> "+

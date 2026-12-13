@@ -124,7 +124,7 @@ public:
         vk::Format format;
         u32 width, height;
     };
-    bool ResolveUnifiedScene(VideoCore::ImageId frame, Display& display);
+    bool ResolveUnifiedScene(VideoCore::ImageId frame, Display& display, bool srgb);
     vk::ImageView UnifiedPresentView(vk::Format format);
     bool DisplayOverride(VAddr address, Display& display);
 
@@ -258,6 +258,7 @@ private:
     std::array<VideoCore::UniqueImage, 2> unified_history;
     std::array<vk::UniqueImageView, 2> unified_views;
     u32 history_slot = 0;
+    bool unified_srgb = false;
     std::array<float,2> unified_previous_jitter{};
     u32 unified_skip_depth = 0, unified_skip_format = 0, unified_history_resets = 0;
     vk::Format previous_input = vk::Format::eUndefined;

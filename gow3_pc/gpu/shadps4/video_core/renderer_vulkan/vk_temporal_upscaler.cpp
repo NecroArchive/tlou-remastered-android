@@ -586,7 +586,7 @@ bool TemporalUpscaler::EnsureResources(u32 w, u32 h, u32 ow, u32 oh, bool hdr) {
     };
     if (unified_fsr) {
         for (u32 i = 0; i < 2; ++i) {
-            make_image(unified_history[i], unified_views[i], vk::Format::eR8G8B8A8Unorm,
+            make_image(unified_history[i], unified_views[i], vk::Format::eR16G16B16A16Sfloat,
                        vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled);
         }
     }
@@ -1453,7 +1453,9 @@ void TemporalUpscaler::TrackUnifiedDepth(VideoCore::ImageId id, bool depth_only)
 
 // VideoOut owns the completed frame even when compute/copy produced it.
 // Resolve once per flip, on the same scheduler, before presentation samples it.
-bool TemporalUpscaler::ResolveUnifiedScene(VideoCore::ImageId frame, Display& display) {
+bool TemporalUpscaler::ResolveUnifiedScene(VideoCore::ImageId frame, Display& display, bool srgb) {
+    if (unified_srgb != srgb) reset = true;
+    unified_srgb = srgb;
     const auto& c = texture_cache.GetImage(frame).info;
     const bool depth = camera_motion.CurrentDepthReady();
     const auto format = LdrFormat(c.pixel_format);
@@ -1476,11 +1478,11 @@ bool TemporalUpscaler::ResolveUnifiedScene(VideoCore::ImageId frame, Display& di
     if (unified_frames == 1 || (resolved && unified_resolves == 1) || unified_frames % 300 == 0) {
         std::printf("TLOU FSR 3.1 VideoOut: dispatched=%u/%u active=%d depth=%d "
                     "display=%ux%u format=%u supported=%d render=%ux%u output=%ux%u phase=%u "
-                    "jitter=(%.3f,%.3f) history-resets=%u skip-depth=%u skip-format=%u\n",
+                    "jitter=(%.3f,%.3f) history-resets=%u skip-depth=%u skip-format=%u linear-fp16=1 source-srgb=%d\n",
                     unified_resolves, unified_frames, int(Active()), int(depth),
                     c.size.width, c.size.height, u32(c.pixel_format), int(supported), render_width,
                     render_height, target_width, target_height, jitter_index,
-                    jitter[0], jitter[1], unified_history_resets, unified_skip_depth, unified_skip_format);
+                    jitter[0], jitter[1], unified_history_resets, unified_skip_depth, unified_skip_format, int(unified_srgb));
         std::fflush(stdout);
     }
     depth_prepass = false;
@@ -1864,7 +1866,7 @@ void TemporalUpscaler::RunScaled() {
     // The motion pass converts VideoOut to RGBA8 before FSR reads history.
     // Keep the original packed format only on the sampled guest view.
     const auto input_format = LdrFormat(color.info.pixel_format);
-    const auto fsr_format = unified_fsr ? vk::Format::eR8G8B8A8Unorm : input_format;
+    const auto fsr_format = unified_fsr ? vk::Format::eR16G16B16A16Sfloat : input_format;
     EnsureUiResources(ow, oh, fsr_format, depth.info.pixel_format);
     if (!unified_fsr) PrepareUiDepth(camera_motion.Depth());
     const auto depth_format = depth.info.pixel_format;
@@ -1942,7 +1944,7 @@ void TemporalUpscaler::RunScaled() {
         };
         static_assert(sizeof(MotionParams)==16);
         const MotionParams params{
-            (reset ? 1u : 0u) | (packed ? 2u : 0u), 0,
+            (reset ? 1u : 0u) | (packed ? 2u : 0u) | (unified_srgb ? 4u : 0u), 0,
             {unified_previous_jitter[0]-jitter[0], unified_previous_jitter[1]-jitter[1]}};
         unified_previous_jitter = jitter;
         if (reset) ++unified_history_resets;
@@ -2112,7 +2114,7 @@ void TemporalUpscaler::RunScaled() {
                                   vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled,
                                   vk::ImageAspectFlagBits::eColor,
                                   FFX_VK_PORTABLE_RESOURCE_STATE_GENERIC_READ);
-    info.output = Describe(vk::Image(ui_image), vk::Format::eR8G8B8A8Unorm, ow, oh,
+    info.output = Describe(vk::Image(ui_image), unified_fsr ? fsr_format : vk::Format::eR8G8B8A8Unorm, ow, oh,
                            vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled |
                                vk::ImageUsageFlagBits::eColorAttachment,
                            vk::ImageAspectFlagBits::eColor,
@@ -2157,7 +2159,7 @@ void TemporalUpscaler::RunScaled() {
         ok = true;
         reset = false;
         dispatched_last_frame = true;
-        ExtraSharpen(cmdbuf, vk::Image(ui_image), true, ow, oh);
+        if (!unified_fsr) ExtraSharpen(cmdbuf, vk::Image(ui_image), true, ow, oh);
         // GOW3_DUMP_TRIGGER: the inputs, the motion with and without the characters' own and
         // the scene stencil (motion vector checks).
         if (const int dump = DumpFrame(); dump >= 0 && camera_motion.VelocityMode()) {

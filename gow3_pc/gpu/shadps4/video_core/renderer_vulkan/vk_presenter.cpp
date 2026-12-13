@@ -434,7 +434,15 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
         texture_cache.UpdateImage(image_id);
         if (upscaler.UnifiedFsr()) {
             draw_scheduler.EndRendering();
-            upscaled = upscaler.ResolveUnifiedScene(image_id, display);
+            using PixelFormat = Libraries::VideoOut::PixelFormat;
+            const auto pf = attribute.attrib.pixel_format;
+            // PQ is not sRGB and needs a separate HDR integration. Do not feed
+            // encoded HDR pixels to the SDR temporal context.
+            if (pf != PixelFormat::A2R10G10B10Bt2020Pq) {
+                const bool encoded = pf == PixelFormat::A2R10G10B10Srgb ||
+                    pf == PixelFormat::A8B8G8R8Srgb || pf == PixelFormat::A8R8G8B8Srgb;
+                upscaled = upscaler.ResolveUnifiedScene(image_id, display, encoded);
+            }
         }
     }
 
@@ -593,7 +601,8 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
         const auto device = instance.GetDevice();
         // Packed VideoOut was converted and swizzled by tlou_motion.comp.
         // Preserve the original sRGB decode in pp_settings below.
-        if (upscaler.UnifiedFsr() && view_info.format == vk::Format::eA2R10G10B10UnormPack32) {
+        if (upscaler.UnifiedFsr()) {
+            // FSR output is already linear FP16, irrespective of guest VideoOut format.
             view_info.format = display.format;
         }
         if (upscaler.UnifiedFsr()) {
@@ -666,6 +675,7 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
     // Vulkan has no sRGB variant of the 10-bit format, so an A2R10G10B10Srgb buffer reaches
     // the post process pass still sRGB encoded and has to be decoded there instead.
     pp_settings.srgb_input =
+        !(upscaled && upscaler.UnifiedFsr()) &&
         attribute.attrib.pixel_format == Libraries::VideoOut::PixelFormat::A2R10G10B10Srgb;
     pp_pass.Render(cmdbuf, image_view, image_size, *frame, pp_settings);
     if (frame_dump) {

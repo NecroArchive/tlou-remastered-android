@@ -1571,7 +1571,8 @@ void TemporalUpscaler::OnDraw(u64 vs_hash, VideoCore::ImageId color,
 void TemporalUpscaler::EnsureUiResources(u32 w, u32 h, vk::Format color, vk::Format depth) {
     const bool resized = w != ui_width || h != ui_height;
     const bool new_color = !ui_image || resized || color != ui_format;
-    const bool new_depth = !ui_depth_image || resized || depth != ui_depth_format;
+    // VideoOut FSR resolves the already-composited guest frame: it never redirects UI depth.
+    const bool new_depth = !unified_fsr && (!ui_depth_image || resized || depth != ui_depth_format);
     if (!new_color && !new_depth) {
         return;
     }
@@ -1763,6 +1764,73 @@ void TemporalUpscaler::RunUiOnly(VideoCore::ImageId color_id, VideoCore::ImageId
     }
 }
 
+// Timestamp the actual motion preparation and FidelityFX work, not CPU waits.
+// Do not enable the heavyweight per-draw profiler or wait on timestamp results.
+int TemporalUpscaler::BeginUnifiedTiming(vk::CommandBuffer cmd) {
+    if (!unified_fsr || (++unified_timer_attempts % 32) != 1) return -1;
+    const auto device = instance.GetDevice();
+    if (!unified_timer_pool) {
+        const auto physical = instance.GetPhysicalDevice();
+        const auto families = physical.getQueueFamilyProperties();
+        const auto family = instance.GetGraphicsQueueFamilyIndex();
+        if (family >= families.size() || !families[family].timestampValidBits) return -1;
+        const auto bits = families[family].timestampValidBits;
+        unified_timer_period_ns = physical.getProperties().limits.timestampPeriod;
+        if (unified_timer_period_ns <= 0) return -1;
+        unified_timer_mask = bits >= 64 ? ~u64{0} : (u64{1} << bits) - 1;
+        auto created = device.createQueryPoolUnique(vk::QueryPoolCreateInfo{
+            .queryType = vk::QueryType::eTimestamp, .queryCount = 24});
+        if (created.result != vk::Result::eSuccess) return -1;
+        unified_timer_pool = std::move(created.value);
+    }
+    int free_slot = -1;
+    for (u32 i = 0; i < unified_timer_ticks.size(); ++i) {
+        if (unified_timer_ticks[i] && scheduler.IsFree(unified_timer_ticks[i])) {
+            std::array<u64, 3> values{};
+            const auto result = device.getQueryPoolResults(*unified_timer_pool, i * 3, 3,
+                sizeof(values), values.data(), sizeof(u64), vk::QueryResultFlagBits::e64);
+            if (result == vk::Result::eSuccess) {
+                unified_timer_motion_ms += double((values[1] - values[0]) & unified_timer_mask)
+                    * unified_timer_period_ns / 1e6;
+                unified_timer_fsr_ms += double((values[2] - values[1]) & unified_timer_mask)
+                    * unified_timer_period_ns / 1e6;
+                ++unified_timer_samples;
+                unified_timer_ticks[i] = 0;
+            }
+        }
+        if (!unified_timer_ticks[i] && free_slot < 0) free_slot = int(i);
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (unified_timer_samples && now - unified_timer_report >= std::chrono::seconds(5)) {
+        std::printf("TLOU FSR3 GPU sampled: motion+prep=%.3f ms sdk+output=%.3f ms total=%.3f ms samples=%llu (no query waits)\n",
+            unified_timer_motion_ms / unified_timer_samples,
+            unified_timer_fsr_ms / unified_timer_samples,
+            (unified_timer_motion_ms + unified_timer_fsr_ms) / unified_timer_samples,
+            static_cast<unsigned long long>(unified_timer_samples));
+        unified_timer_motion_ms = unified_timer_fsr_ms = 0;
+        unified_timer_samples = 0;
+        unified_timer_report = now;
+    }
+    if (free_slot < 0) return -1;
+    cmd.resetQueryPool(*unified_timer_pool, u32(free_slot)*3, 3);
+    cmd.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, *unified_timer_pool, u32(free_slot)*3);
+    return free_slot;
+}
+
+void TemporalUpscaler::MarkUnifiedTiming(vk::CommandBuffer cmd, int slot, u32 phase) {
+    if (slot < 0) return;
+    cmd.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, *unified_timer_pool, u32(slot)*3+phase);
+    if (phase == 2) unified_timer_ticks[slot] = scheduler.CurrentTick();
+}
+
+vk::ImageView TemporalUpscaler::UnifiedPresentView(vk::Format format) {
+    // The same output image is sampled each frame on the draw scheduler.
+    // Existing EnsureUiResources waits and clears ui_views before replacing it.
+    vk::ComponentMapping mapping{};
+    mapping.a = vk::ComponentSwizzle::eOne;
+    return Mirror(vk::Image(ui_image), ui_views, format, mapping);
+}
+
 void TemporalUpscaler::RunScaled() {
     if (auto* profiler = GpuProfiler::Get()) {
         const char* label = Gow3Settings::Get().upscaler == Gow3Settings::UpscalerTaa
@@ -1823,6 +1891,7 @@ void TemporalUpscaler::RunScaled() {
 
     scheduler.EndRendering();
     const auto cmdbuf = scheduler.CommandBuffer();
+    const int timing_slot = BeginUnifiedTiming(cmdbuf);
     const auto barrier = [&](vk::Image image, vk::ImageAspectFlags aspect,
                              vk::ImageLayout old_layout, vk::PipelineStageFlags2 src_stage,
                              vk::AccessFlags2 src_access, vk::ImageLayout new_layout,
@@ -1904,6 +1973,7 @@ void TemporalUpscaler::RunScaled() {
             vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderWrite,
             vk::ImageLayout::eGeneral, all, vk::AccessFlagBits2::eShaderRead);
 
+    MarkUnifiedTiming(cmdbuf, timing_slot, 1);
     const auto now = std::chrono::steady_clock::now();
     float frame_ms = std::chrono::duration<float, std::milli>(now - last_frame).count();
     if (frame_ms <= 0.0f || frame_ms > 200.0f) {
@@ -2099,6 +2169,7 @@ void TemporalUpscaler::RunScaled() {
             rw, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eColorAttachmentOutput,
             color_access);
 
+    MarkUnifiedTiming(cmdbuf, timing_slot, 2);
     done_this_frame = true; // the UI is not jittered
     if (ok) {
         ui_phase = true;

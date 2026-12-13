@@ -125,6 +125,7 @@ public:
         u32 width, height;
     };
     bool ResolveUnifiedScene(VideoCore::ImageId frame, Display& display);
+    vk::ImageView UnifiedPresentView(vk::Format format);
     bool DisplayOverride(VAddr address, Display& display);
 
     /// gow3: a game drawn below the output size (velocity mode, GOW3_RENDER_RES smaller than
@@ -241,6 +242,17 @@ private:
     bool scaled_session = false;
     bool unified_fsr = false;
     bool depth_prepass = false;
+    // Low-rate, nonblocking GPU timestamps for the real Android temporal path.
+    vk::UniqueQueryPool unified_timer_pool;
+    std::array<u64, 8> unified_timer_ticks{};
+    u64 unified_timer_attempts = 0;
+    u64 unified_timer_samples = 0;
+    double unified_timer_motion_ms = 0, unified_timer_fsr_ms = 0;
+    double unified_timer_period_ns = 0;
+    u64 unified_timer_mask = ~u64{0};
+    std::chrono::steady_clock::time_point unified_timer_report = std::chrono::steady_clock::now();
+    int BeginUnifiedTiming(vk::CommandBuffer cmd);
+    void MarkUnifiedTiming(vk::CommandBuffer cmd, int slot, u32 phase);
     u32 unified_frames = 0;
     u32 unified_resolves = 0;
     std::array<VideoCore::UniqueImage, 2> unified_history;

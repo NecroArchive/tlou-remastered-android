@@ -74,6 +74,17 @@ final class TlouDevicePolicy {
         return "fixed-1280x720";
     }
 
+    // Spatial FSR changes the presentation target, not guest render resolution.
+    static String configureFsrPresent(Map<String,String> env) {
+        try {
+            int w=Integer.parseInt(env.get("GOW3_SCREEN_W")),h=Integer.parseInt(env.get("GOW3_SCREEN_H"));
+            if(w>=1920&&h>=1080) {
+                env.put("GOW3_SCREEN_W","1920");env.put("GOW3_SCREEN_H","1080");
+                return "fsr-1920x1080";
+            }
+        }catch(RuntimeException ignored){}
+        return configureCompactPresent(env);
+    }
     /** A6xx/A7xx performance tier: never enable on Adreno 8xx/Oryon.
      * This is separate from RAM and A6xx compatibility policies. */
     static String configureCortexPerformance(Map<String,String> env, String renderer) {

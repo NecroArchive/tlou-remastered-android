@@ -358,7 +358,7 @@ public final class GameActivity extends Activity {
                 RunLog.write(this,"AOT native: strict unit execution; misses and fault-entry logging always on; "
                         +"full per-call stats/trace="+(detailedAotStats?"ON (diagnostic, slower)":"OFF (performance)"));
                 RunLog.write(this,"TLOU AOT performance markers: expensive thread scans="+(detailedAotStats?"ON":"OFF")+"; raw AOT stats="+detailedAotStats);
-                RunLog.write(this,"CPU ARM64 AOT obrigatório na versão 0.2.1");
+                RunLog.write(this,"CPU ARM64 AOT obrigatório na versão 0.3.0");
             }
             env.put("LD_LIBRARY_PATH",cpuLibraryPath);
             env.put("GOW3_ANDROID_PORT","1");
@@ -377,8 +377,9 @@ public final class GameActivity extends Activity {
             env.put("GOW3_UPSCALER","off");
             env.put("GOW3_JITTER","0");
             env.put("GOW3_OBJECT_MOTION","0");
-            env.put("GOW3_FSR1","0");
-            env.put("GOW3_RCAS","0");
+            boolean fsr=PortSettings.prefs(this).getBoolean("fsr1",false);
+            env.put("GOW3_FSR1",fsr?"1":"0");
+            env.put("GOW3_RCAS",fsr?"1":"0");
             PortSettings.environment(this,env,nativeAot==null?null:nativeAot.compiledResolution);
             // Use the physical RAM class only for launch-time cache retention.
             // Never shrink the emulated PS4 direct-memory pool: it is sparsely
@@ -450,6 +451,11 @@ public final class GameActivity extends Activity {
                 File custom=new File(driver);
                 if(!custom.isFile()) throw new IllegalStateException("Driver selecionado ausente; selecione outro driver no menu");
                 DriverArchive.validateLibrary(custom);
+                if(custom.getName().toLowerCase(java.util.Locale.ROOT).contains("pan")) {
+                    if(!MaliSupport.eligible()) throw new IllegalStateException("Unsupported PanVK device");
+                    MaliSupport.configure(env);
+                    RunLog.write(this,"Experimental PanVK: selected, conservative compatibility profile");
+                }
                 env.put("GOW3_VULKAN_DRIVER",custom.getAbsolutePath());
                 env.put("TLOU_ADRENOTOOLS_HOOK_DIR",getApplicationInfo().nativeLibraryDir);
                 // Raw .so imports retain the original basename in driver_name.
@@ -470,7 +476,7 @@ public final class GameActivity extends Activity {
             String displayBefore=env.get("GOW3_SCREEN_W")+"x"+env.get("GOW3_SCREEN_H");
             String cortexStatus=TlouDevicePolicy.configureCortexPerformance(env,eglRenderer);
             RunLog.write(this,"Cortex render performance="+cortexStatus);
-            String compactStatus=TlouDevicePolicy.configureCompactPresent(env);
+            String compactStatus=fsr?TlouDevicePolicy.configureFsrPresent(env):TlouDevicePolicy.configureCompactPresent(env);
             RunLog.write(this,"Android 720p Vulkan presentation="+compactStatus+
                 " • output="+displayBefore+" -> "+
                 env.get("GOW3_SCREEN_W")+"x"+env.get("GOW3_SCREEN_H")+

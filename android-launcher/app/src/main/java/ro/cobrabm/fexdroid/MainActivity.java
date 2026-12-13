@@ -301,10 +301,13 @@ public final class MainActivity extends Activity {
                 new String[]{"30 FPS","60 FPS","120 FPS"},
                 new String[]{"30","60","120"},"60");
             toggleSetting(video,"vsync","VSync",true);
+            toggleSetting(video,"fsr1","FSR 1 + RCAS (experimental)",false);
             LinearLayout drivers=card(root,"DRIVER VULKAN");
             driverInfo=text("",12,MUTED);drivers.addView(driverInfo);
             add(drivers,"Selecionar driver Vulkan",false,this::selectDriver);
             add(drivers,"Importar driver ZIP ou SO",false,()->pickFile(PICK_DRIVER));
+            add(drivers,"Download Turnip (StevenMXZ)",false,this::downloadTurnip);
+            if (MaliSupport.eligible()) add(drivers,"PanVK (Mali experimental)",false,this::installPanvk);
             choice(drivers,"turnip_ubwc_hint_mode",
                 "Correção UBWC do Turnip (tela/DeX)",
                 new String[]{"Automático (somente Adreno 740)","Forçar para Turnip (teste)","Desativado"},
@@ -805,6 +808,35 @@ public final class MainActivity extends Activity {
             }catch(DriverArchive.Rejected e){throw new IOException(e.reason==DriverArchive.Reason.NEWER_ANDROID?"Este driver exige uma versão mais recente do Android":"Pacote inválido. Use um driver Vulkan Android ARM64 com meta.json e biblioteca .so.",e);}
             update("Driver importado e selecionado.");
         });
+    }
+    private void downloadTurnip() {
+        task("Consultando releases Turnip…",()->{
+            java.util.List<OnlineDrivers.Asset> assets=OnlineDrivers.turnipAssets();
+            if(assets.isEmpty()) throw new IOException("No compatible Turnip ZIP found");
+            runOnUiThread(()->{
+                if(isFinishing()) return;
+                String[] names=assets.stream().map(a->a.name).toArray(String[]::new);
+                TlouDialogs.show(this,new AlertDialog.Builder(this)
+                    .setTitle("Turnip — StevenMXZ")
+                    .setItems(names,(d,index)->installOnline(assets.get(index)))
+                    .setNegativeButton(TlouLanguage.t(this,"Cancelar"),null));
+            });
+        });
+    }
+    private void installOnline(OnlineDrivers.Asset asset) {
+        task("Downloading Vulkan driver…",()->{
+            DriverArchive.Installed drv=OnlineDrivers.install(this,asset);
+            prefs.edit().putString("driver_path",drv.library.getAbsolutePath()).putString("driver_name",drv.name).apply();
+            update("Driver installed: "+drv.name);
+        });
+    }
+    private void installPanvk() {
+        if(!MaliSupport.eligible()) return;
+        TlouDialogs.show(this,new AlertDialog.Builder(this)
+            .setTitle("Experimental PanVK (Mali)")
+            .setMessage("Android 15+ / Mali CSF. Experimental; graphics and stability are not guaranteed.")
+            .setPositiveButton("Download PanVK", (d,w)->installOnline(OnlineDrivers.PANVK))
+            .setNegativeButton(TlouLanguage.t(this,"Cancelar"),null));
     }
     private void selectDriver() {
         List<String> names=new ArrayList<>(),paths=new ArrayList<>();names.add(TlouLanguage.t(this,"Driver do sistema"));paths.add("");

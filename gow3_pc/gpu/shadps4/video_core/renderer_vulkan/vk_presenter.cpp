@@ -163,7 +163,8 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
     }
 
     // TLOU: Android uses direct presentation until FSR is verified on the device.
-    if (!std::getenv("GOW3_ANDROID_PORT")) {
+    const char* android_fsr = std::getenv("GOW3_FSR1");
+    if (!std::getenv("GOW3_ANDROID_PORT") || (android_fsr && android_fsr[0] == '1')) {
         fsr_pass.Create(device, instance.GetAllocator(), num_images);
     }
     pp_pass.Create(device, swapchain.GetSurfaceFormat().format);
@@ -619,7 +620,7 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
         image_view = *image.FindView(view_info).image_view;
         image_size = vk::Extent2D{image.info.size.width, image.info.size.height};
         runtime.Transit(&image, vk::ImageLayout::eShaderReadOnlyOptimal,
-                        vk::PipelineStageFlagBits2::eFragmentShader,
+                        vk::PipelineStageFlagBits2::eFragmentShader | vk::PipelineStageFlagBits2::eComputeShader,
                         vk::AccessFlagBits2::eShaderRead);
         runtime.FlushBarriers();
     }
@@ -628,8 +629,10 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
     // gow3: FSR 1, RCAS and its strength come from the in-game menu, every frame.
     const auto& graphics = Gow3Settings::Get();
     const bool native_android = std::getenv("GOW3_ANDROID_PORT") != nullptr;
-    fsr_settings.enable = !native_android && graphics.fsr1;
-    fsr_settings.use_rcas = !native_android && graphics.rcas;
+    const char* android_fsr = std::getenv("GOW3_FSR1");
+    const bool fsr_available = !native_android || (android_fsr && android_fsr[0] == '1');
+    fsr_settings.enable = fsr_available && graphics.fsr1;
+    fsr_settings.use_rcas = fsr_available && graphics.rcas;
     fsr_settings.rcas_attenuation = Gow3Graphics::RcasAttenuation(graphics.rcas_strength);
     Gow3Settings::Get().image_width = int(image_size.width);
     Gow3Settings::Get().image_height = int(image_size.height);
@@ -639,9 +642,11 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
         fsr_settings.use_rcas &&
         Gow3Graphics::FsrPassRuns(fsr_settings.enable, true, int(image_size.width), int(image_size.height),
                                   int(frame->width), int(frame->height));
-    if (!native_android) {
+    if (fsr_available) {
+        const auto original_view = image_view;
         image_view = fsr_pass.Render(cmdbuf, image_view, image_size, {frame->width, frame->height},
                                      fsr_settings, frame->is_hdr);
+        if (image_view != original_view) image_size = vk::Extent2D{frame->width, frame->height};
     }
 
     // Vulkan has no sRGB variant of the 10-bit format, so an A2R10G10B10Srgb buffer reaches

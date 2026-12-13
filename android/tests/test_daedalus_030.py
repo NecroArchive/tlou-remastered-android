@@ -23,9 +23,9 @@ class Daedalus030(unittest.TestCase):
         present=(core/'renderer_vulkan/vk_presenter.cpp').read_text()
         shader=(core/'host_shaders/tlou_motion.comp').read_text()
         # Android VideoOut format 64 must be sampled as packed pixels.
-        # The FSR dispatch and final presentation both consume RGBA8.
+        # The FSR dispatch and final presentation both consume linear FP16.
         self.assertIn('format == vk::Format::eA2B10G10R10UnormPack32',fsr)
-        self.assertIn('fsr_format = unified_fsr ? vk::Format::eR8G8B8A8Unorm',fsr)
+        self.assertIn('fsr_format = unified_fsr ? vk::Format::eR16G16B16A16Sfloat',fsr)
         self.assertIn('info.color = Describe(color_image, fsr_format',fsr)
         self.assertIn('EnsureUiResources(ow, oh, fsr_format',fsr)
         self.assertLess(shader.index('c=c.bgra'),shader.index('tile[lane]=luma(c.rgb)'))

@@ -1473,6 +1473,13 @@ bool TemporalUpscaler::ResolveUnifiedScene(VideoCore::ImageId frame, Display& di
     if (resolved) {
         display = {vk::Image(ui_image), ui_format, ui_width, ui_height};
         ++unified_resolves;
+        // Record two bounded render graphs from real gameplay, not the
+        // startup/video frame. FrameCapture records descriptors and shader IDs.
+        static const bool native_trace = [] {
+            const char* e=std::getenv("TLOU_FSR_NATIVE_TRACE"); return e && e[0]=='1';
+        }();
+        if (native_trace && (unified_resolves == 120 || unified_resolves == 2000))
+            FrameCapture::Request();
     }
     ++unified_frames;
     if (unified_frames == 1 || (resolved && unified_resolves == 1) || unified_frames % 300 == 0) {

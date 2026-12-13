@@ -39,6 +39,11 @@ struct Entry {
 
 // GPU thread only.
 std::vector<Entry> entries;
+// Native FSR investigation: metadata only; no image copies or GPU readbacks.
+static bool NativeTrace() {
+    static const bool enabled = [] { const char* e=std::getenv("TLOU_FSR_NATIVE_TRACE"); return e && e[0]=='1'; }();
+    return enabled;
+}
 std::atomic<long> capture_passes_override{0};
 std::vector<std::pair<Target, bool>> pending_sampled;
 std::vector<std::string> pending_buffers;
@@ -48,7 +53,7 @@ void AddBuffers(Entry& entry) {
     // of each geometry pass.
     if (entry.draws <= 4) {
         for (auto& b : pending_buffers) {
-            entry.buffers.push_back(std::move(b));
+            if (!NativeTrace() || entry.buffers.size() < 48) entry.buffers.push_back(std::move(b));
         }
     } else if (static const bool all = [] {
                    const char* env = std::getenv("GOW3_CAPTURE_ALL_BUFFERS");
@@ -84,7 +89,7 @@ std::string Describe(const Target& t) {
 
 void AddSampled(Entry& entry) {
     for (const auto& s : pending_sampled) {
-        if (std::ranges::find(entry.sampled, s) == entry.sampled.end()) {
+        if ((!NativeTrace() || entry.sampled.size() < 96) && std::ranges::find(entry.sampled, s) == entry.sampled.end()) {
             entry.sampled.push_back(s);
         }
     }
@@ -92,7 +97,7 @@ void AddSampled(Entry& entry) {
 }
 
 void AddShader(Entry& entry, u64 hash) {
-    if (std::ranges::find(entry.shaders, hash) == entry.shaders.end()) {
+    if ((!NativeTrace() || entry.shaders.size() < 128) && std::ranges::find(entry.shaders, hash) == entry.shaders.end()) {
         entry.shaders.push_back(hash);
     }
 }
@@ -112,7 +117,8 @@ std::filesystem::path CaptureDir() {
         return dir;
     }
     const char* user = std::getenv("GOW3_GPU_USER_DIR");
-    return std::filesystem::path(user && user[0] ? user : "user") / "captures";
+    auto root = std::filesystem::path(user && user[0] ? user : "user");
+    return NativeTrace() ? root : root / "captures";
 }
 
 void Write(VAddr presented) {
@@ -123,7 +129,8 @@ void Write(VAddr presented) {
     char stamp[32];
     std::strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", std::localtime(&now));
     static u32 sequence = 0;
-    const std::string path = (dir / std::format("frame_{}_{}.txt", stamp, ++sequence)).string();
+    ++sequence;
+    const std::string path = (dir / (NativeTrace() ? std::format("fsr-native-graph-{}.txt", sequence) : std::format("frame_{}_{}.txt", stamp, sequence))).string();
     FILE* f = std::fopen(path.c_str(), "w");
     if (!f) {
         std::printf("Frame capture: cannot write %s\n", path.c_str());
@@ -355,6 +362,14 @@ void FrameCapture::Dispatch(u64 cs_hash, u32 x, u32 y, u32 z) {
 }
 
 void FrameCapture::Buffer(u64 stage_hash, u32 slot, VAddr address, const void* data, u64 size) {
+    if (NativeTrace()) {
+        // Record actual addresses, slot, and size; do not copy arbitrary guest
+        // constant buffers. Only the explicitly identified motion blur readers
+        // get a small constant prefix for analyzing their vector convention.
+        if (pending_buffers.size() >= 32) return;
+        if (stage_hash != 0xdd3851a0 && stage_hash != 0x0eeec117) return;
+        size = std::min<u64>(size, 128);
+    }
     u64 bytes = std::min<u64>(size, 1024) & ~u64(3);
     std::string out = std::format("  buffer stage {:016x} slot {} at {:#x} size {}:", stage_hash,
                                   slot, address, size);
@@ -388,7 +403,7 @@ void FrameCapture::Sampled(const VideoCore::ImageInfo& info, bool storage) {
 }
 
 void FrameCapture::Note(const char* text) {
-    if (!entries.empty()) {
+    if (!entries.empty() && (!NativeTrace() || entries.back().note.size() < 2048)) {
         entries.back().note += text;
     }
 }

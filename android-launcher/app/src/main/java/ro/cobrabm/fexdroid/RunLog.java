@@ -46,6 +46,14 @@ final class RunLog {
     private static List<String> shaderCaptureNames() {
         List<String> paths=new ArrayList<>();
         paths.add("qualcomm-compute-failed.txt");
+        // Two small render graphs and at most two exact variants of each
+        // native motion blur/possible combine shader. No image dumps.
+        for(int i=1;i<=2;i++)paths.add("fsr-native-graph-"+i+".txt");
+        for(String hash:new String[]{"dd3851a0","0eeec117","9a9cf8a9"})
+            for(int i=0;i<2;i++) {
+                paths.add("fsr-native-cs-"+hash+"-"+i+".spv");
+                paths.add("fsr-native-cs-"+hash+"-"+i+".txt");
+            }
         for(int i=0;i<8;i++)paths.add("qualcomm-compute-failed-"+i+".spv");
         // Match native GraphicsPipeline's bounded capture budget (12).
         for(int i=0;i<12;i++) {

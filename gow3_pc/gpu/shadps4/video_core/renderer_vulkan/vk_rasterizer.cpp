@@ -3601,6 +3601,26 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     if (ExecuteShaderHLE(cs, Regs(), cs_program, *this)) {
         return;
     }
+    // Read the live descriptor identities of the two verified motion blur
+    // consumers. Do not bind these to FSR until their scale/sign/composition
+    // has been established from the original shader.
+    if (cs.pgm_hash == 0xdd3851a0 || cs.pgm_hash == 0x0eeec117 || cs.pgm_hash == 0x9a9cf8a9) {
+        static const bool trace = [] { const char* e=std::getenv("TLOU_FSR_NATIVE_TRACE"); return e && e[0]=='1'; }();
+        static unsigned reports[3]{};
+        const unsigned which = cs.pgm_hash==0xdd3851a0?0:cs.pgm_hash==0x0eeec117?1:2;
+        if (trace && reports[which] < 3) {
+            ++reports[which];
+            u32 slot=0;
+            for (const auto& resource : cs.images) {
+                const auto sharp=resource.GetSharp(cs);
+                const VideoCore::TextureCache::ImageDesc desc(sharp,resource);
+                std::printf("TLOU native FSR input cs=%08x slot=%u %s addr=%llx format=%u size=%ux%u groups=%ux%ux%u\n",
+                    u32(cs.pgm_hash),slot++,resource.is_written?"write":"read",
+                    static_cast<unsigned long long>(desc.info.guest_address),u32(desc.info.pixel_format),
+                    desc.info.size.width,desc.info.size.height,cs_program.dim_x,cs_program.dim_y,cs_program.dim_z);
+            }
+        }
+    }
     // gow3 31 Oct 2026 (GOW3_NO_MOTION_BLUR=1, The Last of Us): the two motion blur shaders run on
     // cleared velocity buffers (RG16F, camera dd3851a0, objects eeec117), so they blur nothing.
     // Skipping them instead left the final composite blending their last image forever.

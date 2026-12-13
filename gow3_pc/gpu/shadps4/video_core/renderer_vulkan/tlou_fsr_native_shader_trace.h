@@ -4,6 +4,8 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <exception>
+#include <string>
 #include <mutex>
 #include <span>
 #include <system_error>

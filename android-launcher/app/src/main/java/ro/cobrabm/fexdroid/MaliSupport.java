@@ -1,0 +1,22 @@
+package ro.cobrabm.fexdroid;
+import android.os.Build;
+import java.io.File;
+import java.util.Locale;
+import java.util.Map;
+final class MaliSupport {
+    static boolean supported(int api,String hardware,String manufacturer,boolean kgsl,boolean mali,String renderer) {
+        String h=hardware==null?"":hardware.toLowerCase(Locale.ROOT),s=manufacturer==null?"":manufacturer.toLowerCase(Locale.ROOT);
+        return api>=35&&mali&&!kgsl&&!h.contains("exynos")&&!h.startsWith("s5e")&&!s.contains("samsung")&&!h.equals("qcom")&&!s.contains("qualcomm")&&!s.equals("qti")&&renderer!=null&&renderer.matches("(?i).*\\b(?:Mali|Immortalis)[- ]G(?:610|615|620|710|715|720|725|730)(?:\\b|[^0-9].*)");
+    }
+    static boolean eligible() {
+        if(Build.VERSION.SDK_INT<35)return false;
+        try{return supported(Build.VERSION.SDK_INT,Build.HARDWARE,Build.SOC_MANUFACTURER,new File("/dev/kgsl-3d0").exists(),new File("/dev/mali0").exists(),BuiltinDrivers.renderer());}catch(Throwable e){return false;}
+    }
+    static void configure(Map<String,String> env) {
+        env.put("TLOU_NO_BACKGROUND_WARMUP","1");
+        env.put("GOW3_RESIDENCY_CHUNKS","0");
+        env.put("PANVK_UPLOAD_CACHE","1");
+        env.put("PANVK_TEXTURE_CACHE","1");
+        for(String key:new String[]{"PANVK_DEAD_DRAW","PANVK_LOAD_DONTCARE","PANVK_CLEAR_ELIDE","PANVK_CULL_EMPTY_DRAW","PANVK_LOW_QUALITY"})env.put(key,"0");
+    }
+}

@@ -13,6 +13,9 @@ layout(push_constant) uniform Params { uint flags; };
 shared float tile[64];
 shared float cost[9];
 shared ivec2 best;
+// The first two searches only visit odd coordinates in [-5,13].
+// The last search uses a 9x9 neighborhood around the even coarse winner.
+shared float previousLuma[100];
 float luma(vec3 c) { return dot(c,vec3(0.299,0.587,0.114)); }
 void main() {
     ivec2 size=imageSize(nextFrame);
@@ -31,13 +34,35 @@ void main() {
     barrier();
     // Coarse-to-fine search. Penalize motion on flat tiles and static HUD.
     if(!resetHistory) {
+        // 100 unique lattice samples replace 288 redundant texture fetches
+        // for stride 4 and 2. Every lane participates in contiguous loads.
+        for(int i=lane;i<100;i+=64) {
+            ivec2 q0=clamp(origin+ivec2(i%10,i/10)*2-ivec2(5),ivec2(0),size-1);
+            previousLuma[i]=luma(texelFetch(previousFrame,q0,0).rgb);
+        }
+        barrier();
         for(int stridePx=4;stridePx>0;stridePx/=2) {
+            if(stridePx==1) {
+                // The preceding workgroup barrier protects the coarse reads.
+                // The final 9x9 footprint has 81 unique samples, not 144.
+                ivec2 center=best;
+                for(int i=lane;i<81;i+=64) {
+                    ivec2 q0=clamp(origin+center+ivec2(i%9,i/9),ivec2(0),size-1);
+                    previousLuma[i]=luma(texelFetch(previousFrame,q0,0).rgb);
+                }
+                barrier();
+            }
             if(lane<9) {
-                ivec2 delta=best+ivec2(lane%3-1,lane/3-1)*stridePx;
+                ivec2 offset=ivec2(lane%3-1,lane/3-1)*stridePx;
+                ivec2 delta=best+offset;
                 float error=0.018*float(abs(delta.x)+abs(delta.y));
+                // Same samples, accumulation order, penalty and tie-breaking
+                // as the original shader. No quality or search radius change.
                 for(int y=1;y<8;y+=2) for(int x=1;x<8;x+=2) {
-                    ivec2 samplePos=clamp(origin+ivec2(x,y)+delta,ivec2(0),size-1);
-                    error+=abs(tile[y*8+x]-luma(texelFetch(previousFrame,samplePos,0).rgb));
+                    ivec2 k=stridePx==1 ? ivec2(x,y)+offset
+                        : (ivec2(x,y)+delta+ivec2(5))/2;
+                    int index=k.y*(stridePx==1?9:10)+k.x;
+                    error+=abs(tile[y*8+x]-previousLuma[index]);
                 }
                 cost[lane]=error;
             }

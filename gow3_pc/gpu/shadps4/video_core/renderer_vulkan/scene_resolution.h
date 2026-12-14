@@ -17,6 +17,11 @@ inline Size ForPreset(int preset, Size output = {}) {
     return {uint32_t(std::max(1l, std::lround(output.width / scale / 2)) * 2),
             uint32_t(std::max(1l, std::lround(output.height / scale / 2)) * 2)};
 }
+// AMD FSR 3.1.4 integration recommendation for scaled scene materials.
+inline float Fsr3MaterialMipBias(float render, float output) {
+    if (render<=0.f || output<=0.f || render>=output) return 0.f;
+    return std::log2(render/output)-1.f;
+}
 constexpr uint32_t Pack(Size size) { return size.width | (size.height << 16); }
 // Existing shader ABI divides 1920/1080 by the packed dimensions. Encode
 // the real guest/render ratio without changing SPIR-V or pipeline cache keys.

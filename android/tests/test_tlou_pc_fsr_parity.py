@@ -6,8 +6,10 @@ V=R/'gow3_pc/gpu/shadps4/video_core/renderer_vulkan'
 J=R/'android-launcher/app/src/main/java/ro/cobrabm/fexdroid'
 class PcFsrParity(unittest.TestCase):
     def test_lod(self):
-        self.assertAlmostEqual(math.log2(640/1280),-1.)
-        self.assertAlmostEqual(math.log2(960/1280),-.415037499,places=7)
+        self.assertAlmostEqual(math.log2(640/1280)-1,-2.)
+        self.assertAlmostEqual(math.log2(960/1280)-1,-1.415037499,places=7)
+        self.assertIn('return std::log2(render/output)-1.f;', (V/'scene_resolution.h').read_text())
+        self.assertIn('SceneResolution::Fsr3MaterialMipBias(render,output)', (V/'vk_temporal_upscaler.cpp').read_text())
         r=(V/'vk_rasterizer.cpp').read_text()
         self.assertIn('scene_material && !Gow3Toggle::Disabled(Gow3Toggle::SceneMipBias)',r)
         self.assertIn('upscaler->RenderSizeTarget(image.info.size.width,image.info.size.height)',r)

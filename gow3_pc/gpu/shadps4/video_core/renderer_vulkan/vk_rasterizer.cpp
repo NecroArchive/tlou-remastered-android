@@ -5142,8 +5142,8 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
     image_infos.clear();
     buffer_cache.PollReadbacks();
     // gow3: G-buffer passes sample material textures for a scene rendered below the output
-    // size; the temporal upscaler restores the detail of the output's mip level (FSR guide:
-    // log2(render / output)). Shadows, post-processing and UI keep the guest's bias.
+    // size; FSR3 scene material samplers use AMD's log2(render/output)-1.
+    // Shadows, post-processing and UI keep the guest's bias.
     sampler_lod_bias = 0.0f;
     // PC upstream 2026-11-21: TLOU has one/two color targets, unlike GOW3.
     // Match scene geometry by its actual target extent and depth attachment.

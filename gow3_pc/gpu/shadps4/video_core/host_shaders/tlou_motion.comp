@@ -33,6 +33,66 @@ vec3 srgbToLinear(vec3 c) {
 }
 float luma(vec3 c) { return sqrt(max(dot(c,vec3(0.2126,0.7152,0.0722)),0.0)); }
 #ifdef TLOU_STENCIL
+// Fit small object motion independently of the reactive mask. A bilinear
+// history sample can be inside the jitter envelope on a moving silhouette.
+// Use both images symmetrically so the lower resolution grid does not bias
+// matching toward the current pixel. All lanes, including partial tiles,
+// participate before the native path's bounds check.
+shared vec2 pairLuma[64];
+shared vec4 normalEq[64];
+shared vec2 rhs[64];
+shared vec2 correction;
+shared uint hasObject;
+vec2 smallMotion(int lane, ivec2 q, vec3 rgb, bool marked, vec2 prediction) {
+    if(lane==0) hasObject=0u;
+    barrier();
+    if(marked) atomicOr(hasObject,1u);
+    barrier();
+    if(hasObject==0u) return vec2(0);
+    pairLuma[lane]=marked ? vec2(luma(rgb),luma(texelFetch(previousFrame,q,0).rgb)) : vec2(-1);
+    barrier();
+    vec4 terms=vec4(0);
+    vec2 target=vec2(0);
+    int x=lane%8, y=lane/8;
+    if(marked && x>0 && x<7 && y>0 && y<7) {
+        vec2 a=pairLuma[lane-1], b=pairLuma[lane+1];
+        vec2 c=pairLuma[lane-8], d=pairLuma[lane+8];
+        if(min(min(a.x,b.x),min(c.x,d.x))>=0.0) {
+            vec2 g=vec2(dot(b-a,vec2(0.25)),dot(d-c,vec2(0.25)));
+            vec2 avg=pairLuma[lane]*0.5+(a+b+c+d)*0.125;
+            float r=avg.x-avg.y-dot(g,prediction+jitterDelta);
+            terms=vec4(g.x*g.x,g.x*g.y,g.y*g.y,r*r);
+            target=g*r;
+        }
+    }
+    normalEq[lane]=terms;
+    rhs[lane]=target;
+    barrier();
+    for(int stride=16;stride>0;stride/=4) {
+        if(lane<stride) {
+            for(int i=1;i<4;i++) {
+                normalEq[lane]+=normalEq[lane+i*stride];
+                rhs[lane]+=rhs[lane+i*stride];
+            }
+        }
+        barrier();
+    }
+    if(lane==0) {
+        correction=vec2(0);
+        vec4 t=normalEq[0];
+        float energy=t.x+t.z;
+        float reg=0.04*energy+1e-6;
+        vec2 delta=mat2(t.z+reg,-t.y,-t.y,t.x+reg)*rhs[0]/
+            ((t.x+reg)*(t.z+reg)-t.y*t.y);
+        // Keep camera motion for weak gradients, incoherent changes and
+        // large displacements handled by the discrete search below.
+        if(energy>0.0001 && dot(delta,delta)<0.81 &&
+           dot(delta,rhs[0])>0.63*t.w && dot(delta,delta)>0.0064)
+            correction=delta;
+    }
+    barrier();
+    return correction;
+}
 float patchError(vec3 current,ivec2 old) {
     vec3 previous=vec3(luma(texelFetch(previousFrame,old,0).rgb),
         luma(texelFetch(previousFrame,old+ivec2(1,0),0).rgb),
@@ -60,15 +120,15 @@ void main() {
         // dbdfaf50 before the motion-blur-only attenuation. The original
         // camera constants describe unjittered projection, so undo the host
         // viewport jitter on the current UV; SDK receives jitter separately.
-        if(any(greaterThanEqual(p,size))) return;
+        bool valid=all(lessThan(p,size));
         vec2 motionPx=vec2(0.0);
         float mismatch=0.0;
         bool reprojected=false;
         if (!resetHistory) {
 #ifdef TLOU_STENCIL
-            uint bits=texelFetch(nativeStencil,p,0).r;
+            uint bits=texelFetch(nativeStencil,min(p,size-1),0).r;
 #endif
-            float d=texelFetch(nativeDepth,p,0).r;
+            float d=texelFetch(nativeDepth,min(p,size-1),0).r;
             vec2 uv=(vec2(p)+0.5-currentJitter.xy)/vec2(size);
             float z=camera[2].y/(d-camera[2].x);
             vec4 view=vec4(z*(camera[0].xy*uv+camera[0].zw),z,1.0);
@@ -120,6 +180,10 @@ void main() {
                 }
             } else mismatch=1.0;
 #ifdef TLOU_STENCIL
+            bool marked=valid && (bits & 0x50u)!=0u && reprojected &&
+                        (flags & 6u)==0u && all(equal(src,size));
+            vec2 fine=smallMotion(lane,q,c.rgb,marked,motionPx);
+            if(marked && mismatch<=0.12) motionPx+=fine;
             // Stencil marks possible object motion, not permanent reactivity.
             // Stable surfaces need the full jitter sequence for reconstruction.
             if ((bits & 0x50u)!=0u) {
@@ -175,6 +239,7 @@ void main() {
             }
 #endif
         }
+        if(!valid) return;
         imageStore(nextFrame,p,c);
         imageStore(motion,p,vec4(motionPx,0,0));
         imageStore(reactive,p,vec4(mismatch));

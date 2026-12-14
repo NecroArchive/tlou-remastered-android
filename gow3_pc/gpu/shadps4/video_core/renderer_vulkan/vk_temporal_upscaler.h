@@ -228,6 +228,7 @@ private:
     u64 trigger_hash = 0x9a9cf8a9;
     VideoCore::ImageId scene_color{};
     bool capture_stages = false;
+    VAddr pending_videoout_capture = 0;
     bool hdr_written = false;
     bool direct_hdr_output = false;
     u32 direct_hdr_frames = 0;

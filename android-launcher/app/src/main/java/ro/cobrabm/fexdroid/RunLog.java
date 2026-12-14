@@ -84,7 +84,7 @@ final class RunLog {
     }
     // Only one requested game frame. No screen recording or automatic upload.
     private static boolean stageName(String name) {
-        return name.matches("f000_(input|previous|motion|mask|depth|fsr|post|prefxaa|fxaa|videoout)_[0-9]{3,4}x[0-9]{3,4}_(rgba16f|rg16f|r8|d32f|b10g11r11|a2b10g10r10)\\.raw");
+        return name.matches("f000_(input|previous|motion|mask|depth|stencil|fsr|post|prefxaa|fxaa|videoout)_[0-9]{3,4}x[0-9]{3,4}_(rgba16f|rg16f|r8|d32f|b10g11r11|a2b10g10r10)\\.raw");
     }
     static int stageCount(Context c) {
         File[] files=new File(c.getFilesDir(),"tlou/fsr-stages").listFiles();

@@ -1521,6 +1521,10 @@ void TemporalUpscaler::OnUnifiedCompute(VideoCore::ImageId frame) {
     if (!FrameCapture::IsDisplayBuffer(address) ||
         c.pixel_format!=vk::Format::eA2B10G10R10UnormPack32 ||
         !RenderTarget(c.size.width,c.size.height) || c.num_samples!=1) return;
+    // FinishUnifiedFrame resets the per-pass flag before presentation.
+    // Match the actual display buffer and drop stale requests on reuse.
+    if (capture_stages || pending_videoout_capture == address)
+        pending_videoout_capture = capture_stages ? address : 0;
     if (NativeHdr()) {
         compute_composite_seen=true;
         FinishUnifiedFrame();
@@ -1603,7 +1607,7 @@ void TemporalUpscaler::EncodeUnifiedDisplay(DisplayImage& source, DisplayImage& 
 // Native AA, like PC: reconstruct the actual RGBA16F source of 8bfb95d1,
 // then let all original exposure, postprocess and HUD passes run on it.
 void TemporalUpscaler::CaptureStage(VideoCore::ImageId id, const char* name) {
-    if (!capture_stages || !id) return;
+    if (!id) return;
     auto& image = texture_cache.GetImage(id);
     const auto& ci = image.backing->image.image_ci;
     if (ci.extent.width != target_width || ci.extent.height != target_height ||
@@ -1701,8 +1705,11 @@ void TemporalUpscaler::FinishUnifiedFrame() {
 // boundary is unavailable (e.g. different guest variant/driver), keep the
 // previously validated VideoOut path.
 bool TemporalUpscaler::ResolveUnifiedScene(VideoCore::ImageId frame, Display& display, bool srgb, bool sdr) {
-    if (capture_stages) CaptureStage(frame,"videoout");
     const auto& c = texture_cache.GetImage(frame).info;
+    if (pending_videoout_capture && pending_videoout_capture == c.guest_address) {
+        pending_videoout_capture = 0;
+        CaptureStage(frame,"videoout");
+    }
     if (!compute_composite_seen) {
         if (unified_srgb != srgb) reset = true;
         unified_srgb = srgb;
@@ -2314,6 +2321,10 @@ void TemporalUpscaler::RunScaled(bool hdr, bool include_composite) {
         if (depth.usage_flags & vk::ImageUsageFlagBits::eTransferSrc)
             DumpImages(instance,scheduler,cmdbuf,0,{{depth_image,w,h,4,"depth","d32f",
                 vk::ImageAspectFlagBits::eDepth}});
+        if (depth_format==vk::Format::eD32SfloatS8Uint &&
+            (depth.usage_flags & vk::ImageUsageFlagBits::eTransferSrc))
+            DumpImages(instance,scheduler,cmdbuf,0,{{depth_image,w,h,1,"stencil","r8",
+                vk::ImageAspectFlagBits::eStencil}});
     }
     MarkUnifiedTiming(cmdbuf, timing_slot, 1);
     const auto now = std::chrono::steady_clock::now();

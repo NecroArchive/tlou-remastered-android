@@ -25,6 +25,7 @@ class ReferenceInputs(unittest.TestCase):
         self.assertIn('sdk_depth_usage=dp.usage',cpp)
         self.assertIn('color_image = vk::Image(unified_history[slot])',cpp)
         self.assertIn('motionPx=object.rg',shader)
-        self.assertIn('(flags & 32u)==0u',shader)
+        self.assertIn('bool estimate=marked && !geometryMotion',shader)
+        self.assertIn('searchObjectTile(lane,origin,size,estimate,needsSearch',shader)
         self.assertIn('CompileSPV(TLOU_PACK_COMP,device)',(V/'vk_rasterizer.cpp').read_text())
 if __name__=='__main__': unittest.main()

@@ -102,6 +102,79 @@ vec2 smallMotion(int lane, ivec2 origin, ivec2 size, bool marked, vec2 predictio
     barrier();
     return correction;
 }
+// Exhaustive integer search around the camera prediction, once per
+// mismatching character tile. Shared luma avoids repeating texture loads
+// for 289 candidates; unmarked or stationary tiles do no search.
+shared float objectPatch[576];
+shared float objectTaps[16];
+shared float objectCosts[289];
+shared uint objectTapCount, objectNeed, objectAnchorLane;
+shared ivec2 objectAnchor;
+shared vec4 objectMatch;
+vec4 searchObjectTile(int lane, ivec2 origin, ivec2 size, bool marked,
+                      bool needsSearch, vec2 prediction, float currentLuma) {
+    if(lane==0) {
+        objectTapCount=0u; objectNeed=0u; objectAnchorLane=64u;
+        objectMatch=vec4(0);
+    }
+    barrier();
+    if(needsSearch) {
+        atomicAdd(objectNeed,1u);
+        atomicMin(objectAnchorLane,uint(lane));
+    }
+    int x=lane%8,y=lane/8;
+    if((x&1)==1 && (y&1)==1) {
+        int t=(y/2)*4+x/2;
+        objectTaps[t]=marked?currentLuma:-1.0;
+        if(marked) atomicAdd(objectTapCount,1u);
+    }
+    barrier();
+    if(objectNeed==0u || objectTapCount<8u) return vec4(0);
+    if(uint(lane)==objectAnchorLane)
+        objectAnchor=ivec2(round(prediction+jitterDelta));
+    barrier();
+    ivec2 base=origin+objectAnchor-8;
+    if(any(lessThan(base,ivec2(0))) || any(greaterThanEqual(base+23,size)))
+        return vec4(0);
+    for(int i=lane;i<576;i+=64)
+        objectPatch[i]=luma(texelFetch(previousFrame,base+ivec2(i%24,i/24),0).rgb);
+    barrier();
+    for(int i=lane;i<289;i+=64) {
+        ivec2 delta=ivec2(i%17,i/17)-8;
+        float error=0.0;
+        for(int t=0;t<16;t++) {
+            float cur=objectTaps[t];
+            ivec2 q=ivec2(1+2*(t%4),1+2*(t/4))+8+delta;
+            if(cur>=0.0) error+=abs(cur-objectPatch[q.y*24+q.x]);
+        }
+        objectCosts[i]=error/float(objectTapCount)+0.0003*float(abs(delta.x)+abs(delta.y));
+    }
+    barrier();
+    if(lane==0) {
+        int winner=144;
+        for(int i=0;i<289;i++) if(objectCosts[i]<objectCosts[winner]) winner=i;
+        float bestCost=objectCosts[winner],baseCost=objectCosts[144],second=1e20;
+        for(int i=0;i<289;i++) if(i!=winner) second=min(second,objectCosts[i]);
+        ivec2 delta=ivec2(winner%17,winner/17)-8;
+        // Reject flat, ambiguous and low-improvement tiles.
+        if(baseCost-bestCost>0.008 && bestCost<baseCost*0.7 && second-bestCost>0.001) {
+            vec2 fraction=vec2(0);
+            if(abs(delta.x)<8) {
+                float l=objectCosts[winner-1],r=objectCosts[winner+1];
+                float curve=l+r-2.0*bestCost;
+                if(curve>0.0001) fraction.x=clamp(0.5*(l-r)/curve,-0.5,0.5);
+            }
+            if(abs(delta.y)<8) {
+                float l=objectCosts[winner-17],r=objectCosts[winner+17];
+                float curve=l+r-2.0*bestCost;
+                if(curve>0.0001) fraction.y=clamp(0.5*(l-r)/curve,-0.5,0.5);
+            }
+            objectMatch=vec4(vec2(objectAnchor+delta)+fraction,1.0,bestCost);
+        }
+    }
+    barrier();
+    return objectMatch;
+}
 float patchError(vec3 current,ivec2 old) {
     vec3 previous=vec3(luma(texelFetch(previousFrame,old,0).rgb),
         luma(texelFetch(previousFrame,old+ivec2(1,0),0).rgb),
@@ -205,19 +278,37 @@ void main() {
 #ifdef TLOU_STENCIL
             bool marked=valid && (bits & 0x50u)!=0u && reprojected &&
                         (flags & 6u)==0u && all(equal(src,size));
-            // Native geometry mode never invents motion for unmatched draws.
-            if ((flags & 32u)==0u) {
-                vec2 fine=smallMotion(lane,origin,size,marked,motionPx);
-                if(marked && mismatch<=0.12) motionPx+=fine;
-            }
+            // A valid geometry vector wins per pixel, not for the entire frame.
+            bool estimate=marked && !geometryMotion;
+            vec2 fine=smallMotion(lane,origin,size,estimate,motionPx);
+            if(estimate && mismatch<=0.12) motionPx+=fine;
+            bool needsSearch=estimate && mismatch>0.12;
+            vec4 tileMatch=searchObjectTile(lane,origin,size,estimate,needsSearch,motionPx,luma(c.rgb));
             // Stencil marks possible object motion, not permanent reactivity.
             // Stable surfaces need the full jitter sequence for reconstruction.
             if ((bits & 0x50u)!=0u) {
                 bool confident=geometryMotion;
-                // HDR inputs share the render extent and linear-light encoding.
-                // Refine only a mismatching character pixel, not the whole frame.
-                if ((flags & 32u)==0u && (flags & 6u)==0u && reprojected && mismatch>0.12 &&
-                    all(equal(src,size))) {
+                // A tile may cross a silhouette. Confirm its motion on the
+                // individual pixel before using it; otherwise retain the camera.
+                if(needsSearch && tileMatch.z>0.5) {
+                    ivec2 hit=ivec2(round(vec2(p)+tileMatch.xy));
+                    ivec2 old=ivec2(round(vec2(p)+motionPx+jitterDelta));
+                    if(all(greaterThanEqual(hit,ivec2(0))) && all(lessThan(hit,size-1)) &&
+                       all(greaterThanEqual(old,ivec2(0))) && all(lessThan(old,size-1))) {
+                        vec3 current=vec3(luma(c.rgb),
+                            luma(texelFetch(displayFrame,min(p+ivec2(1,0),size-1),0).rgb),
+                            luma(texelFetch(displayFrame,min(p+ivec2(0,1),size-1),0).rgb));
+                        float before=patchError(current,old);
+                        float after=patchError(current,hit);
+                        if(before-after>0.004 && after<before*0.85) {
+                            motionPx=tileMatch.xy-jitterDelta;
+                            mismatch=smoothstep(0.04,0.24,after);
+                            confident=true;
+                        }
+                    }
+                }
+                // Sparse or unmatched tiles keep the guarded local fallback.
+                if (needsSearch && !confident) {
                     ivec2 center=ivec2(round(vec2(p)+motionPx+jitterDelta));
                     if(all(greaterThanEqual(center,ivec2(4))) &&
                        all(lessThan(center,size-4))) {

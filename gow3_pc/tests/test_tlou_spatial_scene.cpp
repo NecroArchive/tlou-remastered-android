@@ -31,5 +31,14 @@ int main() {
         const auto ui = Scale(1920,1080,1920,1080,true);
         assert(ui[0] == 1.0f && ui[1] == 1.0f);
     }
-    std::puts("TLOU spatial targets/UI without FSR: PASS");
+    using Vulkan::SceneResolution::ShaderRatioSize;
+    using Vulkan::SceneResolution::Divisor;
+    assert((ShaderRatioSize({640,360},{1280,720})==Size{960,540}));
+    assert((ShaderRatioSize({960,540},{1280,720})==Size{1440,810}));
+    assert((ShaderRatioSize({1280,720},{1920,1080})==Size{1280,720}));
+    assert(Divisor({1280,720},{1280,720},{640,360})==1);
+    assert(Divisor({640,360},{1280,720},{640,360})==2);
+    assert(Divisor({1920,1080},{1280,720},{640,360})==0);
+    assert(Divisor({320,180},{1280,720},{640,360})==0);
+    std::puts("TLOU spatial targets/UI without FSR and native output ratios: PASS");
 }

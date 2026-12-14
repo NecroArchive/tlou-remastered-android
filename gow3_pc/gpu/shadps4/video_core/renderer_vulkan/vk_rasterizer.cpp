@@ -7458,8 +7458,11 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
             std::fflush(stdout);
         }
     }
-    if (std::popcount(key.mrt_mask & 0x7f) >= 5 && db_desc.first &&
-        scene_targets->EligibleScene(texture_cache.GetImage(db_desc.first))) scene_started = true;
+    // TLOU's real geometry is not a five-MRT G-buffer. The verified
+    // full-size scene depth starts its reduced raster domain instead.
+    if ((std::popcount(key.mrt_mask & 0x7f) >= 5 || upscaler->HostSceneFsr()) &&
+        db_desc.first && scene_targets->EligibleScene(texture_cache.GetImage(db_desc.first)))
+        scene_started = true;
     // A proxy attachment cannot represent MSAA or a feedback loop that reads the
     // same image through the guest's native descriptor during this draw.
     bool reduced = scene_started && upscaler->RasterScaling() && key.num_samples == 1;
@@ -7517,7 +7520,8 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
         }
         std::printf("Scene pass: reduced %d %s\n", reduced, why.c_str());
     }
-    push_data.scene_size = reduced ? SceneResolution::Pack(scene_targets->Size()) : 0;
+    push_data.scene_size = reduced ? SceneResolution::Pack(SceneResolution::ShaderRatioSize(
+        scene_targets->Size(),scene_targets->GuestSize())) : 0;
     if (Gow3Stats::enabled) {
         Gow3Stats::reduced_draws.fetch_add(reduced, std::memory_order_relaxed);
         Gow3Stats::scene_draws.fetch_add(scene_started, std::memory_order_relaxed);
@@ -7790,7 +7794,8 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
         const auto proxy = pass_size.value_or(size);
         state.width = proxy.width;
         state.height = proxy.height;
-        target_scale = {float(size.width) / 1920.0f, float(size.height) / 1080.0f};
+        const auto guest=scene_targets->GuestSize();
+        target_scale = {float(size.width) / float(guest.width), float(size.height) / float(guest.height)};
     }
     if (FrameCapture::Active()) {
         std::array<const VideoCore::ImageInfo*, AmdGpu::NUM_COLOR_BUFFERS> colors{};

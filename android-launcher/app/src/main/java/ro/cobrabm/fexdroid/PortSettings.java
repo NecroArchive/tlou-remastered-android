@@ -91,6 +91,11 @@ final class PortSettings {
 
     static String effectiveResolution(SharedPreferences p) {
         if(!fsr3(p)) return p.getString("resolution","original");
+        // Guest allocations, HUD and movie plane always use output pixels.
+        return "720".equals(output(p))?"720":"original";
+    }
+
+    static String fsrRenderResolution(SharedPreferences p) {
         String preset=p.getString("fsr3_preset","quality");
         if("native".equals(preset)) return "720".equals(output(p))?"720":"original";
         boolean performance="performance".equals(preset);
@@ -100,7 +105,7 @@ final class PortSettings {
     }
 
     static String fsrSummary(SharedPreferences p) {
-        String render=effectiveResolution(p);
+        String render=fsrRenderResolution(p);
         return "FSR 3.1 · "+("original".equals(render)?"1080":render)+"p → "+output(p)+"p";
     }
 
@@ -117,15 +122,18 @@ final class PortSettings {
         SharedPreferences p=prefs(context);
         String resolution=compiledAotResolution!=null?compiledAotResolution:
                 effectiveResolution(p);
-        // The proven unified path is mandatory: no legacy proxy/composite mode.
-        // Keep the original movie decoder, scale scene/HUD/aim as one domain.
+        // Keep the guest at the output resolution. Only host scene raster
+        // attachments are reduced, never the guest HUD/movie coordinate domain.
         final String scaledPreset=resolution.equals("720")?"1":
             resolution.equals("540")?"3":resolution.equals("360")?"4":null;
         env.put("TLOU_EXPECT_SCENE_SIZE","1920x1080");
         String mode=upscaler(p);
         boolean nativeAa="native".equals(p.getString("fsr3_preset","quality")) && fsr3(p);
-        boolean temporal="fsr3".equals(mode) && (scaledPreset!=null || nativeAa)
+        boolean temporal="fsr3".equals(mode)
                 && resolution.equals(effectiveResolution(p));
+        final String render=temporal?fsrRenderResolution(p):resolution;
+        final String renderSize=render.equals("720")?"1280x720":
+                render.equals("540")?"960x540":render.equals("360")?"640x360":"1920x1080";
         String spatial="fsr1".equals(mode)?"1":"0";
         env.put("GOW3_FSR1",spatial);
         env.put("GOW3_RCAS",spatial);
@@ -144,20 +152,21 @@ final class PortSettings {
         env.remove("GOW3_UPSCALE_BEFORE_CS");
         env.remove("TLOU_SPATIAL_SCENE");
         env.remove("TLOU_HOST_SCENE_MODE");
-        if(scaledPreset!=null || (temporal && nativeAa)) {
+        if(scaledPreset!=null || temporal) {
             final String actualSize=resolution.equals("720")?"1280x720":
                 resolution.equals("540")?"960x540":resolution.equals("360")?"640x360":"1920x1080";
             if(temporal) {
                 env.put("GOW3_UPSCALER","fsr3");
                 env.put("TLOU_FSR_NATIVE_TRACE","1");
                 env.put("GOW3_CAPTURE_PASSES","512");
-                env.put("GOW3_RENDER_RES",actualSize);
+                env.put("GOW3_RENDER_RES",renderSize);
                 env.put("GOW3_SCENE_SIZE",actualSize);
+                if(!renderSize.equals(actualSize)) env.put("TLOU_HOST_SCENE_MODE","native-hud-fsr");
                 env.put("GOW3_UPSCALE_BEFORE_CS","8bfb95d1");
             }
             env.put("TLOU_UNIFIED_GUEST_UI","1");
             env.put("TLOU_EXPECT_SCENE_SIZE",actualSize);
-            env.put("TLOU_EXPECT_HOST_SCENE",actualSize);
+            env.put("TLOU_EXPECT_HOST_SCENE",renderSize);
             env.put("GOW3_MOVIE_SIZE",actualSize);
         } else {
             env.remove("TLOU_UNIFIED_GUEST_UI");
@@ -284,14 +293,15 @@ final class PortSettings {
         result.append("; host-scene=")
               .append(env.getOrDefault("TLOU_EXPECT_HOST_SCENE","native"));
         result.append("; scene-composite=")
-              .append(env.containsKey("TLOU_UNIFIED_GUEST_UI")?"unified-direct-no-ui-blit":
+              .append(env.containsKey("TLOU_HOST_SCENE_MODE")?"host-scene-native-hdr-native-hud":
+                      env.containsKey("TLOU_UNIFIED_GUEST_UI")?"unified-direct-no-ui-blit":
                       env.containsKey("TLOU_SPATIAL_SCENE")?"proxy-spatial-compat":"native");
         result.append("; spatial-fsr=").append("1".equals(env.get("GOW3_FSR1"))?"on":"off")
               .append("; requested-upscaler=").append(upscaler(prefs(context)))
               .append("; fsr3-preset=").append(prefs(context).getString("fsr3_preset","quality"))
               .append("; output=").append(env.get("GOW3_OUTPUT_RES"))
               .append("; temporal-fsr=").append(env.getOrDefault("GOW3_UPSCALER","off"));
-        if("fsr3".equals(env.get("GOW3_UPSCALER"))) result.append("; fsr-integration=PC-tonemap-pre-HUD-or-native-HDR; motion-blur-renderer=")
+        if("fsr3".equals(env.get("GOW3_UPSCALER"))) result.append("; fsr-integration=HDR-before-exposure-native-output; motion-blur-renderer=")
               .append(env.getOrDefault("GOW3_NO_MOTION_BLUR","0"));
         result.append("; frames-in-flight=").append(env.getOrDefault("GOW3_FRAMES_IN_FLIGHT","0"));
         result.append("; geometry-sync=full");

@@ -69,6 +69,7 @@ public:
     /// Start of a frame in the command stream (display pass).
     bool OnFrameStart();
     bool UnifiedFsr() const { return unified_fsr; }
+    bool HostSceneFsr() const { return host_scene_fsr; }
     bool RenderSizeTarget(u32 w,u32 h) const { return RenderTarget(w,h); }
     void TrackUnifiedDepth(VideoCore::ImageId id, bool depth_only);
     void BeginNativeMotion() { native_camera_valid = native_depth_valid = false; }
@@ -132,7 +133,8 @@ public:
     bool ResolveUnifiedScene(VideoCore::ImageId frame, Display& display, bool srgb, bool sdr);
     void OnUnifiedCompute(VideoCore::ImageId frame);
     void OnUnifiedHdr(VideoCore::ImageId scene);
-    bool NativeHdr() const { return unified_fsr && render_width==target_width && render_height==target_height; }
+    bool NativeHdr() const { return unified_fsr && (host_scene_fsr ||
+        (render_width==target_width && render_height==target_height)); }
     vk::ImageView UnifiedPresentView(vk::Image image, vk::Format format);
     bool DisplayOverride(VAddr address, Display& display);
 
@@ -173,6 +175,7 @@ private:
     /// A target of the patched render size: the game allocates it with aligned dimensions
     /// (a 1916x1078 scene in 1916x1080 targets).
     [[nodiscard]] bool RenderTarget(u32 w, u32 h) const {
+        if (host_scene_fsr) return w==target_width && h==target_height;
         if (!scaled_session) return w == 1920 && h == 1080;
         return w >= render_width && h >= render_height && w < render_width + 8 &&
                h < render_height + 8;
@@ -249,6 +252,7 @@ private:
     bool depth_blit = false;
     bool scaled_session = false;
     bool unified_fsr = false;
+    bool host_scene_fsr = false;
     bool compute_composite_seen = false;
     bool packed_display_supported = false, stencil_mask_supported = false;
     int pending_unified_timing = -1;

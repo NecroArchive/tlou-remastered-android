@@ -70,17 +70,14 @@ bool SceneTargets::ShaderResampled(const VideoCore::Image& image) const {
 // 1 for the scene size, 2 for half resolution (the game's post-processing chain), else 0.
 // Half resolution needs a scene size that halves exactly: the proxy keeps the scene's factor,
 // so the shaders' FragCoord conversion (1920 / scene width) stays correct for it.
-static u32 SizeDivisor(const VideoCore::ImageInfo& i, SceneResolution::Size scene) {
-    if (i.size.width == 1920 && i.size.height == 1080) return 1;
-    if (i.size.width == 960 && i.size.height == 540 && scene.width % 2 == 0 &&
-        scene.height % 2 == 0 && !Gow3Toggle::Disabled(Gow3Toggle::SceneHalfRes)) {
-        return 2;
-    }
-    return 0;
+static u32 SizeDivisor(const VideoCore::ImageInfo& i, SceneResolution::Size scene,
+                       SceneResolution::Size guest) {
+    const auto div=SceneResolution::Divisor({i.size.width,i.size.height},guest,scene);
+    return div==2 && Gow3Toggle::Disabled(Gow3Toggle::SceneHalfRes) ? 0 : div;
 }
 bool SceneTargets::Eligible(const VideoCore::Image& image) const {
     const auto& i = image.info;
-    const u32 div = SizeDivisor(i, size);
+    const u32 div = SizeDivisor(i, size, guest_size);
     if (!div || i.size.depth != 1 || i.resources.layers != 1 || i.num_samples != 1 ||
         i.props.is_block || !image.backing || image.backing->num_samples != 1) {
         return false;
@@ -93,10 +90,10 @@ bool SceneTargets::Eligible(const VideoCore::Image& image) const {
     return Blittable(image.backing->image.image_ci.format) || ShaderResampled(image);
 }
 bool SceneTargets::EligibleScene(const VideoCore::Image& image) const {
-    return image.info.size.width == 1920 && image.info.size.height == 1080 && Eligible(image);
+    return image.info.size.width == guest_size.width && image.info.size.height == guest_size.height && Eligible(image);
 }
 SceneResolution::Size SceneTargets::ProxySize(const VideoCore::Image& image, u32 level) const {
-    const u32 div = std::max(1u, SizeDivisor(image.info, size));
+    const u32 div = std::max(1u, SizeDivisor(image.info, size, guest_size));
     return {std::max(1u, size.width / div >> level), std::max(1u, size.height / div >> level)};
 }
 bool SceneTargets::SetSize(SceneResolution::Size next) {
@@ -119,6 +116,23 @@ void SceneTargets::ResolveAll() {
         }
     }
 }
+void SceneTargets::DiscardForFullOverwrite(VideoCore::Image& image) {
+    if (auto it=entries.find(Key(image.image_uid,0));it!=entries.end())
+        it->second->state.NativeWrite();
+}
+
+vk::ImageView SceneTargets::ReadStencil(VideoCore::ImageId id) {
+    auto& original=*lookup(id,0);
+    auto& e=Get(id);
+    if (!e.stencil_view) {
+        e.stencil_view=Check(instance.GetDevice().createImageViewUnique({
+            .image=e.image,.viewType=vk::ImageViewType::e2D,
+            .format=original.backing->image.image_ci.format,
+            .subresourceRange={vk::ImageAspectFlagBits::eStencil,0,1,0,1}}));
+    }
+    return *e.stencil_view;
+}
+
 void SceneTargets::NativeAccess(VideoCore::Image& image, vk::AccessFlags2 access) {
     if (copying || !image.scene_proxy) return; // most images never had a proxy
     constexpr auto writes = vk::AccessFlagBits2::eShaderWrite | vk::AccessFlagBits2::eTransferWrite |

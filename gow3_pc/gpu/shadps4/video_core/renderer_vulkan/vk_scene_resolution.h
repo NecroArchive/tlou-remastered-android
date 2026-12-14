@@ -25,7 +25,11 @@ public:
     ~SceneTargets();
     bool SetSize(SceneResolution::Size);
     SceneResolution::Size Size() const { return size; }
-    bool Reduced() const { return size != SceneResolution::Size{}; }
+    bool Reduced() const { return size != guest_size; }
+    SceneResolution::Size GuestSize() const { return guest_size; }
+    void SetGuestSize(SceneResolution::Size guest) { guest_size=guest; }
+    vk::ImageView ReadStencil(VideoCore::ImageId);
+    void DiscardForFullOverwrite(VideoCore::Image&);
     /// A reduced proxy can stand in for the image: a 1920x1080 scene target or, scaled by
     /// the same factor, a half-resolution (960x540) one (toggle SceneHalfRes).
     bool Eligible(const VideoCore::Image&) const;
@@ -72,6 +76,7 @@ private:
         u32 level = 0; ///< mip level of the native image this proxy stands for
         VideoCore::UniqueImage image;
         std::vector<std::pair<VideoCore::ImageViewInfo, vk::UniqueImageView>> views;
+        vk::UniqueImageView stencil_view;
         vk::ImageLayout layout = vk::ImageLayout::eUndefined;
         SceneResolution::Coherence state;
     };
@@ -97,6 +102,7 @@ private:
     Runtime& runtime;
     Lookup lookup;
     SceneResolution::Size size;
+    SceneResolution::Size guest_size;
     std::unordered_map<u64, std::unique_ptr<Entry>> entries; ///< by Key(uid, level)
     std::unordered_set<u64> tracked; ///< uids with proxies
     bool copying = false;

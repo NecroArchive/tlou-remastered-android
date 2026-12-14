@@ -230,6 +230,11 @@ TemporalUpscaler::TemporalUpscaler(const Instance& instance_, Scheduler& schedul
             render_height = h;
         }
     }
+    host_scene_fsr=unified_fsr && std::getenv("TLOU_HOST_SCENE_MODE") &&
+        render_width<target_width && render_height<target_height;
+    if (host_scene_fsr) {
+        scene_targets.SetGuestSize({target_width,target_height});
+    }
     // Scene depth copied into the output-size UI depth by a blit (depth aspect).
     const auto features = instance.GetPhysicalDevice()
                               .getFormatProperties(vk::Format::eD32SfloatS8Uint)
@@ -252,6 +257,12 @@ TemporalUpscaler::TemporalUpscaler(const Instance& instance_, Scheduler& schedul
         std::fflush(stdout);
     }
 #endif
+    if (host_scene_fsr) {
+        scene_targets.SetSize(enabled?SceneResolution::Size{render_width,render_height}:
+                                      SceneResolution::Size{target_width,target_height});
+        std::printf("TLOU HDR host scene: guest/HUD %ux%u, raster %ux%u\n",
+                    target_width,target_height,render_width,render_height);
+    }
     Gow3Settings::Get().temporal_aa_available = enabled && !spatial_session && trigger_hash != 0;
     // Games drawn below the output size (see OnComposite).
     if (const char* ps = std::getenv("GOW3_UI_COMPOSITE_PS")) {
@@ -333,7 +344,7 @@ bool TemporalUpscaler::ReducedScene(const VideoCore::Image& color) const {
 }
 
 bool TemporalUpscaler::RasterScaling() const {
-    return !scaled_session && scene_targets.Reduced() && !done_this_frame;
+    return (!scaled_session || host_scene_fsr) && scene_targets.Reduced() && !done_this_frame;
 }
 
 bool TemporalUpscaler::OnFrameStart() {
@@ -398,7 +409,10 @@ bool TemporalUpscaler::OnFrameStart() {
     if (applied_upscaler != upscaler) fsr4_failed = false; // retry after a menu change
     // Dynamic scene resolution scaling (live preset switching) works on all GPUs.
     // On GPUs without D32S8 blit support, UI depth is cleared instead of copied from scene.
-    if (!scaled_session) {
+    if (host_scene_fsr) {
+        scene_targets.SetSize(active?SceneResolution::Size{render_width,render_height}:
+                                     SceneResolution::Size{target_width,target_height});
+    } else if (!scaled_session) {
         // Spatial-only TLOU uses reduced render proxies even with FSR explicitly
         // disabled. Retaining the original 1080p guest allocations keeps the
         // aiming coordinates and UI aligned.
@@ -1472,7 +1486,7 @@ void TemporalUpscaler::OnNativeMotionConstants(const TlouNativeCamera::Constants
 void TemporalUpscaler::OnNativeMotionDepth(VideoCore::ImageId id) {
     if (!unified_fsr || !id) return;
     const auto& d = texture_cache.GetImage(id).info;
-    if (d.size.width != render_width || d.size.height != render_height || d.num_samples != 1 ||
+    if (!RenderTarget(d.size.width,d.size.height) || d.num_samples != 1 ||
         (d.pixel_format != vk::Format::eD32SfloatS8Uint && d.pixel_format != vk::Format::eD32Sfloat)) return;
     camera_motion.OnGBufferPass(id);
     native_depth_valid = true;
@@ -1482,7 +1496,7 @@ void TemporalUpscaler::OnNativeMotionDepth(VideoCore::ImageId id) {
 void TemporalUpscaler::TrackUnifiedDepth(VideoCore::ImageId id, bool depth_only) {
     if (!Active() || depth_prepass || (camera_motion.Depth() && !depth_only)) return;
     const auto& d = texture_cache.GetImage(id).info;
-    if (d.size.width != render_width || d.size.height != render_height || d.num_samples != 1 ||
+    if (!RenderTarget(d.size.width,d.size.height) || d.num_samples != 1 ||
         (d.pixel_format != vk::Format::eD32SfloatS8Uint &&
          d.pixel_format != vk::Format::eD32Sfloat)) return;
     camera_motion.OnGBufferPass(id);
@@ -1581,18 +1595,28 @@ void TemporalUpscaler::EncodeUnifiedDisplay(DisplayImage& source, DisplayImage& 
 // Native AA, like PC: reconstruct the actual RGBA16F source of 8bfb95d1,
 // then let all original exposure, postprocess and HUD passes run on it.
 void TemporalUpscaler::OnUnifiedHdr(VideoCore::ImageId scene) {
-    if (!NativeHdr() || !Active() || done_this_frame || !scene ||
-        !native_camera_valid || !native_depth_valid || !camera_motion.CurrentDepthReady()) return;
+    if (!NativeHdr() || done_this_frame || !scene) return;
     auto& color=texture_cache.GetImage(scene);
     if (color.info.pixel_format!=vk::Format::eR16G16B16A16Sfloat ||
-        color.info.size.width!=render_width || color.info.size.height!=render_height ||
+        !RenderTarget(color.info.size.width,color.info.size.height) ||
         color.info.num_samples!=1 || !(color.usage_flags & vk::ImageUsageFlagBits::eTransferDst)) return;
+    if (!Active() || !native_camera_valid || !native_depth_valid || !camera_motion.CurrentDepthReady() ||
+        (host_scene_fsr && (!scene_targets.EligibleScene(color) ||
+         !scene_targets.EligibleScene(texture_cache.GetImage(camera_motion.Depth()))))) {
+        // No fabricated temporal input. Native post/HUD stay full size and
+        // Runtime resolves the scene proxy when the guest first reads it.
+        if (host_scene_fsr) { done_this_frame=true; reset=true; }
+        return;
+    }
     if (unified_srgb) reset=true;
     unified_srgb=false;
     ldr_target=scene;
     RunScaled(true,true);
-    if (!ui_phase) { FinishCompositeTiming(); return; }
+    if (!ui_phase) { done_this_frame=true; FinishCompositeTiming(); return; }
     scheduler.EndRendering();
+    // The HDR reconstruction overwrites every output pixel; never blit
+    // the old low-resolution scene into the guest just before replacing it.
+    if (host_scene_fsr) scene_targets.DiscardForFullOverwrite(color);
     runtime.Transit(&color,vk::ImageLayout::eTransferDstOptimal,
         vk::PipelineStageFlagBits2::eTransfer,vk::AccessFlagBits2::eTransferWrite);
     runtime.FlushBarriers();
@@ -1606,13 +1630,15 @@ void TemporalUpscaler::OnUnifiedHdr(VideoCore::ImageId scene) {
     const vk::ImageCopy copy{
         .srcSubresource={vk::ImageAspectFlagBits::eColor,0,0,1},
         .dstSubresource={vk::ImageAspectFlagBits::eColor,0,0,1},
-        .extent={render_width,render_height,1}};
+        .extent={target_width,target_height,1}};
     cmd.copyImage(vk::Image(ui_image),vk::ImageLayout::eGeneral,color.GetImage(),
         vk::ImageLayout::eTransferDstOptimal,copy);
     // Destination remains tracked as a transfer write; the real postprocess
     // binding transitions it to read. Do not redirect or upscale its HUD.
     ui_phase=false;
     ++native_hdr_frames;
+    if (const char* trace=std::getenv("TLOU_FSR_NATIVE_TRACE");trace && trace[0]=='1' &&
+        (native_hdr_frames==120 || native_hdr_frames==2000)) FrameCapture::Request();
     FinishCompositeTiming();
 }
 
@@ -1671,8 +1697,8 @@ bool TemporalUpscaler::ResolveUnifiedScene(VideoCore::ImageId frame, Display& di
         resolved=ui_phase;
         if(resolved) display={vk::Image(ui_image),ui_format,ui_width,ui_height};
     }
-    if (!resolved && !depth) ++unified_skip_depth;
-    else if (!resolved && !supported) ++unified_skip_format;
+    if (!compute_composite_seen && !resolved && !depth) ++unified_skip_depth;
+    else if (!compute_composite_seen && !resolved && !supported) ++unified_skip_format;
     if (resolved) {
         ++unified_resolves;
         // Record two bounded render graphs from real gameplay, not the
@@ -2064,7 +2090,8 @@ void TemporalUpscaler::RunScaled(bool hdr, bool include_composite) {
     const auto [w, h] = SceneSize(iw, ih);
     const u32 ow = target_width, oh = target_height;
     const bool native_motion = unified_fsr && native_camera_valid && native_depth_valid &&
-        depth.info.size.width == w && depth.info.size.height == h;
+        (host_scene_fsr ? RenderTarget(depth.info.size.width,depth.info.size.height) :
+                          depth.info.size.width == w && depth.info.size.height == h);
     if (unified_fsr && native_motion != last_native_motion) reset = true;
     if ((!unified_fsr && (depth.info.size.width != iw || depth.info.size.height != ih)) ||
         w > ow || h > oh) {
@@ -2089,7 +2116,7 @@ void TemporalUpscaler::RunScaled(bool hdr, bool include_composite) {
     vk::Image depth_image = depth.GetImage(), color_image = color.GetImage();
     vk::ImageView depth_view{}, color_view{};
     u32 source_width = iw, source_height = ih;
-    if (!scaled_session) {
+    if (!scaled_session || host_scene_fsr) {
         VideoCore::ImageViewInfo ci, di;
         ci.format = color.info.pixel_format;
         di.format = depth_format;
@@ -2179,7 +2206,8 @@ void TemporalUpscaler::RunScaled(bool hdr, bool include_composite) {
         // identification to an FSR reactive mask, not a fabricated velocity.
         const bool stencil = stencil_mask_supported && native_motion && depth_format==vk::Format::eD32SfloatS8Uint &&
             bool(depth.usage_flags & vk::ImageUsageFlagBits::eSampled);
-        const auto stencil_view=stencil?CachedView(depth,depth_format,vk::ImageAspectFlagBits::eStencil):vk::ImageView{};
+        const auto stencil_view=stencil?(host_scene_fsr?scene_targets.ReadStencil(camera_motion.Depth()):
+            CachedView(depth,depth_format,vk::ImageAspectFlagBits::eStencil)):vk::ImageView{};
         if(stencil) ++stencil_frames;
         const std::array<vk::ImageView, 7> views{*unified_views[slot], *motion_view,
             *reactive_view, color_view, *unified_views[slot ^ 1], depth_view,stencil_view};

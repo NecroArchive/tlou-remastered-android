@@ -25,8 +25,13 @@ public class FsrPresetTest {
             {"quality","1080","720","1280x720","1920x1080"},
             {"performance","1080","540","960x540","1920x1080"}}) {
             p.edit().putString("fsr3_preset",row[0]).putString("fsr3_output",row[1]).commit();
-            assertEquals(row[2],PortSettings.effectiveResolution(p));
-            PortSettings.environment(context,env,row[2]);
+            String guest="720".equals(row[1])?"720":"original";
+            assertEquals(guest,PortSettings.effectiveResolution(p));
+            assertEquals(row[2],PortSettings.fsrRenderResolution(p));
+            PortSettings.environment(context,env,guest);
+            assertEquals("native-hud-fsr",env.get("TLOU_HOST_SCENE_MODE"));
+            assertEquals(row[4],env.get("TLOU_EXPECT_SCENE_SIZE"));
+            assertEquals(row[4],env.get("GOW3_MOVIE_SIZE"));
             assertEquals("fsr3",env.get("GOW3_UPSCALER"));
             assertEquals("0",env.get("GOW3_FSR1"));
             assertEquals(row[3],env.get("GOW3_RENDER_RES"));
@@ -36,7 +41,7 @@ public class FsrPresetTest {
             TlouDevicePolicy.configureFsrPresent(env);
             assertEquals(row[4],env.get("GOW3_SCREEN_W")+"x"+env.get("GOW3_SCREEN_H"));
         }
-        PortSettings.environment(context,env,"original");
+        PortSettings.environment(context,env,"360");
         assertEquals("off",env.get("GOW3_UPSCALER"));
         assertFalse(env.containsKey("GOW3_RENDER_RES"));
         p.edit().putString("upscaler","off").commit();

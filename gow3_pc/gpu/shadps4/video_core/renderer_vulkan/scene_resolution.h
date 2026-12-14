@@ -18,6 +18,18 @@ inline Size ForPreset(int preset, Size output = {}) {
             uint32_t(std::max(1l, std::lround(output.height / scale / 2)) * 2)};
 }
 constexpr uint32_t Pack(Size size) { return size.width | (size.height << 16); }
+// Existing shader ABI divides 1920/1080 by the packed dimensions. Encode
+// the real guest/render ratio without changing SPIR-V or pipeline cache keys.
+constexpr Size ShaderRatioSize(Size render, Size guest) {
+    return {uint32_t(uint64_t(render.width)*1920/guest.width),
+            uint32_t(uint64_t(render.height)*1080/guest.height)};
+}
+constexpr uint32_t Divisor(Size surface, Size guest, Size render) {
+    if (surface==guest) return 1;
+    if (surface.width*2==guest.width && surface.height*2==guest.height &&
+        render.width%2==0 && render.height%2==0) return 2;
+    return 0;
+}
 constexpr Size Unpack(uint32_t packed) {
     return packed ? Size{packed & 65535u, packed >> 16} : Size{};
 }

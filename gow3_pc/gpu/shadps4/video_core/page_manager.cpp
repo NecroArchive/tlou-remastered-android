@@ -21,6 +21,7 @@
 #include "core/memory.h"
 #include "core/signals.h"
 #include "video_core/page_manager.h"
+#include "video_core/buffer_cache/tlou_wait_policy.h"
 #include "video_core/page_state.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 
@@ -197,20 +198,15 @@ struct PageManager::Impl {
         // (a rooftop level: a read-modify-write into a page a readback still protected, the
         // game frozen; shorter loops were hitches). After 4 faults in a row on the same page the
         // readbacks holding it land (Rasterizer::ReleaseStuckPage).
-        thread_local VAddr last_fault_page = 0;
-        thread_local u32 fault_repeats = 0;
+        thread_local Detail::ReadWatchRetries retries;
         const VAddr fault_page = addr & ~VAddr(4095);
-        if (fault_page != last_fault_page) {
-            last_fault_page = fault_page;
-            fault_repeats = 0;
-        } else if (++fault_repeats >= 4 && self && (addr >> PM_PAGE_BITS) < NUM_ADDRESS_PAGES &&
-                   self->cached_pages[addr >> PM_PAGE_BITS].num_read_watchers != 0) {
-            // (Only guest addresses: the SRT walker's garbage pointers fault at -1, reported for
-            // non-canonical addresses; indexing the page table with that faulted inside this
-            // handler, again and again: the game froze, 18 Oct evening.)
-            // Only a read-protected page (a readback holds it) can keep an instruction faulting;
-            // write faults repeat on hot pages the GPU keeps writing (not stuck).
-            fault_repeats = 0;
+        // Addresses outside the guest mapping must never index the watcher table.
+        const auto watched = [addr] {
+            return self && (addr >> PM_PAGE_BITS) < NUM_ADDRESS_PAGES &&
+                   __atomic_load_n(&self->cached_pages[addr >> PM_PAGE_BITS].num_read_watchers,
+                                   __ATOMIC_RELAXED) != 0;
+        };
+        if (retries.Enter(fault_page) && watched()) {
             rasterizer->ReleaseStuckPage(fault_page, Common::IsWriteError(context), is_gpu_thread);
         }
         if (Common::IsWriteError(context)) {
@@ -231,6 +227,9 @@ struct PageManager::Impl {
             Gow3Stats::Timer timer{Gow3Stats::t_read_faults};
             const auto start = std::chrono::steady_clock::now();
             const bool handled = rasterizer->ReadMemory(addr, 8, is_gpu_thread);
+            // In particular a read beside an EOP result can be satisfied by
+            // ReadMemory without waiting. Do not carry it into the next submission.
+            retries.ResolvedRead(handled, watched());
             NoteReadFault(context, addr, is_gpu_thread, std::chrono::steady_clock::now() - start);
             return handled;
         }

@@ -26,6 +26,7 @@
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/amdgpu/pm4_cmds.h"
 #include "video_core/buffer_cache/buffer.h"
+#include "video_core/buffer_cache/tlou_wait_policy.h"
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/buffer_cache/tlou_stream_copy_context.h"
 #include "video_core/buffer_cache/tlou_clean_buffer_upload.h"
@@ -807,6 +808,25 @@ void BufferCache::RunGuestCopy(const Gow3Copy::Item& item) {
 // idle most of the time); PoolSmallCopies (toggle 524288) batches them for the copy threads.
 void BufferCache::SmallGuestCopy(const Gow3Copy::Item& item) {
     if (scheduler.IsRecordingDeferred() && !Gow3Toggle::Disabled(Gow3Toggle::PoolSmallCopies)) {
+#ifdef __ANDROID__
+        // The destination is freshly reserved staging/stream memory. Use the
+        // original sparse copy and non-coherent flush in caller order when
+        // neither the recorder nor the copy pool has an older dependency.
+        static const bool cortex = [] {
+            const char* flag = std::getenv("TLOU_AOT_CORTEX_RENDER");
+            return flag && flag[0] == '1' && !flag[1];
+        }();
+        if (cortex && item.size <= 4096) {
+            static thread_local Detail::InlineUploadBudget budget;
+            if (budget.Admit(scheduler.GuestWriteEpoch(), item.size,
+                             scheduler.GuestCopiesComplete() && Gow3Copy::Idle())) {
+                item.run(item);
+                ++inline_uploads;
+                inline_upload_bytes += item.size;
+                return;
+            }
+        }
+#endif
         // Experimental: avoid a virtual record command and a release-store
         // for every stream buffer. Only consecutive host copies in the same
         // unpublished Vulkan command chunk can be grouped. On any other
@@ -1357,7 +1377,10 @@ void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool as
         return on;
     }();
     u64 deferred_tick = 0;
-    bool allow_defer = no_block && is_write && !assume_locks;
+    // A guest read can also rendezvous with an already submitted producer.
+    // The guest holds no renderer state. Re-run the lookup on the command
+    // thread after waking, including the exact-byte and ownership checks.
+    bool allow_defer = no_block && !assume_locks;
     // gow3 26 Oct 2026 diagnostics (GOW3_FAULT_TIMES=1): how the request ended, and when the GPU
     // command thread took it (TakeWriteFaultNote).
     const char* path = "";
@@ -1374,6 +1397,13 @@ void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool as
                 ++addresses[device_addr];
             }
         }
+        const auto defer_submitted = [&](u64 tick) {
+            if (!allow_defer || !Detail::CanWaitOnGuest(allow_defer, tick,
+                    scheduler.CurrentTick(), scheduler.GetWorkSemaphore()->IsFree(tick))) return false;
+            deferred_tick = tick;
+            ++guest_rendezvous;
+            return true;
+        };
         if (!is_write && !pending_readbacks.empty()) {
             // A read of a page whose GPU data is still on its way back (read-protected by
             // DownloadRangesAsync): that readback completes and unprotects it. Other GPU data
@@ -1409,6 +1439,7 @@ void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool as
                     }
                     return;
                 }
+                if (defer_submitted(tick)) return;
                 const auto wait_start = std::chrono::steady_clock::now();
                 CompleteReadbacks(true, tick);
                 g_read_wait_us += std::chrono::duration_cast<std::chrono::microseconds>(
@@ -1503,6 +1534,7 @@ void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool as
             // The newest GPU data of the written bytes is on its way back: wait for that
             // readback only, not for all GPU work.
             if (const u64 tick = PendingReadbackTick(device_addr, size, true)) {
+                if (defer_submitted(tick)) return;
                 wait_note = lazy_pages.contains(page) ? "readback waited (shared page), "
                                                       : "readback waited, ";
                 ++g_readback_waits;
@@ -1854,6 +1886,7 @@ void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool as
             if (wait_page_read && arena_host_mapped && !instance.GetCopyQueue() &&
                 device_addr + size <= page + 4096) {
                 if (const u64 tick = FetchableWindowTick(page, false)) {
+                    if (defer_submitted(tick)) return;
                     scheduler.GetWorkSemaphore()->Wait(tick);
                     if (ReadFinishedGpuPage(page)) {
                         ++g_waited_page_reads;

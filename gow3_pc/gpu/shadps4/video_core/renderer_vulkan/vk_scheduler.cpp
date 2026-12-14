@@ -453,6 +453,8 @@ void Scheduler::KickRecording(bool force) {
                 free_chunks.pop_back();
             }
         }
+        // Published under recorder_mutex before the recorder can dequeue.
+        recorder_outstanding.store(true, std::memory_order_release);
         wake = recorder_sleeping;
         queued_chunks.store(recorder_queue.size(), std::memory_order_release);
     }
@@ -471,9 +473,15 @@ void Scheduler::SyncRecording() {
         return;
     }
     KickRecording(true);
+    // A queue depth of zero alone is insufficient: the last chunk can
+    // still be executing. Pair with the release after Execute and recycle.
+    if (!recorder_outstanding.load(std::memory_order_acquire)) return;
     Gow3Stats::WaitTimer timer{Gow3Stats::sync_recording_ns};
     std::unique_lock lk{recorder_mutex};
+    if (recorder_queue.empty() && !recorder_busy) return;
+    ++recorder_waiters;
     recorder_idle_cv.wait(lk, [this] { return recorder_queue.empty() && !recorder_busy; });
+    --recorder_waiters;
 }
 
 void Scheduler::RecorderThread(std::stop_token stoken) {
@@ -545,7 +553,10 @@ void Scheduler::RecorderThread(std::stop_token stoken) {
             }
             if (recorder_queue.empty()) {
                 recorder_busy = false;
-                recorder_idle_cv.notify_all();
+                recorder_outstanding.store(false, std::memory_order_release);
+                // Registration and the transition to idle share this mutex.
+                // Sequence waiters are notified separately by their copy.
+                if (recorder_waiters) recorder_idle_cv.notify_all();
             } else {
                 chunk = std::move(recorder_queue.front());
                 recorder_queue.pop_front();

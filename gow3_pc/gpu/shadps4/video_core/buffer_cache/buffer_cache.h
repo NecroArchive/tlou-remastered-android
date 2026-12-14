@@ -280,10 +280,11 @@ public:
         }
         return std::format("{} page write records ({} entries), {} lazy pages, {} hot windows, {} "
                            "arenas, {} pending readbacks, {} GPU-written ranges; {} live arenas, "
-                           "{} MiB live arena address ranges",
+                           "{} MiB live arena address ranges; cumulative inline-uploads={} "
+                           "inline-bytes={} guest-producer-waits={}",
                            page_writes.size(), entries, lazy_pages.size(), cpu_write_hot.size(),
                            arenas.size(), pending_readbacks.size(), gpu_modified_ranges.Count(),
-                           live_arenas, live_bytes >> 20);
+                           live_arenas, live_bytes >> 20, inline_uploads, inline_upload_bytes, guest_rendezvous);
     }
     /// Labels NoteCpuWrite found inside a pending readback since the last call (statistics).
     static u32 TakeLabelsInReadbacks();
@@ -890,6 +891,7 @@ private:
         SnapshotBytes before;
     };
     PageManager* page_manager = nullptr;
+    u64 inline_uploads = 0, inline_upload_bytes = 0, guest_rendezvous = 0;
     std::deque<PendingReadback> pending_readbacks;
     /// gow3 25 Oct 2026: the 1 MiB windows the pieces of pending readbacks touch, with how many
     /// readbacks touch each (kept with pending_readbacks). A write into none of them needs no

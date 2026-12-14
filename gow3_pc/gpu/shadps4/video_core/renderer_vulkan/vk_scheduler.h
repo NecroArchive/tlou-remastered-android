@@ -1185,6 +1185,8 @@ private:
     std::deque<std::unique_ptr<RecordChunk>> recorder_queue;
     std::vector<std::unique_ptr<RecordChunk>> free_chunks;
     bool recorder_busy = false;
+    std::atomic<bool> recorder_outstanding{false};
+    unsigned recorder_waiters = 0; // guarded by recorder_mutex
     std::atomic<size_t> queued_chunks{0}; ///< recorder_queue.size() for lock-free polling
     std::atomic<u64> recorder_host_copy_items{0}; // one increment per completed chunk
     std::atomic<u64> recorder_host_copy_groups{0}; // groups, not Vulkan calls

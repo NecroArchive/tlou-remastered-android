@@ -39,6 +39,7 @@
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
+#include "video_core/renderer_vulkan/vk_shader_util.h"
 #include "video_core/renderer_vulkan/tlou_physics_readback.h"
 #include "video_core/renderer_vulkan/tlou_auto_readback.h"
 #include "video_core/renderer_vulkan/ring_binding_cursor.h"
@@ -3615,6 +3616,16 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     if (ExecuteShaderHLE(cs, Regs(), cs_program, *this)) {
         return;
     }
+    // Both low-resolution blur writers have only the 440ca07c composite
+    // consumer in the captured graph. Never skip until its shader module
+    // has been successfully patched; unknown permutations keep producers.
+    if (upscaler->UnifiedFsr() && TlouFsrBlurBypassReady() &&
+        (cs.pgm_hash==0xdd3851a0 || cs.pgm_hash==0x0eeec117)) {
+        static u64 skipped=0;
+        if ((++skipped % 600)==2) std::printf("TLOU FSR blur: skipped dispatches=%llu\n",
+            static_cast<unsigned long long>(skipped));
+        return;
+    }
     // Read the live descriptor identities of the two verified motion blur
     // consumers. Do not bind these to FSR until their scale/sign/composition
     // has been established from the original shader.
@@ -7077,6 +7088,24 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                 image_id, desc, memo_entry ? &memo_entry->view_memo : nullptr, !on_helper);
             const auto binding = image.binding;
 
+            // dbdfaf50 samples normalized depth and emits both blur vectors.
+            // Keep the exact reduced depth on GPU, avoiding a full-size
+            // depth/stencil resolve just to sample it back at 360p/540p.
+            if (native_velocity && upscaler->HostSceneFsr() && !is_storage &&
+                !binding.force_general && !binding.is_target && stage.images.size()==1 &&
+                binding_index==0 && image.info.props.is_depth &&
+                scene_targets->EligibleScene(image) && !image_desc_storage.empty() &&
+                desc.view_info.range.base.level==0 && desc.view_info.range.extent.levels==1) {
+                upscaler->OnNativeMotionDepth(image_id);
+                const auto proxy=scene_targets->Read(image_id,desc.view_info,
+                    vk::PipelineStageFlagBits2::eFragmentShader,vk::AccessFlagBits2::eShaderRead);
+                image.usage.texture=1u;
+                image_infos.emplace_back(VK_NULL_HANDLE,proxy.view,proxy.layout);
+                if (FrameCapture::Active()) FrameCapture::Sampled(image.info,false);
+                set_ok=false;
+                ++proxy_samples;
+                continue;
+            }
             // gow3: a proxied scene image sampled with normalized coordinates reads the proxy:
             // no resample to the native size (the native image is not touched).
             if (binding_proxy_ok[binding_index] && !is_storage && !binding.force_general &&
@@ -7589,7 +7618,8 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
         attachment.is_clear = is_clear;
 
         if (reduced) {
-            const auto target = scene_targets->Attachment(image_id, desc.view_info);
+            const auto target = scene_targets->Attachment(image_id, desc.view_info,
+                upscaler->HostSceneFsr() && is_clear);
             attachment.image_view = target.view;
             attachment.image_layout = target.layout;
         }
@@ -7710,7 +7740,10 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
         }
 
         if (reduced) {
-            const auto target = scene_targets->Attachment(image_id, desc.view_info);
+            const bool full_clear=attachment.has_depth && attachment.depth_clear &&
+                (!has_stencil || (attachment.has_stencil && attachment.stencil_clear));
+            const auto target = scene_targets->Attachment(image_id, desc.view_info,
+                upscaler->HostSceneFsr() && full_clear);
             attachment.image_view = target.view;
             attachment.image_layout = target.layout;
         }

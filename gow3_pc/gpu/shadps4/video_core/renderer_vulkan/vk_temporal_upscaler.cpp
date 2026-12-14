@@ -1637,6 +1637,7 @@ void TemporalUpscaler::OnUnifiedHdr(VideoCore::ImageId scene) {
     // binding transitions it to read. Do not redirect or upscale its HUD.
     ui_phase=false;
     ++native_hdr_frames;
+    if(host_scene_fsr && native_hdr_frames%300==0) scene_targets.ReportCopies();
     if (const char* trace=std::getenv("TLOU_FSR_NATIVE_TRACE");trace && trace[0]=='1' &&
         (native_hdr_frames==120 || native_hdr_frames==2000)) FrameCapture::Request();
     FinishCompositeTiming();

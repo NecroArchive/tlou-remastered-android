@@ -585,7 +585,7 @@ bool PipelineCache::QueueShader(Program& program, HwStage stage, SwStage l_stage
                                     build->permutation, "spv");
         const auto& effective_spv = patch && EmulatorSettings.IsPatchShaders() ? *patch : spv;
         TlouNativeFsrTrace::Capture(build->info.pgm_hash, build->permutation, effective_spv);
-        build->module = CompileSPV(effective_spv, instance.GetDevice());
+        build->module = CompileGuestSPV(effective_spv, instance.GetDevice(),build->info.pgm_hash);
         build->binary = std::move(spv);
         build->ir.reset();
         compiler_pools.Recycle(std::move(build->pools));
@@ -1985,9 +1985,9 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
     TlouNativeFsrTrace::Capture(info.pgm_hash, perm_idx, is_patched ? *patch : spv);
     if (is_patched) {
         LOG_INFO(Loader, "Loaded patch for {} shader {:#x}", info.hw_stage, info.pgm_hash);
-        module = CompileSPV(*patch, instance.GetDevice());
+        module = CompileGuestSPV(*patch, instance.GetDevice(),info.pgm_hash);
     } else {
-        module = CompileSPV(spv, instance.GetDevice());
+        module = CompileGuestSPV(spv, instance.GetDevice(),info.pgm_hash);
     }
 
     const auto name = GetShaderName(info.hw_stage, info.pgm_hash, perm_idx);

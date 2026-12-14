@@ -32,6 +32,20 @@ vec3 srgbToLinear(vec3 c) {
                c/12.92,lessThanEqual(c,vec3(0.04045)));
 }
 float luma(vec3 c) { return sqrt(max(dot(c,vec3(0.2126,0.7152,0.0722)),0.0)); }
+#ifdef TLOU_STENCIL
+float patchError(ivec2 q,ivec2 old,ivec2 extent) {
+    float sum=0.0;
+    const ivec2 taps[3]=ivec2[3](ivec2(0),ivec2(1,0),ivec2(0,1));
+    for(int i=0;i<3;i++) {
+        ivec2 a=clamp(q+taps[i],ivec2(0),extent-1);
+        ivec2 b=clamp(old+taps[i],ivec2(0),extent-1);
+        float x=luma(texelFetch(displayFrame,a,0).rgb);
+        float y=luma(texelFetch(previousFrame,b,0).rgb);
+        sum+=abs(x-y);
+    }
+    return sum/3.0;
+}
+#endif
 void main() {
     ivec2 size=imageSize(nextFrame);
     ivec2 p=ivec2(gl_GlobalInvocationID.xy);
@@ -84,7 +98,33 @@ void main() {
             // Mark only PC-identified character stencil bits. A conservative
             // reactive floor/boost rejects more history during animation.
             uint bits=texelFetch(nativeStencil,p,0).r;
-            if ((bits & 0x50u)!=0u) mismatch=max(mismatch,0.15+0.65*mismatch);
+            if ((bits & 0x50u)!=0u) {
+                bool confident=false;
+                // HDR inputs share the render extent and linear-light encoding.
+                // Refine only a mismatching character pixel, not the whole frame.
+                if ((flags & 6u)==0u && mismatch>0.12 && mismatch<0.99 &&
+                    all(equal(src,size))) {
+                    ivec2 center=ivec2(round(vec2(p)+motionPx+jitterDelta));
+                    if(all(greaterThanEqual(center,ivec2(4))) &&
+                       all(lessThan(center,size-4))) {
+                        float base=patchError(p,center,size), bestCost=base, second=base;
+                        ivec2 bestOffset=ivec2(0);
+                        for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++) {
+                            if(x==0 && y==0) continue;
+                            ivec2 offset=ivec2(x,y)*2;
+                            float e=patchError(p,center+offset,size)+0.006;
+                            if(e<bestCost){second=bestCost;bestCost=e;bestOffset=offset;}
+                            else second=min(second,e);
+                        }
+                        if(base-bestCost>0.025 && second-bestCost>0.008 && bestCost<base*0.7) {
+                            motionPx+=vec2(bestOffset);
+                            mismatch=smoothstep(0.04,0.24,bestCost);
+                            confident=true;
+                        }
+                    }
+                }
+                mismatch=max(mismatch,confident?0.05+0.4*mismatch:0.15+0.65*mismatch);
+            }
 #endif
         }
         imageStore(nextFrame,p,c);

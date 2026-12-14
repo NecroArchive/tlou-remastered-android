@@ -11,6 +11,8 @@
 #include <vector>
 #include "common/assert.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
+#include "video_core/renderer_vulkan/tlou_fsr_blur.h"
+#include <cstring>
 
 namespace Vulkan {
 
@@ -147,6 +149,35 @@ vk::ShaderModule CompileSPV(std::span<const u32> code, vk::Device device) {
     ASSERT_MSG(module_result == vk::Result::eSuccess, "Failed to compile SPIR-V shader: {}",
                vk::to_string(module_result));
     RetainShaderSource(device,module,code);
+    return module;
+}
+
+namespace {
+std::atomic<bool> blur_patched{false}, blur_rejected{false};
+bool FsrBlurRequested() {
+    static const bool on=[] {
+        const char* fsr=std::getenv("GOW3_UPSCALER");
+        const char* flag=std::getenv("TLOU_FSR_BYPASS_BLUR");
+        return fsr && std::strcmp(fsr,"fsr3")==0 && flag && flag[0]=='1';
+    }();
+    return on;
+}
+}
+bool TlouFsrBlurBypassReady() {
+    return FsrBlurRequested() && blur_patched.load(std::memory_order_acquire) &&
+           !blur_rejected.load(std::memory_order_acquire);
+}
+vk::ShaderModule CompileGuestSPV(std::span<const u32> code, vk::Device device, u64 hash) {
+    if (hash!=0x440ca07c || !FsrBlurRequested()) return CompileSPV(code,device);
+    std::vector<u32> patched(code.begin(),code.end());
+    if (!TlouFsrBlur::Patch(patched)) {
+        if (!blur_rejected.exchange(true))
+            std::printf("TLOU FSR blur: unknown composite permutation, keep blur producers\n");
+        return CompileSPV(code,device);
+    }
+    auto module=CompileSPV(patched,device);
+    if (!blur_patched.exchange(true))
+        std::printf("TLOU FSR blur: verified UBO[88] bit 3 bypass; sharp branch retained\n");
     return module;
 }
 

@@ -162,7 +162,18 @@ void SceneTargets::Transition(Entry& e, vk::ImageAspectFlags aspect, vk::ImageLa
     });
     e.layout = layout;
 }
+void SceneTargets::ReportCopies() {
+    std::printf("TLOU FSR proxy: fill=%llu resolve=%llu depth=%llu dst-pixels=%llu clear-discard=%llu (interval)\n",
+        (unsigned long long)copy_fill,(unsigned long long)copy_resolve,(unsigned long long)copy_depth,
+        (unsigned long long)copy_pixels,(unsigned long long)clear_discard);
+    copy_fill=copy_resolve=copy_depth=copy_pixels=clear_discard=0;
+}
 void SceneTargets::Copy(Entry& e, VideoCore::Image& original, bool to_native) {
+    if(to_native) ++copy_resolve; else ++copy_fill;
+    if(original.info.props.is_depth) ++copy_depth;
+    copy_pixels+=to_native?u64(std::max(1u,original.info.size.width>>e.level))*
+        std::max(1u,original.info.size.height>>e.level):
+        u64(e.image.image_ci.extent.width)*e.image.image_ci.extent.height;
     copying = true;
     scheduler.EndRendering();
     const Runtime::TransferMark mark{runtime, to_native ? "scene proxy resolve" : "scene proxy fill",
@@ -398,13 +409,15 @@ vk::Pipeline SceneTargets::ResamplePipeline(vk::Format format, bool stencil) {
     resample_pipelines.emplace_back(key, std::move(pipeline));
     return result;
 }
-SceneTargets::Entry& SceneTargets::Get(VideoCore::ImageId id, u32 level) {
+SceneTargets::Entry& SceneTargets::Get(VideoCore::ImageId id, u32 level, bool full_clear) {
     auto& original = *lookup(id, 0);
     const u64 key = Key(original.image_uid, level);
     // A draw has up to six targets, mostly the same as the previous draw's.
     for (const auto& [recent_key, recent_entry] : recent) {
         if (recent_entry && recent_key == key) {
-            if (!recent_entry->state.valid) Copy(*recent_entry, original, false);
+            if (!recent_entry->state.valid) {
+                if(full_clear) ++clear_discard; else Copy(*recent_entry, original, false);
+            }
             return *recent_entry;
         }
     }
@@ -425,7 +438,9 @@ SceneTargets::Entry& SceneTargets::Get(VideoCore::ImageId id, u32 level) {
         tracked.insert(original.image_uid);
     }
     recent[recent_next++ % recent.size()] = {key, entry.get()};
-    if (!entry->state.valid) Copy(*entry, original, false);
+    if (!entry->state.valid) {
+        if(full_clear) ++clear_discard; else Copy(*entry, original, false);
+    }
     return *entry;
 }
 vk::ImageView SceneTargets::View(Entry& e, const VideoCore::Image& original,
@@ -444,9 +459,9 @@ vk::ImageView SceneTargets::View(Entry& e, const VideoCore::Image& original,
     return result;
 }
 SceneTargets::Target SceneTargets::Attachment(VideoCore::ImageId id,
-                                               const VideoCore::ImageViewInfo& info) {
+                                               const VideoCore::ImageViewInfo& info, bool full_clear) {
     auto& original = *lookup(id, 0);
-    auto& e = Get(id, info.range.base.level);
+    auto& e = Get(id, info.range.base.level,full_clear);
     const bool depth = original.info.props.is_depth;
     const auto layout = depth ? vk::ImageLayout::eDepthStencilAttachmentOptimal
                               : vk::ImageLayout::eColorAttachmentOptimal;

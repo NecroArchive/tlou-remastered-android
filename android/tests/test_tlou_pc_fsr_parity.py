@@ -69,6 +69,15 @@ class PcFsrParity(unittest.TestCase):
         self.assertIn('consume(linear_displays)',c)
         self.assertIn('EncodeUnifiedDisplay(source->second,packed)',c)
         self.assertIn('UnifiedPresentView(display.image,view_info.format)',p)
+    def test_verified_blur_and_proxy_clear(self):
+        c=(V/'vk_shader_util.cpp').read_text()
+        r=(V/'vk_rasterizer.cpp').read_text()
+        s=(V/'vk_scene_resolution.cpp').read_text()
+        self.assertIn('TlouFsrBlur::Patch(patched)',c)
+        self.assertIn('TlouFsrBlurBypassReady()',r)
+        self.assertIn('upscaler->HostSceneFsr() && full_clear',r)
+        self.assertIn('if(full_clear) ++clear_discard; else Copy',s)
+        self.assertIn('TLOU FSR proxy: fill=',s)
     def test_hdr_and_mask(self):
         r=(V/'vk_rasterizer.cpp').read_text()
         c=(V/'vk_temporal_upscaler.cpp').read_text()

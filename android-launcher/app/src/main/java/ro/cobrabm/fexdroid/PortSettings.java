@@ -143,6 +143,7 @@ final class PortSettings {
         else env.remove("GOW3_JITTER_PS");
         env.put("GOW3_UPSCALER","off");
         env.remove("TLOU_FSR_NATIVE_TRACE");
+        env.remove("TLOU_FSR_BYPASS_BLUR");
         env.remove("GOW3_CAPTURE_PASSES");
         env.put("GOW3_OUTPUT_RES",temporal && "720".equals(output(p))?"1280x720":"1920x1080");
         env.remove("GOW3_RENDER_RES");
@@ -157,6 +158,7 @@ final class PortSettings {
             if(temporal) {
                 env.put("GOW3_UPSCALER","fsr3");
                 env.put("TLOU_FSR_NATIVE_TRACE","1");
+                env.put("TLOU_FSR_BYPASS_BLUR","1");
                 env.put("GOW3_CAPTURE_PASSES","512");
                 env.put("GOW3_RENDER_RES",renderSize);
                 env.put("GOW3_SCENE_SIZE",actualSize);

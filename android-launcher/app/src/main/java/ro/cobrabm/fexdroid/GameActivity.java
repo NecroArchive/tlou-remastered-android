@@ -370,13 +370,16 @@ public final class GameActivity extends Activity {
             env.put("GOW3_SCREEN_H",String.valueOf(getResources().getDisplayMetrics().heightPixels));
             env.put("GOW3_DISPLAY_HZ",String.valueOf(Math.round(getWindowManager().getDefaultDisplay().getRefreshRate())));
             env.put("GOW3_GPU_USER_DIR",state.getAbsolutePath());
-            File stages=new File(state,"fsr-stages");
-            File trigger=new File(stages,"request");
-            trigger.delete(); // never carry an unconsumed request into another game session
-            env.put("TLOU_STAGE_TRIGGER",trigger.getAbsolutePath());
-            env.put("GOW3_DUMP_DIR",stages.getAbsolutePath());
             env.put("TLOU_FRAME_SUMMARY","1");
             env.put("GOW3_VSYNC","1");
+            // Desktop temporal injections target updated game shaders. Keep the
+            // original render path until those hashes are validated on Android.
+            env.put("GOW3_UPSCALER","off");
+            env.put("GOW3_JITTER","0");
+            env.put("GOW3_OBJECT_MOTION","0");
+            boolean fsr=PortSettings.prefs(this).getBoolean("fsr1",false);
+            env.put("GOW3_FSR1",fsr?"1":"0");
+            env.put("GOW3_RCAS",fsr?"1":"0");
             PortSettings.environment(this,env,nativeAot==null?null:nativeAot.compiledResolution);
             // Use the physical RAM class only for launch-time cache retention.
             // Never shrink the emulated PS4 direct-memory pool: it is sparsely
@@ -478,7 +481,6 @@ public final class GameActivity extends Activity {
             String displayBefore=env.get("GOW3_SCREEN_W")+"x"+env.get("GOW3_SCREEN_H");
             String cortexStatus=TlouDevicePolicy.configureCortexPerformance(env,eglRenderer);
             RunLog.write(this,"Cortex render performance="+cortexStatus);
-            boolean fsr="1".equals(env.get("GOW3_FSR1")) || "fsr3".equals(env.get("GOW3_UPSCALER"));
             String compactStatus=fsr?TlouDevicePolicy.configureFsrPresent(env):TlouDevicePolicy.configureCompactPresent(env);
             RunLog.write(this,"Android Vulkan presentation="+compactStatus+
                 " • output="+displayBefore+" -> "+

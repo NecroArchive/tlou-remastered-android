@@ -25,11 +25,7 @@ public:
     ~SceneTargets();
     bool SetSize(SceneResolution::Size);
     SceneResolution::Size Size() const { return size; }
-    bool Reduced() const { return size != guest_size; }
-    SceneResolution::Size GuestSize() const { return guest_size; }
-    void SetGuestSize(SceneResolution::Size guest) { guest_size=guest; }
-    vk::ImageView ReadStencil(VideoCore::ImageId);
-    void DiscardForFullOverwrite(VideoCore::Image&);
+    bool Reduced() const { return size != SceneResolution::Size{}; }
     /// A reduced proxy can stand in for the image: a 1920x1080 scene target or, scaled by
     /// the same factor, a half-resolution (960x540) one (toggle SceneHalfRes).
     bool Eligible(const VideoCore::Image&) const;
@@ -43,18 +39,16 @@ public:
         vk::ImageLayout layout;
         vk::ImageUsageFlags usage;
     };
-    Target Attachment(VideoCore::ImageId, const VideoCore::ImageViewInfo&, bool full_clear=false,
-                      bool read_only_depth=false, bool stencil_only=false);
-    void ReportCopies();
+    Target Attachment(VideoCore::ImageId, const VideoCore::ImageViewInfo&);
     Target Read(VideoCore::ImageId, const VideoCore::ImageViewInfo&,
                 vk::PipelineStageFlags2 = vk::PipelineStageFlagBits2::eComputeShader,
                 vk::AccessFlags2 = vk::AccessFlagBits2::eShaderRead);
-    void NativeAccess(VideoCore::Image&, vk::AccessFlags2, bool depth_only_read=false);
+    void NativeAccess(VideoCore::Image&, vk::AccessFlags2);
     /// The proxy of `image` for sampling when it holds the current content (else nullopt: the
     /// native image is current). Transitions only after other use (attachment, copy).
     /// Mipmapped targets have one proxy per level: views of one level only.
     std::optional<Target> SampleProxy(const VideoCore::Image& image,
-                                      const VideoCore::ImageViewInfo& info, bool allow_depth = false);
+                                      const VideoCore::ImageViewInfo& info);
     /// Whether SampleProxy would return the proxy of `image` for these levels.
     [[nodiscard]] bool ProxyCurrent(const VideoCore::Image& image, u32 level = 0,
                                     u32 levels = 1) const;
@@ -78,16 +72,15 @@ private:
         u32 level = 0; ///< mip level of the native image this proxy stands for
         VideoCore::UniqueImage image;
         std::vector<std::pair<VideoCore::ImageViewInfo, vk::UniqueImageView>> views;
-        vk::UniqueImageView stencil_view;
         vk::ImageLayout layout = vk::ImageLayout::eUndefined;
         SceneResolution::Coherence state;
     };
     static constexpr u64 Key(u64 uid, u32 level) {
         return uid << 4 | level;
     }
-    Entry& Get(VideoCore::ImageId, u32 level = 0, bool full_clear=false);
+    Entry& Get(VideoCore::ImageId, u32 level = 0);
     vk::ImageView View(Entry&, const VideoCore::Image&, const VideoCore::ImageViewInfo&);
-    void Copy(Entry&, VideoCore::Image&, bool to_native, bool depth_only=false);
+    void Copy(Entry&, VideoCore::Image&, bool to_native);
     // Depth/stencil formats without blit support (D32S8 on RADV) are resampled by a
     // fullscreen draw writing gl_FragDepth and, with stencil export, the stencil value.
     vk::FormatFeatureFlags Features(vk::Format) const;
@@ -104,10 +97,8 @@ private:
     Runtime& runtime;
     Lookup lookup;
     SceneResolution::Size size;
-    SceneResolution::Size guest_size;
     std::unordered_map<u64, std::unique_ptr<Entry>> entries; ///< by Key(uid, level)
     std::unordered_set<u64> tracked; ///< uids with proxies
-    u64 depth_reuse=0, copy_fill=0,copy_resolve=0,copy_depth=0,copy_pixels=0,clear_discard=0;
     bool copying = false;
     bool force_stencil_bits = false; ///< test the portable resampler on any driver
     u64 generation = 0;

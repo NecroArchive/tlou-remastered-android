@@ -112,11 +112,13 @@ find_program(GLSLANG_COMPILER NAMES glslang glslangValidator REQUIRED)
 set(SIRIT_USE_SYSTEM_SPIRV_HEADERS OFF CACHE BOOL "" FORCE)
 add_subdirectory(third_party/sirit EXCLUDE_FROM_ALL)
 
+if(NOT ANDROID)
 # gow3: FSR 3.1 temporal upscaling / frame generation, native Vulkan (MIT, FireBurn/FSR-Vulkan).
 set(FFX_VK_PORTABLE_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(FFX_VK_PORTABLE_BUILD_PROBE OFF CACHE BOOL "" FORCE)
 add_subdirectory(third_party/fsr-vulkan EXCLUDE_FROM_ALL)
 
+endif()
 # Host shaders -> headers (same scheme as shadPS4's host_shaders/CMakeLists.txt).
 set(SHADER_SRC ${CMAKE_CURRENT_SOURCE_DIR}/shadps4/video_core/host_shaders)
 set(SHADER_INCLUDE ${CMAKE_CURRENT_BINARY_DIR}/include)
@@ -143,17 +145,13 @@ add_host_shader(fsr.comp fsr_easu_comp SAMPLE_EASU=1)
 add_host_shader(fsr.comp fsr_rcas_comp SAMPLE_RCAS=1)
 add_host_shader(post_process.frag post_process_frag)
 add_host_shader(camera_motion.comp camera_motion_comp)
-add_host_shader(tlou_edges.comp tlou_edges_comp)
-add_host_shader(tlou_edges.comp tlou_pack_comp TLOU_FSR_PACK_ONLY=1)
-add_host_shader(tlou_motion.comp tlou_motion_comp)
-add_host_shader(tlou_hdr_alpha.comp tlou_hdr_alpha_comp)
-add_host_shader(tlou_motion.comp tlou_motion_stencil_comp TLOU_STENCIL=1)
-add_host_shader(tlou_fsr_display.comp tlou_fsr_display_comp)
+if(NOT ANDROID)
 add_host_shader(upscale_merge.comp upscale_merge_comp)
 add_host_shader(upscale_reactive.comp upscale_reactive_comp)
 add_host_shader(taa.comp taa_comp)
 add_host_shader(taa_sharpen.comp taa_sharpen_comp)
 add_host_shader(taa_sharpen.comp taa_sharpen_ldr_comp LDR_OUTPUT=1)
+endif()
 add_host_shader(buffer_multi_copy.comp buffer_multi_copy_comp)
 add_host_shader(depth_resample.frag depth_resample_frag)
 add_host_shader(depth_resample.frag depth_stencil_resample_frag HAS_STENCIL=1)
@@ -168,6 +166,10 @@ add_custom_target(host_shaders DEPENDS ${SHADER_HEADERS})
 file(GLOB_RECURSE VIDEO_CORE CONFIGURE_DEPENDS shadps4/video_core/*.cpp)
 file(GLOB_RECURSE RECOMPILER CONFIGURE_DEPENDS shadps4/shader_recompiler/*.cpp)
 list(FILTER VIDEO_CORE EXCLUDE REGEX "renderdoc\\.cpp$")
+if(ANDROID)
+    # Android presents native guest buffers or the independent spatial pass.
+    list(FILTER VIDEO_CORE EXCLUDE REGEX "/(vk_temporal_upscaler|vk_fsr4|fsr411)[.]cpp$")
+endif()
 set(COMMON
     shadps4/common/decoder.cpp shadps4/common/error.cpp
     shadps4/common/io_file.cpp shadps4/common/native_clock.cpp shadps4/common/number_utils.cpp
@@ -211,7 +213,9 @@ target_compile_options(gow3gpu PRIVATE -Wno-deprecated-declarations -Wno-missing
 if (NOT WIN32)
     target_link_options(gow3gpu PRIVATE -Wl,--allow-shlib-undefined)
 endif()
+if(NOT ANDROID)
 target_link_libraries(gow3gpu PRIVATE ffx-vulkan::portable ffx-vulkan::fsr4-v07-vulkan)
+endif()
 if(CMAKE_CROSSCOMPILING AND CMAKE_SYSTEM_PROCESSOR STREQUAL "aarch64")
     if(NOT TARGET fmt::fmt-header-only)
         message(FATAL_ERROR "ARM64 build requires fmt::fmt-header-only (cross target/host ABI protection)")
@@ -226,9 +230,6 @@ target_include_directories(gow3gpu PRIVATE third_party/xbyak)
 if(ANDROID)
     target_compile_definitions(gow3gpu PRIVATE VK_USE_PLATFORM_ANDROID_KHR GOW3_NO_SDL=1)
     target_include_directories(gow3gpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../tools/android/present)
-    # Android can create devices directly through a selected Vulkan HAL.
-    # The SDK's C entry points must use that same driver, including on Turnip.
-    target_sources(gow3gpu PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/fsr_dispatch.cpp")
     target_link_libraries(gow3gpu PRIVATE nativewindow android log dl)
     # The GPU shared object invokes HLE memory/thread/guest CPU APIs implemented
     # by gow3-probe and libgow3cpu.so. Android's NDK applies --no-undefined
@@ -477,10 +478,12 @@ target_include_directories(page-state-test PRIVATE ../tests/stubs shim shadps4)
 target_link_libraries(page-state-test PRIVATE Boost::headers)
 target_compile_options(page-state-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
 
+if(NOT ANDROID)
 add_executable(fsr4-bench EXCLUDE_FROM_ALL tools/fsr4_bench.cpp
     shadps4/video_core/renderer_vulkan/fsr411/fsr411.cpp)
 target_include_directories(fsr4-bench PRIVATE shadps4/video_core/renderer_vulkan/fsr411)
 target_link_libraries(fsr4-bench PRIVATE ffx-vulkan::fsr4-v07-vulkan ffx-vulkan::fsr4-v07-assets Vulkan::Vulkan)
 
+endif()
 add_executable(cheat-hook-test ../tests/test_cheat_hook.cpp)
 target_compile_options(cheat-hook-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)

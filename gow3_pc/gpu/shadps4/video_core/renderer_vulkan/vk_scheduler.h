@@ -1033,6 +1033,13 @@ public:
     [[nodiscard]] GuestOrder GuestOrderNow() const {
         return {host_copies_issued, deferred_signals_issued.load(std::memory_order_relaxed)};
     }
+    // Producer only. An inline stream upload may not pass a guest write or
+    // an earlier recorder copy. Acquire matches the recorder's release stores.
+    [[nodiscard]] bool GuestCopiesComplete() const {
+        const auto order = GuestOrderNow();
+        return host_copies_done.load(std::memory_order_acquire) >= order.host_copies &&
+               deferred_signals_done->load(std::memory_order_acquire) >= order.deferred_signals;
+    }
     /// Waits for the copies and deferred signals of `order`, on the recording thread or with it
     /// idle: a fence chained behind a deferred one is written when that one's readback lands,
     /// about a frame later, and checks its order then (nearly always met) instead of waiting

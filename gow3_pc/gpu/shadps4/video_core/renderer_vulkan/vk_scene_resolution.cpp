@@ -70,14 +70,17 @@ bool SceneTargets::ShaderResampled(const VideoCore::Image& image) const {
 // 1 for the scene size, 2 for half resolution (the game's post-processing chain), else 0.
 // Half resolution needs a scene size that halves exactly: the proxy keeps the scene's factor,
 // so the shaders' FragCoord conversion (1920 / scene width) stays correct for it.
-static u32 SizeDivisor(const VideoCore::ImageInfo& i, SceneResolution::Size scene,
-                       SceneResolution::Size guest) {
-    const auto div=SceneResolution::Divisor({i.size.width,i.size.height},guest,scene);
-    return div==2 && Gow3Toggle::Disabled(Gow3Toggle::SceneHalfRes) ? 0 : div;
+static u32 SizeDivisor(const VideoCore::ImageInfo& i, SceneResolution::Size scene) {
+    if (i.size.width == 1920 && i.size.height == 1080) return 1;
+    if (i.size.width == 960 && i.size.height == 540 && scene.width % 2 == 0 &&
+        scene.height % 2 == 0 && !Gow3Toggle::Disabled(Gow3Toggle::SceneHalfRes)) {
+        return 2;
+    }
+    return 0;
 }
 bool SceneTargets::Eligible(const VideoCore::Image& image) const {
     const auto& i = image.info;
-    const u32 div = SizeDivisor(i, size, guest_size);
+    const u32 div = SizeDivisor(i, size);
     if (!div || i.size.depth != 1 || i.resources.layers != 1 || i.num_samples != 1 ||
         i.props.is_block || !image.backing || image.backing->num_samples != 1) {
         return false;
@@ -90,10 +93,10 @@ bool SceneTargets::Eligible(const VideoCore::Image& image) const {
     return Blittable(image.backing->image.image_ci.format) || ShaderResampled(image);
 }
 bool SceneTargets::EligibleScene(const VideoCore::Image& image) const {
-    return image.info.size.width == guest_size.width && image.info.size.height == guest_size.height && Eligible(image);
+    return image.info.size.width == 1920 && image.info.size.height == 1080 && Eligible(image);
 }
 SceneResolution::Size SceneTargets::ProxySize(const VideoCore::Image& image, u32 level) const {
-    const u32 div = std::max(1u, SizeDivisor(image.info, size, guest_size));
+    const u32 div = std::max(1u, SizeDivisor(image.info, size));
     return {std::max(1u, size.width / div >> level), std::max(1u, size.height / div >> level)};
 }
 bool SceneTargets::SetSize(SceneResolution::Size next) {
@@ -116,24 +119,7 @@ void SceneTargets::ResolveAll() {
         }
     }
 }
-void SceneTargets::DiscardForFullOverwrite(VideoCore::Image& image) {
-    if (auto it=entries.find(Key(image.image_uid,0));it!=entries.end())
-        it->second->state.NativeWrite();
-}
-
-vk::ImageView SceneTargets::ReadStencil(VideoCore::ImageId id) {
-    auto& original=*lookup(id,0);
-    auto& e=Get(id);
-    if (!e.stencil_view) {
-        e.stencil_view=Check(instance.GetDevice().createImageViewUnique({
-            .image=e.image,.viewType=vk::ImageViewType::e2D,
-            .format=original.backing->image.image_ci.format,
-            .subresourceRange={vk::ImageAspectFlagBits::eStencil,0,1,0,1}}));
-    }
-    return *e.stencil_view;
-}
-
-void SceneTargets::NativeAccess(VideoCore::Image& image, vk::AccessFlags2 access, bool depth_only_read) {
+void SceneTargets::NativeAccess(VideoCore::Image& image, vk::AccessFlags2 access) {
     if (copying || !image.scene_proxy) return; // most images never had a proxy
     constexpr auto writes = vk::AccessFlagBits2::eShaderWrite | vk::AccessFlagBits2::eTransferWrite |
         vk::AccessFlagBits2::eColorAttachmentWrite | vk::AccessFlagBits2::eDepthStencilAttachmentWrite |
@@ -143,10 +129,7 @@ void SceneTargets::NativeAccess(VideoCore::Image& image, vk::AccessFlags2 access
         const auto it = entries.find(Key(image.image_uid, level));
         if (it == entries.end()) continue;
         auto& entry = *it->second;
-        const bool z_only = depth_only_read && image.info.props.is_depth &&
-                            access == vk::AccessFlagBits2::eShaderRead;
-        if (entry.state.NeedsResolve(z_only)) Copy(entry, image, true, z_only);
-        else if (entry.state.dirty) ++depth_reuse;
+        if (entry.state.dirty) Copy(entry, image, true);
         if (access & writes) entry.state.NativeWrite();
     }
 }
@@ -165,19 +148,7 @@ void SceneTargets::Transition(Entry& e, vk::ImageAspectFlags aspect, vk::ImageLa
     });
     e.layout = layout;
 }
-void SceneTargets::ReportCopies() {
-    std::printf("TLOU FSR proxy: fill=%llu resolve=%llu depth=%llu dst-pixels=%llu clear-discard=%llu depth-reuse=%llu (interval)\n",
-        (unsigned long long)copy_fill,(unsigned long long)copy_resolve,(unsigned long long)copy_depth,
-        (unsigned long long)copy_pixels,(unsigned long long)clear_discard,(unsigned long long)depth_reuse);
-    depth_reuse=0;
-    copy_fill=copy_resolve=copy_depth=copy_pixels=clear_discard=0;
-}
-void SceneTargets::Copy(Entry& e, VideoCore::Image& original, bool to_native, bool depth_only) {
-    if(to_native) ++copy_resolve; else ++copy_fill;
-    if(original.info.props.is_depth) ++copy_depth;
-    copy_pixels+=to_native?u64(std::max(1u,original.info.size.width>>e.level))*
-        std::max(1u,original.info.size.height>>e.level):
-        u64(e.image.image_ci.extent.width)*e.image.image_ci.extent.height;
+void SceneTargets::Copy(Entry& e, VideoCore::Image& original, bool to_native) {
     copying = true;
     scheduler.EndRendering();
     const Runtime::TransferMark mark{runtime, to_native ? "scene proxy resolve" : "scene proxy fill",
@@ -228,14 +199,9 @@ void SceneTargets::Copy(Entry& e, VideoCore::Image& original, bool to_native, bo
                               s32(std::max(1u, original.info.size.height >> e.level)), 1};
     const vk::Offset3D reduced{s32(e.image.image_ci.extent.width),
                                s32(e.image.image_ci.extent.height), 1};
-    // Depth consumers do not need a full-resolution stencil blit. Keep
-    // that aspect dirty for a later stencil consumer or native write.
-    const bool separate = to_native && bool(original.aspect_mask & vk::ImageAspectFlagBits::eStencil);
     for (auto aspect : {vk::ImageAspectFlagBits::eColor, vk::ImageAspectFlagBits::eDepth,
                         vk::ImageAspectFlagBits::eStencil}) {
         if (!(original.aspect_mask & aspect)) continue;
-        if (separate && depth_only && aspect==vk::ImageAspectFlagBits::eStencil) continue;
-        if (separate && e.state.stencil_only && aspect==vk::ImageAspectFlagBits::eDepth) continue;
         const vk::ImageBlit region{
             .srcSubresource = {aspect, to_native ? 0u : e.level, 0, 1},
             .srcOffsets = std::array{vk::Offset3D{}, to_native ? reduced : native},
@@ -249,8 +215,7 @@ void SceneTargets::Copy(Entry& e, VideoCore::Image& original, bool to_native, bo
                           vk::ImageLayout::eTransferDstOptimal, region, vk::Filter::eNearest);
         });
     }
-    if (to_native) e.state.Resolved(separate && depth_only);
-    else e.state.CopiedToProxy();
+    if (to_native) e.state.Resolved(); else e.state.CopiedToProxy();
     copying = false;
 }
 void SceneTargets::Resample(vk::Image src, vk::Image dst, const VideoCore::Image& original,
@@ -419,15 +384,13 @@ vk::Pipeline SceneTargets::ResamplePipeline(vk::Format format, bool stencil) {
     resample_pipelines.emplace_back(key, std::move(pipeline));
     return result;
 }
-SceneTargets::Entry& SceneTargets::Get(VideoCore::ImageId id, u32 level, bool full_clear) {
+SceneTargets::Entry& SceneTargets::Get(VideoCore::ImageId id, u32 level) {
     auto& original = *lookup(id, 0);
     const u64 key = Key(original.image_uid, level);
     // A draw has up to six targets, mostly the same as the previous draw's.
     for (const auto& [recent_key, recent_entry] : recent) {
         if (recent_entry && recent_key == key) {
-            if (!recent_entry->state.valid) {
-                if(full_clear) ++clear_discard; else Copy(*recent_entry, original, false);
-            }
+            if (!recent_entry->state.valid) Copy(*recent_entry, original, false);
             return *recent_entry;
         }
     }
@@ -448,9 +411,7 @@ SceneTargets::Entry& SceneTargets::Get(VideoCore::ImageId id, u32 level, bool fu
         tracked.insert(original.image_uid);
     }
     recent[recent_next++ % recent.size()] = {key, entry.get()};
-    if (!entry->state.valid) {
-        if(full_clear) ++clear_discard; else Copy(*entry, original, false);
-    }
+    if (!entry->state.valid) Copy(*entry, original, false);
     return *entry;
 }
 vk::ImageView SceneTargets::View(Entry& e, const VideoCore::Image& original,
@@ -469,10 +430,9 @@ vk::ImageView SceneTargets::View(Entry& e, const VideoCore::Image& original,
     return result;
 }
 SceneTargets::Target SceneTargets::Attachment(VideoCore::ImageId id,
-                                               const VideoCore::ImageViewInfo& info, bool full_clear,
-                                               bool read_only_depth, bool stencil_only) {
+                                               const VideoCore::ImageViewInfo& info) {
     auto& original = *lookup(id, 0);
-    auto& e = Get(id, info.range.base.level,full_clear);
+    auto& e = Get(id, info.range.base.level);
     const bool depth = original.info.props.is_depth;
     const auto layout = depth ? vk::ImageLayout::eDepthStencilAttachmentOptimal
                               : vk::ImageLayout::eColorAttachmentOptimal;
@@ -484,10 +444,7 @@ SceneTargets::Target SceneTargets::Attachment(VideoCore::ImageId id,
             depth ? vk::AccessFlagBits2::eDepthStencilAttachmentRead | vk::AccessFlagBits2::eDepthStencilAttachmentWrite
                   : vk::AccessFlagBits2::eColorAttachmentRead | vk::AccessFlagBits2::eColorAttachmentWrite);
     }
-    // A depth test without clears, depth writes or stencil cannot dirty
-    // a previously resolved surface. Preserve any already pending write.
-    if (!depth || !read_only_depth || full_clear)
-        e.state.ProxyWrite(depth && stencil_only && !full_clear);
+    e.state.ProxyWrite();
     auto attachment_info = info;
     attachment_info.is_storage = true; // include stencil in attachment views
     return {e.image, View(e, original, attachment_info), e.layout, e.image.image_ci.usage};
@@ -512,14 +469,9 @@ vk::ImageLayout SceneTargets::PrepareSample(const VideoCore::Image& image, u32 l
     return layout;
 }
 std::optional<SceneTargets::Target> SceneTargets::SampleProxy(
-    const VideoCore::Image& image, const VideoCore::ImageViewInfo& info, bool allow_depth) {
+    const VideoCore::Image& image, const VideoCore::ImageViewInfo& info) {
     const u32 level = info.range.base.level;
-    if (allow_depth && image.info.props.is_depth) {
-        if (copying || !image.scene_proxy || info.is_storage || level ||
-            info.range.extent.levels != 1) return std::nullopt;
-        const auto it = entries.find(Key(image.image_uid, level));
-        if (it == entries.end() || !it->second->state.valid) return std::nullopt;
-    } else if (!ProxyCurrent(image, level, info.range.extent.levels)) {
+    if (!ProxyCurrent(image, level, info.range.extent.levels)) {
         return std::nullopt;
     }
     auto& e = *entries.find(Key(image.image_uid, level))->second;

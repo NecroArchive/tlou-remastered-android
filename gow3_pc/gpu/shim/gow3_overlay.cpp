@@ -442,11 +442,13 @@ void SliderRow(const char* label, std::atomic<int>& value, int lo, int hi, const
 
 const char* UpscalerLabel(int upscaler) {
     switch (upscaler) {
+#ifndef __ANDROID__
     case Gow3Settings::UpscalerFsr3: return "FSR 3.1";
     case Gow3Settings::UpscalerFsr4: return "FSR 4";
     case Gow3Settings::UpscalerFsr411: return "FSR 4.1.1";
     case Gow3Settings::UpscalerTaa: return "TAA";
     case Gow3Settings::UpscalerDlss: return "DLSS";
+#endif
     default: return "";
     }
 }
@@ -482,6 +484,7 @@ void ImageTab() {
     const bool upscaling = iw < ww && ih < wh;
     const bool downscaling = iw > ww || ih > wh;
     const bool rcas_blocked = s.rcas && !s.rcas_applied;
+#ifndef __ANDROID__
     if (s.temporal_aa_available) {
         // Temporal anti-aliasing at the game's render size (Native AA; the launcher's Render
         // resolution sets the size). Applied on the next frame.
@@ -535,6 +538,7 @@ void ImageTab() {
             ImGui::EndTable();
         }
     }
+#endif
     ImGui::SeparatorText("Scaling and sharpening");
     if (BeginRows("##scaling")) {
         CheckRow("Upscale with FSR 1", s.fsr1,

@@ -22,7 +22,6 @@
 #include "common/types.h"
 #include "video_core/renderer_vulkan/host_passes/fsr_pass.h"
 #include "video_core/renderer_vulkan/vk_common.h"
-#include "video_core/renderer_vulkan/tlou_native_camera.h"
 #include "video_core/renderer_vulkan/vk_dlss.h"
 #include "video_core/renderer_vulkan/vk_fsr4.h"
 #include "video_core/texture_cache/image.h"
@@ -41,6 +40,63 @@ class Runtime;
 class CameraMotion;
 class SceneTargets;
 
+#ifdef __ANDROID__
+// No temporal backend or frame resources in the Android target. Inline the
+// native path so shared draw and descriptor code folds away redirections.
+class TemporalUpscaler {
+public:
+    TemporalUpscaler(const Instance&, Scheduler&,
+                     VideoCore::TextureCache&, Runtime&,
+                     CameraMotion&, SceneTargets&) {}
+    ~TemporalUpscaler() = default;
+
+    [[nodiscard]] bool Enabled() const noexcept { return {}; }
+
+    void OnSceneColor(VideoCore::ImageId) {}
+
+    void OnBlendedSceneDraw() {}
+
+    void OnSceneComposite() {}
+
+    void OnDispatch(u64) {}
+
+    bool OnFrameStart() { return {}; }
+    bool RasterScaling() const { return {}; }
+    [[nodiscard]] float SceneMipBias() const { return {}; }
+    [[nodiscard]] u64 RedirectState() const noexcept { return {}; }
+
+    [[nodiscard]] std::array<float, 2> Jitter() const noexcept { return {}; }
+
+    void OnDraw(u64, VideoCore::ImageId, VideoCore::ImageId,
+                bool) {}
+
+    void OnColorTarget(VideoCore::ImageId) {}
+
+    struct Target {
+        vk::ImageView view;
+        vk::ImageLayout layout;
+        u32 width, height;
+        bool native_ui = false;
+    };
+    bool RedirectColor(VideoCore::ImageId, const VideoCore::ImageViewInfo&,
+                       Target&) { return {}; }
+    bool RedirectDepth(VideoCore::ImageId, Target&) { return {}; }
+    bool RedirectSampled(VideoCore::ImageId, const VideoCore::ImageViewInfo&,
+                         vk::ImageView&, vk::ImageLayout&) { return {}; }
+    [[nodiscard]] bool RedirectsSampled(VideoCore::ImageId) const { return {}; }
+
+    struct Display {
+        vk::Image image;
+        vk::Format format;
+        u32 width, height;
+    };
+    bool DisplayOverride(VAddr, Display&) { return {}; }
+
+    bool OnComposite(u64, VideoCore::ImageId) { return {}; }
+    [[nodiscard]] bool CompositeFrames() const noexcept { return {}; }
+
+};
+#else
 class TemporalUpscaler {
 public:
     TemporalUpscaler(const Instance& instance, Scheduler& scheduler,
@@ -68,15 +124,6 @@ public:
 
     /// Start of a frame in the command stream (display pass).
     bool OnFrameStart();
-    bool UnifiedFsr() const { return unified_fsr; }
-    bool ReconstructedHdr() const { return hdr_written; }
-    vk::Extent2D HdrOutputSize() const { return {target_width, target_height}; }
-    bool HostSceneFsr() const { return host_scene_fsr; }
-    bool RenderSizeTarget(u32 w,u32 h) const { return RenderTarget(w,h); }
-    void TrackUnifiedDepth(VideoCore::ImageId id, bool depth_only);
-    void BeginNativeMotion() { native_camera_valid = native_depth_valid = false; }
-    void OnNativeMotionConstants(const TlouNativeCamera::Constants& values);
-    void OnNativeMotionDepth(VideoCore::ImageId id);
     bool RasterScaling() const;
     /// gow3: LOD bias for scene materials, log2(render / output) while a reduced scene is
     /// upscaled (0 at native size, for TAA and without an upscaler).
@@ -132,14 +179,6 @@ public:
         vk::Format format;
         u32 width, height;
     };
-    bool ResolveUnifiedScene(VideoCore::ImageId frame, Display& display, bool srgb, bool sdr);
-    void OnUnifiedCompute(VideoCore::ImageId frame);
-    void OnUnifiedHdr(VideoCore::ImageId scene);
-    bool CapturingStages() const { return capture_stages; }
-    void CaptureStage(VideoCore::ImageId id, const char* name);
-    bool NativeHdr() const { return unified_fsr && (host_scene_fsr ||
-        (render_width==target_width && render_height==target_height)); }
-    vk::ImageView UnifiedPresentView(vk::Image image, vk::Format format);
     bool DisplayOverride(VAddr address, Display& display);
 
     /// gow3: a game drawn below the output size (velocity mode, GOW3_RENDER_RES smaller than
@@ -170,7 +209,7 @@ private:
     u64 view_uses = 0;
 
     void Run();
-    void RunScaled(bool hdr = false, bool include_composite = false);
+    void RunScaled();
     void RunUiOnly(VideoCore::ImageId color, VideoCore::ImageId depth);
     void EnsureUiResources(u32 width, u32 height, vk::Format color, vk::Format depth);
     void PrepareUiDepth(VideoCore::ImageId depth);
@@ -179,7 +218,6 @@ private:
     /// A target of the patched render size: the game allocates it with aligned dimensions
     /// (a 1916x1078 scene in 1916x1080 targets).
     [[nodiscard]] bool RenderTarget(u32 w, u32 h) const {
-        if (host_scene_fsr) return w==target_width && h==target_height;
         if (!scaled_session) return w == 1920 && h == 1080;
         return w >= render_width && h >= render_height && w < render_width + 8 &&
                h < render_height + 8;
@@ -227,11 +265,6 @@ private:
     bool failed = false;
     u64 trigger_hash = 0x9a9cf8a9;
     VideoCore::ImageId scene_color{};
-    bool capture_stages = false;
-    VAddr pending_videoout_capture = 0;
-    bool hdr_written = false;
-    bool direct_hdr_output = false;
-    u32 direct_hdr_frames = 0;
     bool done_this_frame = false;
     u32 preset_file_frames = 0; ///< GOW3_PRESET_FILE polling
     int applied_output = -1;
@@ -260,40 +293,6 @@ private:
     vk::UniqueImageView ui_depth_view;
     bool depth_blit = false;
     bool scaled_session = false;
-    bool unified_fsr = false;
-    bool host_scene_fsr = false;
-    bool compute_composite_seen = false;
-    bool packed_display_supported = false, stencil_mask_supported = false;
-    int pending_unified_timing = -1;
-    void FinishCompositeTiming();
-    u32 compute_composites = 0, compute_hud_passes = 0, native_hdr_frames = 0, stencil_frames = 0;
-    u32 linear_present_frames = 0, packed_late_frames = 0;
-    void FinishUnifiedFrame();
-    bool depth_prepass = false;
-    // Low-rate, nonblocking GPU timestamps for the real Android temporal path.
-    vk::UniqueQueryPool unified_timer_pool;
-    std::array<u64, 8> unified_timer_ticks{};
-    u64 unified_timer_attempts = 0;
-    u64 unified_timer_samples = 0;
-    double unified_timer_motion_ms = 0, unified_timer_fsr_ms = 0;
-    double unified_timer_period_ns = 0;
-    u64 unified_timer_mask = ~u64{0};
-    std::chrono::steady_clock::time_point unified_timer_report = std::chrono::steady_clock::now();
-    int BeginUnifiedTiming(vk::CommandBuffer cmd);
-    void MarkUnifiedTiming(vk::CommandBuffer cmd, int slot, u32 phase);
-    u32 unified_frames = 0;
-    u32 unified_resolves = 0;
-    std::array<VideoCore::UniqueImage, 2> unified_history;
-    std::array<vk::UniqueImageView, 2> unified_views;
-    u32 native_object_frames=0;
-    u32 history_slot = 0;
-    TlouNativeCamera::Constants native_camera{};
-    bool native_camera_valid = false, native_depth_valid = false, last_native_motion = false;
-    u32 native_motion_frames = 0, optical_motion_frames = 0;
-    bool unified_srgb = false;
-    std::array<float,2> unified_previous_jitter{};
-    u32 unified_skip_depth = 0, unified_skip_format = 0, unified_history_resets = 0;
-    vk::Format previous_input = vk::Format::eUndefined;
     // TLOU Android: scaled host raster targets and native 1080p HUD, without
     // FSR/temporal reconstruction. The already existing RunUiOnly path uses
     // a linear Vulkan blit to combine the scene and UI.
@@ -314,17 +313,14 @@ private:
     struct DisplayImage {
         VideoCore::UniqueImage image;
         std::vector<MirrorView> views;
-        vk::UniqueImageView storage_view;
         vk::Format format{};
         u32 width = 0, height = 0;
         bool valid = false;
     };
     std::mutex display_mutex;
     std::unordered_map<VAddr, DisplayImage> displays;
-    std::unordered_map<VAddr, DisplayImage> linear_displays;
     /// The host buffer for a display buffer at ui_width x ui_height (display_mutex held).
-    DisplayImage& HostDisplay(VAddr address, vk::Format format, bool linear=false);
-    void EncodeUnifiedDisplay(DisplayImage& source, DisplayImage& display);
+    DisplayImage& HostDisplay(VAddr address, vk::Format format);
     /// Upscales source (the finished frame at the render size) into ui_image; draws into source
     /// go to ui_image after it.
     void UpscaleToUi(VideoCore::ImageId source);
@@ -351,21 +347,12 @@ private:
     VideoCore::UniqueImage reactive_image; ///< R8 reactive mask
     vk::UniqueImageView opaque_view;
     vk::UniqueImageView reactive_view;
-    VideoCore::UniqueImage composition_image;
-    vk::UniqueImageView composition_view;
     vk::UniqueDescriptorSetLayout reactive_desc_layout;
     vk::UniquePipelineLayout reactive_pipeline_layout;
     vk::UniquePipeline reactive_pipeline;
     vk::UniqueDescriptorSetLayout merge_desc_layout;
     vk::UniquePipelineLayout merge_pipeline_layout;
     vk::UniquePipeline merge_pipeline;
-    vk::UniquePipeline unified_pipeline;
-    vk::UniquePipeline unified_stencil_pipeline;
-    vk::UniquePipeline hdr_alpha_pipeline;
-    u32 hdr_alpha_frames=0;
-    vk::UniqueDescriptorSetLayout display_encode_desc;
-    vk::UniquePipelineLayout display_encode_layout;
-    vk::UniquePipeline display_encode_pipeline;
     std::array<VideoCore::UniqueImage, 2> taa_history;
     std::array<vk::UniqueImageView, 2> taa_history_views;
     u32 taa_next = 0;
@@ -384,4 +371,5 @@ private:
     vk::UniqueImageView ui_storage_view;
 };
 
+#endif
 } // namespace Vulkan

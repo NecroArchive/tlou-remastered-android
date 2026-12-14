@@ -36,8 +36,6 @@ public:
     }
     /// This frame's object motion image (after RecordMotion), for the debug view; or null.
     vk::ImageView ObjectMotionView() const noexcept;
-    vk::ImageView PrepareObjectMotion(vk::CommandBuffer, u32 width, u32 height, bool& valid);
-    void AdvanceObjectFrame(bool invalidate);
     vk::Image ObjectMotionImage(u32 width, u32 height) const noexcept;
 
     void SetJitter(std::array<float, 2> value) noexcept {
@@ -98,7 +96,6 @@ public:
     void OnConstants(const float* data);
 
     /// The G-buffer pass (5+ color targets): its depth is the scene depth.
-    [[nodiscard]] bool CurrentDepthReady() const;
     void OnGBufferPass(VideoCore::ImageId depth);
 
     /// The pass copying the finished frame (`frame`, the last target drawn) to the display: the
@@ -127,7 +124,6 @@ private:
 
     ObjectMotion* object_motion = nullptr;
     Camera current, previous;
-    u64 depth_uid = 0;
     bool frame_has_camera = false;
     std::array<float, 2> jitter{}, previous_jitter{};
     std::array<u32, 2> render_size{};

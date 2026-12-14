@@ -26,6 +26,16 @@ int main(void) {
     expect(elite,8,0xc0,2); // equal capacities: frequency discriminates the two groups
     TlCpuRank three_tier[]={{0,300,1000},{2,300,1000},{4,700,2000},{5,700,2000},{7,1024,3000}};
     expect(three_tier,5,0xb0,1); // single prime includes the next tier, never just one core
+    TlCpuRank split[]={{0,300,0},{2,860,0},{3,860,0},{4,860,0},{5,810,0},{6,810,0},{7,1024,0}};
+    expect(split,7,0x9c,1); // unchanged legacy placement
+    cpu_set_t shared;
+    assert(tlou_cortex_cpu_set(split,7,&shared)==1);
+    assert(CPU_COUNT(&shared)==6 && !CPU_ISSET(0,&shared) && !CPU_ISSET(1,&shared));
+    assert(tlou_cortex_cpu_set(split+1,6,&shared)==1 && CPU_COUNT(&shared)==6);
+    assert(tlou_cortex_cpu_set(three_tier,5,&shared)==1 && CPU_COUNT(&shared)==3);
+    TlCpuRank freq[]={{0,0,1800},{2,0,2700},{3,0,3000},{6,0,3400}};
+    assert(tlou_cortex_cpu_set(freq,4,&shared)==2 && CPU_COUNT(&shared)==3);
+    assert(CPU_ISSET(2,&shared) && !CPU_ISSET(0,&shared));
     TlCpuRank unknown[]={{1,0,0},{3,0,0},{6,0,0}};
     expect(unknown,3,0x4a,0);
     TlCpuRank partial[]={{2,0,1500},{6,1024,0}};

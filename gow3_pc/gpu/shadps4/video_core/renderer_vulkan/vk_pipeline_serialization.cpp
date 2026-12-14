@@ -32,7 +32,6 @@
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
-#include "video_core/renderer_vulkan/tlou_fsr_native_shader_trace.h"
 #include "video_core/renderer_vulkan/vk_warmup_inbox.h"
 
 namespace Serialization {
@@ -1150,7 +1149,6 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) 
         return false;
     }
 
-    TlouNativeFsrTrace::Capture(program->info.pgm_hash, perm_idx, spv);
     // Permutation hash depends on shader variation index. To prevent collisions, we need insert it
     // at the exact position rather than append
 
@@ -1158,7 +1156,7 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) 
 
     auto [it_pgm, new_program] = program_cache.try_emplace(program->info.pgm_hash);
     if (new_program) {
-        module = CompileGuestSPV(spv, instance.GetDevice(),program->info.pgm_hash);
+        module = CompileSPV(spv, instance.GetDevice());
         it_pgm.value() = std::move(program);
     } else {
         const auto& it = std::ranges::find(it_pgm.value()->modules, spec, &Program::Module::spec);
@@ -1176,7 +1174,7 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) 
             }
             module = it->module;
         } else {
-            module = CompileGuestSPV(spv, instance.GetDevice(),program->info.pgm_hash);
+            module = CompileSPV(spv, instance.GetDevice());
         }
     }
     it_pgm.value()->InsertPermut(module, std::move(spec), perm_idx);
@@ -1577,9 +1575,8 @@ void PipelineCache::ReadWarmEntry(BackgroundWarmup& warm, std::vector<u8>&& data
                     if (!spv.empty() && BinaryMatchesMeta(spv, binary_hash,
                                                           stage->program->info.pgm_hash,
                                                           stage->perm_idx)) {
-                        TlouNativeFsrTrace::Capture(stage->program->info.pgm_hash, stage->perm_idx, spv);
                         const auto module_started = std::chrono::steady_clock::now();
-                        stage->module = CompileGuestSPV(spv, stage->device,stage->program->info.pgm_hash);
+                        stage->module = CompileSPV(spv, stage->device);
                         module_time = ElapsedNs(module_started);
                         warm.module_ns += module_time;
                         ++warm.modules;

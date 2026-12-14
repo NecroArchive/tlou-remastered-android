@@ -121,7 +121,6 @@ final class PortMenu {
                 if((Integer)spinner.getTag()==index)return;
                 spinner.setTag(index);
                 prefs.edit().putString(key,values[index]).apply();actions.changed();
-                if(key.equals("upscaler")||key.startsWith("fsr3_"))render();
             }
         });
         content.addView(spinner,new LinearLayout.LayoutParams(-1,dp(48)));
@@ -181,17 +180,6 @@ final class PortMenu {
             case "home":
                 heading(inGame?"DURANTE O JOGO":"MENU");
                 row("Vídeo e tela",()->go("video"));
-                if(PortSettings.fsr3(prefs)) {
-                    action("Capturar etapas do FSR",()->{
-                        String result=RunLog.requestFsrStages(activity);
-                        Toast.makeText(activity,result,Toast.LENGTH_LONG).show();
-                    });
-                    int count=RunLog.stageCount(activity);
-                    if(count>0) {
-                        heading("Captura FSR · "+count+" de 10 arquivos");
-                        action("Exportar logs com captura",actions::exportLogs);
-                    }
-                }
                 screenMode(); // separate one-tap fit and fill actions in the main in-game menu
                 row("Patches",()->go("patches"));
                 row("Idioma e interface",()->go("settings"));
@@ -209,16 +197,7 @@ final class PortMenu {
                 if(inGame) choice("game_orientation_v3","Orientação da tela",
                     new String[]{"Paisagem","Paisagem invertida","Automática (sensor)"},
                     new String[]{"landscape","reverse","sensor"},"landscape");
-                choice("upscaler","Reconstrução de imagem (experimental)",
-                    new String[]{"Desativado","FSR 1 + RCAS","FSR 3.1 temporal"},
-                    new String[]{"off","fsr1","fsr3"},PortSettings.upscaler(prefs));
-                if(PortSettings.fsr3(prefs)) {
-                    choice("fsr3_preset","Preset do FSR 3.1",
-                        new String[]{"Qualidade","Desempenho"},new String[]{"quality","performance"},"quality");
-                    choice("fsr3_output","Resolução de saída",
-                        new String[]{"720p","1080p"},new String[]{"720","1080"},"1080");
-                    heading(PortSettings.fsrSummary(prefs)+(inGame?" · Próxima inicialização":""));
-                } else choice("resolution","Resolução interna",
+                choice("resolution","Resolução interna",
                     new String[]{"Original (1080p)","1280 × 720","960 × 540","640 × 360"},
                     new String[]{"original","720","540","360"},"original");
                 choice("fps_limit","Limite de FPS",

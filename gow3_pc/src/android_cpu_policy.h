@@ -45,6 +45,24 @@ static inline int tlou_fast_cpu_set(const TlCpuRank *r, size_t count, cpu_set_t 
     }
     return metric;
 }
+// Some Cortex SoCs expose two similar performance clusters below a single
+// prime. Keep both available to the command and recording threads when
+// their capacity differs by at most 10%. Only consider allowed CPUs.
+static inline int tlou_cortex_cpu_set(const TlCpuRank *r,size_t count,cpu_set_t *out) {
+    int metric=tlou_fast_cpu_set(r,count,out);
+    if (!metric || count<3) return metric;
+    uint64_t floor_score=UINT64_MAX;
+    for (size_t i=0;i<count;++i) if (CPU_ISSET(r[i].cpu,out)) {
+        uint64_t score=metric==1 ? r[i].capacity : r[i].max_khz;
+        if (score<floor_score) floor_score=score;
+    }
+    const uint64_t threshold=floor_score-floor_score/10;
+    for (size_t i=0;i<count;++i) {
+        uint64_t score=metric==1 ? r[i].capacity : r[i].max_khz;
+        if (score>=threshold) CPU_SET(r[i].cpu,out);
+    }
+    return metric;
+}
 static inline int tlou_cpu_mask_text(const cpu_set_t *set,char *out,size_t capacity) {
     size_t used=0;if (!capacity) return 0;out[0]=0;
     for (unsigned cpu=0;cpu<CPU_SETSIZE;++cpu) if (CPU_ISSET(cpu,set)) {
@@ -142,7 +160,8 @@ static inline void tlou_cpu_policy_prepare(void) {
                            tlou_cpu_read(cpu,"cpufreq/cpuinfo_max_freq")};
         ranks[count++]=rank;
     }
-    int metric=tlou_fast_cpu_set(ranks,count,&fast);
+    int metric=tlou_aot_cortex_render_enabled() ? tlou_cortex_cpu_set(ranks,count,&fast)
+                                                  : tlou_fast_cpu_set(ranks,count,&fast);
     char baseline[CPU_SETSIZE*6],selected[CPU_SETSIZE*6];
     if (!tlou_cpu_mask_text(&allowed,baseline,sizeof(baseline)) ||
         !tlou_cpu_mask_text(&fast,selected,sizeof(selected))) return;

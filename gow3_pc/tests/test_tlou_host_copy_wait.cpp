@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+#define TLOU_TEST_ARM_POLL 1
 #include "../gpu/shadps4/video_core/renderer_vulkan/tlou_host_copy_wait.h"
 #include <atomic>
 #include <cassert>
@@ -51,7 +52,7 @@ int main() {
     const auto wall_begin = std::chrono::steady_clock::now();
     for (int i = 1; i <= N; ++i) {
         request.store(i, std::memory_order_release);
-        Vulkan::Detail::WaitForHostCopySequence(sequence, i);
+        Vulkan::Detail::WaitForHostCopySequence(sequence, i, true);
         assert(sequence.load(std::memory_order_acquire) >=
                static_cast<std::uint64_t>(i));
     }

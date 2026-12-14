@@ -12,7 +12,6 @@
 
 #include "core/memory.h"
 #include "video_core/renderer_vulkan/vk_common.h"
-#include "video_core/renderer_vulkan/tlou_fsr_native_shader_trace.h"
 #include "video_core/texture_cache/image_info.h"
 
 namespace Vulkan {
@@ -40,11 +39,6 @@ struct Entry {
 
 // GPU thread only.
 std::vector<Entry> entries;
-// Native FSR investigation: metadata only; no image copies or GPU readbacks.
-static bool NativeTrace() {
-    static const bool enabled = [] { const char* e=std::getenv("TLOU_FSR_NATIVE_TRACE"); return e && e[0]=='1'; }();
-    return enabled;
-}
 std::atomic<long> capture_passes_override{0};
 std::vector<std::pair<Target, bool>> pending_sampled;
 std::vector<std::string> pending_buffers;
@@ -54,7 +48,7 @@ void AddBuffers(Entry& entry) {
     // of each geometry pass.
     if (entry.draws <= 4) {
         for (auto& b : pending_buffers) {
-            if (!NativeTrace() || entry.buffers.size() < 48) entry.buffers.push_back(std::move(b));
+            entry.buffers.push_back(std::move(b));
         }
     } else if (static const bool all = [] {
                    const char* env = std::getenv("GOW3_CAPTURE_ALL_BUFFERS");
@@ -90,7 +84,7 @@ std::string Describe(const Target& t) {
 
 void AddSampled(Entry& entry) {
     for (const auto& s : pending_sampled) {
-        if ((!NativeTrace() || entry.sampled.size() < 96) && std::ranges::find(entry.sampled, s) == entry.sampled.end()) {
+        if (std::ranges::find(entry.sampled, s) == entry.sampled.end()) {
             entry.sampled.push_back(s);
         }
     }
@@ -98,7 +92,7 @@ void AddSampled(Entry& entry) {
 }
 
 void AddShader(Entry& entry, u64 hash) {
-    if ((!NativeTrace() || entry.shaders.size() < 128) && std::ranges::find(entry.shaders, hash) == entry.shaders.end()) {
+    if (std::ranges::find(entry.shaders, hash) == entry.shaders.end()) {
         entry.shaders.push_back(hash);
     }
 }
@@ -118,8 +112,7 @@ std::filesystem::path CaptureDir() {
         return dir;
     }
     const char* user = std::getenv("GOW3_GPU_USER_DIR");
-    auto root = std::filesystem::path(user && user[0] ? user : "user");
-    return NativeTrace() ? root : root / "captures";
+    return std::filesystem::path(user && user[0] ? user : "user") / "captures";
 }
 
 void Write(VAddr presented) {
@@ -130,8 +123,7 @@ void Write(VAddr presented) {
     char stamp[32];
     std::strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", std::localtime(&now));
     static u32 sequence = 0;
-    ++sequence;
-    const std::string path = (dir / (NativeTrace() ? std::format("fsr-native-graph-{}.txt", sequence) : std::format("frame_{}_{}.txt", stamp, sequence))).string();
+    const std::string path = (dir / std::format("frame_{}_{}.txt", stamp, ++sequence)).string();
     FILE* f = std::fopen(path.c_str(), "w");
     if (!f) {
         std::printf("Frame capture: cannot write %s\n", path.c_str());
@@ -343,17 +335,6 @@ void FrameCapture::Dispatch(u64 cs_hash, u32 x, u32 y, u32 z) {
         pending_buffers.clear();
         return;
     }
-    // Bound the trace even if hundreds of compute-only passes arrive
-    // without another BeginPass() callback.
-    if (NativeTrace() && entries.size() >= 512) {
-        Write(last_presented.load(std::memory_order_relaxed));
-        entries.clear();
-        pending_sampled.clear();
-        pending_buffers.clear();
-        pass_open = false;
-        state.store(Idle, std::memory_order_release);
-        return;
-    }
     if (!entries.empty() && entries.back().compute && !entries.back().shaders.empty() &&
         entries.back().shaders[0] == cs_hash) {
         ++entries.back().draws;
@@ -374,17 +355,6 @@ void FrameCapture::Dispatch(u64 cs_hash, u32 x, u32 y, u32 z) {
 }
 
 void FrameCapture::Buffer(u64 stage_hash, u32 slot, VAddr address, const void* data, u64 size) {
-    if (NativeTrace()) {
-        // Record actual addresses, slot, and size; do not copy arbitrary guest
-        // constant buffers. Only the explicitly identified motion blur readers
-        // get a small constant prefix for analyzing their vector convention.
-        if (pending_buffers.size() >= 32) return;
-        const bool producer = TlouNativeFsrTrace::IsInputStage(stage_hash);
-        if (!producer && stage_hash != 0xdd3851a0 && stage_hash != 0x0eeec117) return;
-        // Matrix/scale fields may be beyond the first 128 bytes. The six
-        // verified input stages get up to 1 KiB, within the existing cap.
-        size = std::min<u64>(size, producer ? 1024 : 128);
-    }
     u64 bytes = std::min<u64>(size, 1024) & ~u64(3);
     std::string out = std::format("  buffer stage {:016x} slot {} at {:#x} size {}:", stage_hash,
                                   slot, address, size);
@@ -418,7 +388,7 @@ void FrameCapture::Sampled(const VideoCore::ImageInfo& info, bool storage) {
 }
 
 void FrameCapture::Note(const char* text) {
-    if (!entries.empty() && (!NativeTrace() || entries.back().note.size() < 2048)) {
+    if (!entries.empty()) {
         entries.back().note += text;
     }
 }

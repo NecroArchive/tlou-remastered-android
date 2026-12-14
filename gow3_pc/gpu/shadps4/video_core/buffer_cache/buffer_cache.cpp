@@ -6134,7 +6134,20 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
         }
         // gow3: the guest data is copied on a copy thread, started now; submission and
         // guest-visible fences wait for it (Scheduler::WaitHostCopies).
-        if (!stream_buffer.mapped_data.empty() &&
+        // A750: compute releases routinely park on short stream copies.
+        // Use the existing Map/Commit path for at most one small uniform
+        // block when all older work is complete. Never move staging uploads,
+        // readbacks, GPU writes or deferred fence callbacks across this point.
+        bool direct_uniform = false;
+#ifdef __ANDROID__
+        static const bool cortex = [] {
+            const char* flag = std::getenv("TLOU_AOT_CORTEX_RENDER");
+            return flag && flag[0] == '1' && !flag[1];
+        }();
+        direct_uniform = cortex && size <= 256 && scheduler.IsRecordingDeferred() &&
+                         scheduler.GuestCopiesComplete() && Gow3Copy::Idle();
+#endif
+        if (!direct_uniform && !stream_buffer.mapped_data.empty() &&
             !Gow3Toggle::Disabled(Gow3Toggle::DeferredStreamCopies)) {
             if (const auto offset = stream_buffer.Reserve(size, instance.UniformMinAlignment())) {
                 if (reuse) {

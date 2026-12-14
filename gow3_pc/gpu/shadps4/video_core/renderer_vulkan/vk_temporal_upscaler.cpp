@@ -21,10 +21,6 @@
 #include "video_core/host_shaders/upscale_merge_comp.h"
 #include "video_core/host_shaders/upscale_reactive_comp.h"
 #include "video_core/host_shaders/taa_comp.h"
-#include "video_core/host_shaders/tlou_motion_comp.h"
-#include "video_core/host_shaders/tlou_hdr_alpha_comp.h"
-#include "video_core/host_shaders/tlou_motion_stencil_comp.h"
-#include "video_core/host_shaders/tlou_fsr_display_comp.h"
 #include "video_core/host_shaders/taa_sharpen_comp.h"
 #include "video_core/host_shaders/taa_sharpen_ldr_comp.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
@@ -34,10 +30,6 @@
 #include "video_core/renderer_vulkan/vk_runtime.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/texture_cache/texture_cache.h"
-
-#ifdef __ANDROID__
-extern "C" const char* TlouMissingFsrProc();
-#endif
 
 namespace Vulkan {
 
@@ -136,15 +128,9 @@ void DumpImages(const Instance& instance, Scheduler& scheduler, vk::CommandBuffe
             [allocator = instance.GetAllocator(), buffer, allocation, info, size,
              file = std::string{path}] {
                 vmaInvalidateAllocation(allocator, allocation, 0, VK_WHOLE_SIZE);
-                const auto tmp = file + ".part";
-                if (info.pMappedData) {
-                    if (FILE* f = std::fopen(tmp.c_str(), "wb")) {
-                        const auto written = std::fwrite(info.pMappedData, 1, size, f);
-                        const int closed = std::fclose(f);
-                        if (written == size && !closed && !std::rename(tmp.c_str(), file.c_str()))
-                            std::printf("Dump saved: %s\n",file.c_str());
-                        else std::remove(tmp.c_str());
-                    }
+                if (FILE* f = std::fopen(file.c_str(), "wb")) {
+                    std::fwrite(info.pMappedData, 1, size, f);
+                    std::fclose(f);
                 }
                 vmaDestroyBuffer(allocator, buffer, allocation);
             });
@@ -207,19 +193,6 @@ TemporalUpscaler::TemporalUpscaler(const Instance& instance_, Scheduler& schedul
     // Explicit resolution overrides retain the old compatibility path. Normal presets
     // keep guest allocations/UI native and change only host raster targets at frame boundaries.
     scaled_session = std::getenv("GOW3_RENDER_RES") && std::getenv("GOW3_RENDER_RES")[0];
-    unified_fsr = scaled_session && std::getenv("TLOU_UNIFIED_GUEST_UI") &&
-                  env && std::strcmp(env, "fsr3") == 0;
-    if (unified_fsr) {
-        const auto physical=instance.GetPhysicalDevice();
-        const auto packed=physical.getFormatProperties(vk::Format::eA2B10G10R10UnormPack32).optimalTilingFeatures;
-        packed_display_supported=physical.getFeatures().shaderStorageImageExtendedFormats &&
-            bool(packed & vk::FormatFeatureFlagBits::eStorageImage) &&
-            bool(packed & vk::FormatFeatureFlagBits::eColorAttachment);
-        stencil_mask_supported=bool(physical.getFormatProperties(vk::Format::eD32SfloatS8Uint).optimalTilingFeatures &
-            vk::FormatFeatureFlagBits::eSampledImage);
-        std::printf("TLOU FSR PC hooks: packed-HUD=%d stencil-mask=%d\n",
-                    int(packed_display_supported),int(stencil_mask_supported));
-    }
     // Independently select spatial-only scaling without activating a temporal
     // reconstruction provider. Retain guest camera/aim/UI coordinates at 1080p.
     const char* spatial_env = std::getenv("TLOU_SPATIAL_SCENE");
@@ -237,11 +210,6 @@ TemporalUpscaler::TemporalUpscaler(const Instance& instance_, Scheduler& schedul
             render_height = h;
         }
     }
-    host_scene_fsr=unified_fsr && std::getenv("TLOU_HOST_SCENE_MODE") &&
-        render_width<target_width && render_height<target_height;
-    if (host_scene_fsr) {
-        scene_targets.SetGuestSize({target_width,target_height});
-    }
     // Scene depth copied into the output-size UI depth by a blit (depth aspect).
     const auto features = instance.GetPhysicalDevice()
                               .getFormatProperties(vk::Format::eD32SfloatS8Uint)
@@ -252,23 +220,6 @@ TemporalUpscaler::TemporalUpscaler(const Instance& instance_, Scheduler& schedul
     if (enabled && !spatial_session && !instance.IsStorageImageWriteWithoutFormatEnabled()) {
         std::printf("Upscaler: shaderStorageImageWriteWithoutFormat unsupported, FSR 3 off\n");
         enabled = false;
-    }
-#ifdef __ANDROID__
-    if (enabled && unified_fsr) {
-        if (const char* missing = TlouMissingFsrProc()) {
-            std::printf("TLOU FSR 3.1 disabled: selected Vulkan driver lacks %s\n", missing);
-            enabled = false;
-        } else {
-            std::printf("TLOU FSR 3.1: selected Vulkan dispatch verified\n");
-        }
-        std::fflush(stdout);
-    }
-#endif
-    if (host_scene_fsr) {
-        scene_targets.SetSize(enabled?SceneResolution::Size{render_width,render_height}:
-                                      SceneResolution::Size{target_width,target_height});
-        std::printf("TLOU HDR host scene: guest/HUD %ux%u, raster %ux%u\n",
-                    target_width,target_height,render_width,render_height);
     }
     Gow3Settings::Get().temporal_aa_available = enabled && !spatial_session && trigger_hash != 0;
     // Games drawn below the output size (see OnComposite).
@@ -351,7 +302,7 @@ bool TemporalUpscaler::ReducedScene(const VideoCore::Image& color) const {
 }
 
 bool TemporalUpscaler::RasterScaling() const {
-    return (!scaled_session || host_scene_fsr) && scene_targets.Reduced() && !done_this_frame;
+    return !scaled_session && scene_targets.Reduced() && !done_this_frame;
 }
 
 bool TemporalUpscaler::OnFrameStart() {
@@ -391,7 +342,7 @@ bool TemporalUpscaler::OnFrameStart() {
                        : camera_motion.VelocityMode() ? 0 : Gow3Settings::RenderPreset();
     if (applied_preset != preset || settings.upscaler == Gow3Settings::UpscalerOff) failed = false;
     const bool active = Active();
-    const bool jitter_on = active && (!unified_fsr || dispatched_last_frame) && settings.jitter && !Gow3Toggle::Disabled(1u << 25);
+    const bool jitter_on = active && settings.jitter && !Gow3Toggle::Disabled(1u << 25);
     const int upscaler = settings.upscaler.load();
     // Velocity mode keeps the native output (Scaled() false); the game's patched render size
     // (1440p, ultrawide) reaches the native path through the images' own sizes.
@@ -416,10 +367,7 @@ bool TemporalUpscaler::OnFrameStart() {
     if (applied_upscaler != upscaler) fsr4_failed = false; // retry after a menu change
     // Dynamic scene resolution scaling (live preset switching) works on all GPUs.
     // On GPUs without D32S8 blit support, UI depth is cleared instead of copied from scene.
-    if (host_scene_fsr) {
-        scene_targets.SetSize(active?SceneResolution::Size{render_width,render_height}:
-                                     SceneResolution::Size{target_width,target_height});
-    } else if (!scaled_session) {
+    if (!scaled_session) {
         // Spatial-only TLOU uses reduced render proxies even with FSR explicitly
         // disabled. Retaining the original 1080p guest allocations keeps the
         // aiming coordinates and UI aligned.
@@ -446,8 +394,6 @@ bool TemporalUpscaler::OnFrameStart() {
     tonemap_pending = false;
     ui_phase = false;
     ui_read_barrier = false;
-    capture_stages = false;
-    hdr_written = false;
     done_this_frame = false;
     ldr_target = {};
     scene_color = {};
@@ -469,7 +415,6 @@ bool TemporalUpscaler::OnFrameStart() {
 }
 
 void TemporalUpscaler::OnDispatch(u64 cs_hash) {
-    if (unified_fsr) return; // actual TLOU input is bound by OnUnifiedHdr
     if (cs_hash != trigger_hash || done_this_frame || failed || Scaled()) {
         return;
     }
@@ -542,14 +487,9 @@ bool TemporalUpscaler::EnsureResources(u32 w, u32 h, u32 ow, u32 oh, bool hdr) {
             PrintIssues("create info", issues);
             return false;
         }
-        if (unified_fsr) {
-            std::printf("TLOU FSR 3.1: creating context %ux%u -> %ux%u\n", w, h, ow, oh);
-            std::fflush(stdout);
-        }
-        const auto result = ffxVkPortableUpscaleContextCreate(&device_info, &create_info, &context);
-        if (result != FFX_VK_PORTABLE_OK) {
-            std::printf("Upscaler: FSR 3 context creation failed (%d)\n", int(result));
-            std::fflush(stdout);
+        if (ffxVkPortableUpscaleContextCreate(&device_info, &create_info, &context) !=
+            FFX_VK_PORTABLE_OK) {
+            std::printf("Upscaler: FSR 3 context creation failed\n");
             context = nullptr;
             return false;
         }
@@ -567,7 +507,7 @@ bool TemporalUpscaler::EnsureResources(u32 w, u32 h, u32 ow, u32 oh, bool hdr) {
         .arrayLayers = 1,
         .samples = vk::SampleCountFlagBits::e1,
         .tiling = vk::ImageTiling::eOptimal,
-        .usage = vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferSrc,
+        .usage = vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled,
         .initialLayout = vk::ImageLayout::eUndefined,
     });
     output_image = VideoCore::UniqueImage(device, allocator);
@@ -621,19 +561,11 @@ bool TemporalUpscaler::EnsureResources(u32 w, u32 h, u32 ow, u32 oh, bool hdr) {
             .subresourceRange = {aspect, 0, 1, 0, 1},
         }));
     };
-    if (unified_fsr) {
-        for (u32 i = 0; i < 2; ++i) {
-            make_image(unified_history[i], unified_views[i], vk::Format::eR16G16B16A16Sfloat,
-                       vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferSrc);
-        }
-    }
     make_image(opaque_image, opaque_view, vk::Format::eR16G16B16A16Sfloat,
                vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eTransferDst |
                    vk::ImageUsageFlagBits::eTransferSrc);
     make_image(reactive_image, reactive_view, vk::Format::eR8Unorm,
-               vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferSrc);
-    if (unified_fsr) make_image(composition_image, composition_view, vk::Format::eR8Unorm,
-               vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferSrc);
+               vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled);
     for (u32 i = 0; i < taa_history.size(); ++i) {
         taa_history_views[i].reset();
         taa_history[i] = VideoCore::UniqueImage{};
@@ -710,39 +642,29 @@ void TemporalUpscaler::CreatePipelines() {
         return pipeline;
     };
     {
-        // Merge: storage outputs 0..2 and 8; sampled inputs 3..7.
-        std::array<vk::DescriptorSetLayoutBinding, 9> bindings{};
+        // Merge: three storage images, then the motion and object motion images (debug).
+        std::array<vk::DescriptorSetLayoutBinding, 5> bindings{};
         for (u32 i = 0; i < bindings.size(); ++i) {
             bindings[i] = {.binding = i,
-                           .descriptorType = (i < 3 || i == 8) ? vk::DescriptorType::eStorageImage
+                           .descriptorType = i < 3 ? vk::DescriptorType::eStorageImage
                                                    : vk::DescriptorType::eSampledImage,
                            .descriptorCount = 1,
                            .stageFlags = vk::ShaderStageFlagBits::eCompute};
         }
         merge_desc_layout = Check(device.createDescriptorSetLayoutUnique({
             .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
-            .bindingCount = unified_fsr ? 9u : 5u,
+            .bindingCount = u32(bindings.size()),
             .pBindings = bindings.data(),
         }));
         const vk::PushConstantRange push{.stageFlags = vk::ShaderStageFlagBits::eCompute,
                                          .offset = 0,
-                                         .size = unified_fsr ? 128u : u32(sizeof(u32))};
+                                         .size = sizeof(u32)};
         merge_pipeline_layout = Check(device.createPipelineLayoutUnique({
             .setLayoutCount = 1,
             .pSetLayouts = &*merge_desc_layout,
             .pushConstantRangeCount = 1,
             .pPushConstantRanges = &push,
         }));
-    }
-    if (unified_fsr) {
-        unified_pipeline = compute(TLOU_MOTION_COMP, *merge_pipeline_layout);
-        hdr_alpha_pipeline = compute(TLOU_HDR_ALPHA_COMP,*merge_pipeline_layout);
-        if (stencil_mask_supported)
-            unified_stencil_pipeline = compute(TLOU_MOTION_STENCIL_COMP,*merge_pipeline_layout);
-        if (packed_display_supported) {
-            storage_layout(2, display_encode_desc, display_encode_layout, sizeof(u32));
-            display_encode_pipeline = compute(TLOU_FSR_DISPLAY_COMP,*display_encode_layout);
-        }
     }
     merge_pipeline = compute(UPSCALE_MERGE_COMP, *merge_pipeline_layout);
     storage_layout(3, reactive_desc_layout, reactive_pipeline_layout, 3 * sizeof(float));
@@ -964,7 +886,7 @@ void TemporalUpscaler::ExtraSharpen(vk::CommandBuffer cmdbuf, vk::Image target, 
 void TemporalUpscaler::OnBlendedSceneDraw() {
     // The mask is opt-in (menu, GOW3_REACTIVE=1): on thin mist it traded trails for
     // jitter shimmer, which looked worse. Toggle 1 << 27 switches it off.
-    if (unified_fsr || snapshot_taken || !scene_color || !Active() || !ReactiveOn()) {
+    if (snapshot_taken || !scene_color || !Active() || !ReactiveOn()) {
         return;
     }
     snapshot_taken = true;
@@ -1429,7 +1351,7 @@ vk::ImageView TemporalUpscaler::CachedView(const VideoCore::Image& image, vk::Fo
 namespace Vulkan {
 
 std::array<u32, 2> TemporalUpscaler::SceneSize(u32 w, u32 h) const {
-    if (unified_fsr || !scaled_session) return {render_width, render_height};
+    if (!scaled_session) return {render_width, render_height};
     // The game's own render size (scene constants); GOW3_RENDER_RES until the first camera.
     auto size = camera_motion.RenderSize();
     if (size[0] == 0 || size[1] == 0) {
@@ -1440,10 +1362,8 @@ std::array<u32, 2> TemporalUpscaler::SceneSize(u32 w, u32 h) const {
 
 float TemporalUpscaler::SceneMipBias() const {
     if (!Active() || Gow3Settings::Get().upscaler == Gow3Settings::UpscalerTaa) return 0.0f;
-    const float render = unified_fsr ? float(render_width) : float(Gow3Settings::Get().active_render_width.load());
+    const float render = float(Gow3Settings::Get().active_render_width.load());
     const float output = float(Scaled() ? target_width : 1920u);
-    if (unified_fsr && Gow3Settings::Get().upscaler==Gow3Settings::UpscalerFsr3)
-        return SceneResolution::Fsr3MaterialMipBias(render,output);
     return render > 0.0f && render < output ? std::log2(render / output) : 0.0f;
 }
 
@@ -1455,7 +1375,6 @@ bool TemporalUpscaler::Scaled() const {
 }
 
 void TemporalUpscaler::OnColorTarget(VideoCore::ImageId color) {
-    if (unified_fsr) return;
     if (composite_frames) {
         // The copy of the finished frame (RGBA8 at the render size) that the composite
         // draw puts back into the display buffer; also in menus without a 3D scene.
@@ -1489,303 +1408,8 @@ void TemporalUpscaler::OnColorTarget(VideoCore::ImageId color) {
     }
 }
 
-// Android TLOU writes scene depth in a depth-only pass, often without the
-// five color attachments required by the desktop camera detector.
-void TemporalUpscaler::OnNativeMotionConstants(const TlouNativeCamera::Constants& values) {
-    if (!unified_fsr) return;
-    native_camera_valid = TlouNativeCamera::Valid(values);
-    if (native_camera_valid) native_camera = values;
-}
-
-void TemporalUpscaler::OnNativeMotionDepth(VideoCore::ImageId id) {
-    if (!unified_fsr || !id) return;
-    const auto& d = texture_cache.GetImage(id).info;
-    if (!RenderTarget(d.size.width,d.size.height) || d.num_samples != 1 ||
-        (d.pixel_format != vk::Format::eD32SfloatS8Uint && d.pixel_format != vk::Format::eD32Sfloat)) return;
-    camera_motion.OnGBufferPass(id);
-    native_depth_valid = true;
-    depth_prepass = true; // the exact sampled depth beats the size-only detector
-}
-
-void TemporalUpscaler::TrackUnifiedDepth(VideoCore::ImageId id, bool depth_only) {
-    if (!Active() || depth_prepass || (camera_motion.Depth() && !depth_only)) return;
-    const auto& d = texture_cache.GetImage(id).info;
-    if (!RenderTarget(d.size.width,d.size.height) || d.num_samples != 1 ||
-        (d.pixel_format != vk::Format::eD32SfloatS8Uint &&
-         d.pixel_format != vk::Format::eD32Sfloat)) return;
-    camera_motion.OnGBufferPass(id);
-    depth_prepass = depth_only;
-}
-
-// PC uses 15d34dcb as the finished-scene boundary. Keep the Android
-// FP16 temporal path, but put its result into the guest-compatible packed
-// display image before the HUD draws. No frame-size readback or CPU wait.
-void TemporalUpscaler::OnUnifiedCompute(VideoCore::ImageId frame) {
-    if (!unified_fsr || !frame) return;
-    const auto& c=texture_cache.GetImage(frame).info;
-    const VAddr address=c.guest_address;
-    if (!FrameCapture::IsDisplayBuffer(address) ||
-        c.pixel_format!=vk::Format::eA2B10G10R10UnormPack32 ||
-        !RenderTarget(c.size.width,c.size.height) || c.num_samples!=1) return;
-    // FinishUnifiedFrame resets the per-pass flag before presentation.
-    // Match the actual display buffer and drop stale requests on reuse.
-    if (capture_stages || pending_videoout_capture == address)
-        pending_videoout_capture = capture_stages ? address : 0;
-    if (NativeHdr()) {
-        compute_composite_seen=true;
-        FinishUnifiedFrame();
-        return;
-    }
-    // Keep output in a per-VideoOut-buffer FP16 image. Log 24 shows no
-    // post-tonemap HUD draws in the captured scenes. Encode RGB10A2 only
-    // when a real late draw requires the packed attachment.
-    compute_composite_seen=true;
-    {
-        std::scoped_lock lock{display_mutex};
-        if(auto it=displays.find(address);it!=displays.end()) it->second.valid=false;
-        if(auto it=linear_displays.find(address);it!=linear_displays.end()) it->second.valid=false;
-    }
-    if (Active() && camera_motion.CurrentDepthReady()) {
-        if (!unified_srgb) reset=true;
-        unified_srgb=true;
-        ldr_target=frame;
-        RunScaled(false,true);
-        if (ui_phase) {
-            std::scoped_lock lock{display_mutex};
-            auto& output=HostDisplay(address,ui_format,true);
-            // Swap ownership, not pixels. Scratch and output have matching usage/extent.
-            std::swap(output.image,ui_image);
-            std::swap(output.views,ui_views);
-            std::swap(output.storage_view,ui_storage_view);
-            output.valid=true;
-            ++compute_composites;
-        }
-    }
-    FinishCompositeTiming();
-    FinishUnifiedFrame();
-}
-
-void TemporalUpscaler::EncodeUnifiedDisplay(DisplayImage& source, DisplayImage& display) {
-    if(!display.storage_view)
-        display.storage_view=Check(instance.GetDevice().createImageViewUnique({
-            .image=vk::Image(display.image),.viewType=vk::ImageViewType::e2D,
-            .format=display.format,.subresourceRange={vk::ImageAspectFlagBits::eColor,0,1,0,1}}));
-    scheduler.EndRendering();
-    const auto cmd=scheduler.CommandBuffer();
-    const auto aspect=vk::ImageAspectFlagBits::eColor;
-    const auto all=vk::PipelineStageFlagBits2::eAllCommands;
-    const auto compute=vk::PipelineStageFlagBits2::eComputeShader;
-    const auto general=vk::ImageLayout::eGeneral;
-    const std::array barriers{
-        vk::ImageMemoryBarrier2{.srcStageMask=all,.srcAccessMask=vk::AccessFlagBits2::eMemoryWrite,
-            .dstStageMask=compute,.dstAccessMask=vk::AccessFlagBits2::eShaderRead,
-            .oldLayout=general,.newLayout=general,.image=vk::Image(source.image),.subresourceRange={aspect,0,1,0,1}},
-        vk::ImageMemoryBarrier2{.srcStageMask=all,.srcAccessMask=vk::AccessFlagBits2::eMemoryRead|vk::AccessFlagBits2::eMemoryWrite,
-            .dstStageMask=compute,.dstAccessMask=vk::AccessFlagBits2::eShaderWrite,
-            .oldLayout=vk::ImageLayout::eUndefined,.newLayout=general,.image=vk::Image(display.image),.subresourceRange={aspect,0,1,0,1}}
-    };
-    cmd.pipelineBarrier2({.imageMemoryBarrierCount=u32(barriers.size()),.pImageMemoryBarriers=barriers.data()});
-    // Storage views need identity swizzles and storage usage. Use a
-    // dedicated FP16 view rather than the sampled presentation mirror.
-    if (!source.storage_view) source.storage_view=Check(instance.GetDevice().createImageViewUnique({
-        .image=vk::Image(source.image),.viewType=vk::ImageViewType::e2D,
-        .format=source.format,.subresourceRange={aspect,0,1,0,1}}));
-    const std::array<vk::DescriptorImageInfo,2> storage{{
-        {.imageView=*source.storage_view,.imageLayout=general},
-        {.imageView=*display.storage_view,.imageLayout=general}}};
-    const std::array<vk::WriteDescriptorSet,2> writes{{
-        {.dstBinding=0,.descriptorCount=1,.descriptorType=vk::DescriptorType::eStorageImage,.pImageInfo=&storage[0]},
-        {.dstBinding=1,.descriptorCount=1,.descriptorType=vk::DescriptorType::eStorageImage,.pImageInfo=&storage[1]}}};
-    cmd.bindPipeline(vk::PipelineBindPoint::eCompute,*display_encode_pipeline);
-    cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute,*display_encode_layout,0,writes);
-    cmd.dispatch((source.width+7)/8,(source.height+7)/8,1);
-    const vk::ImageMemoryBarrier2 ready{
-        .srcStageMask=compute,.srcAccessMask=vk::AccessFlagBits2::eShaderWrite,
-        .dstStageMask=all,.dstAccessMask=vk::AccessFlagBits2::eMemoryRead|vk::AccessFlagBits2::eMemoryWrite,
-        .oldLayout=general,.newLayout=general,.image=vk::Image(display.image),
-        .subresourceRange={aspect,0,1,0,1}};
-    cmd.pipelineBarrier2({.imageMemoryBarrierCount=1,.pImageMemoryBarriers=&ready});
-    display.valid=true;
-    source.valid=false;
-    ++packed_late_frames;
-}
-
-// Native AA, like PC: reconstruct the actual RGBA16F source of 8bfb95d1,
-// then let all original exposure, postprocess and HUD passes run on it.
-void TemporalUpscaler::CaptureStage(VideoCore::ImageId id, const char* name) {
-    if (!id) return;
-    auto& image = texture_cache.GetImage(id);
-    const auto& ci = image.backing->image.image_ci;
-    if (ci.extent.width != target_width || ci.extent.height != target_height ||
-        ci.samples != vk::SampleCountFlagBits::e1 ||
-        !(ci.usage & vk::ImageUsageFlagBits::eTransferSrc)) return;
-    const char* format = ci.format == vk::Format::eR16G16B16A16Sfloat ? "rgba16f" :
-        ci.format == vk::Format::eB10G11R11UfloatPack32 ? "b10g11r11" :
-        ci.format == vk::Format::eA2B10G10R10UnormPack32 ? "a2b10g10r10" : nullptr;
-    if (!format) return;
-    scheduler.EndRendering();
-    runtime.Transit(&image, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eTransfer,
-                    vk::AccessFlagBits2::eTransferRead);
-    runtime.FlushBarriers();
-    DumpImages(instance,scheduler,scheduler.CommandBuffer(),0,
-        {{image.GetImage(),target_width,target_height,
-          ci.format==vk::Format::eR16G16B16A16Sfloat ? 8u : 4u,name,format}});
-    std::printf("TLOU FSR stage %s frame=%llu guest=%llx format=%s\n",name,
-        (unsigned long long)frame_id,(unsigned long long)image.info.guest_address,format);
-}
-
-void TemporalUpscaler::OnUnifiedHdr(VideoCore::ImageId scene) {
-    if (!NativeHdr() || done_this_frame || !scene) return;
-    auto& color=texture_cache.GetImage(scene);
-    if (color.info.pixel_format!=vk::Format::eR16G16B16A16Sfloat ||
-        !RenderTarget(color.info.size.width,color.info.size.height) ||
-        color.info.num_samples!=1 || !(color.usage_flags & vk::ImageUsageFlagBits::eTransferDst)) return;
-    if (!Active() || !native_camera_valid || !native_depth_valid || !camera_motion.CurrentDepthReady() ||
-        (host_scene_fsr && (!scene_targets.EligibleScene(color) ||
-         !scene_targets.EligibleScene(texture_cache.GetImage(camera_motion.Depth()))))) {
-        // No fabricated temporal input. Native post/HUD stay full size and
-        // Runtime resolves the scene proxy when the guest first reads it.
-        if (host_scene_fsr) { done_this_frame=true; reset=true; }
-        return;
-    }
-    if (unified_srgb) reset=true;
-    unified_srgb=false;
-    ldr_target=scene;
-    RunScaled(true,true);
-    if (!ui_phase) { done_this_frame=true; FinishCompositeTiming(); return; }
-    scheduler.EndRendering();
-    // Commit invalidation after a successful dispatch only. On failure
-    // the normal native read can still resolve the reduced scene.
-    if (host_scene_fsr) scene_targets.DiscardForFullOverwrite(color);
-    if (direct_hdr_output) {
-        ++direct_hdr_frames;
-    } else {
-        runtime.Transit(&color,vk::ImageLayout::eTransferDstOptimal,
-            vk::PipelineStageFlagBits2::eTransfer,vk::AccessFlagBits2::eTransferWrite);
-        runtime.FlushBarriers();
-        const auto cmd=scheduler.CommandBuffer();
-        const vk::ImageMemoryBarrier2 to_copy{
-            .srcStageMask=vk::PipelineStageFlagBits2::eAllCommands,.srcAccessMask=vk::AccessFlagBits2::eMemoryWrite,
-            .dstStageMask=vk::PipelineStageFlagBits2::eTransfer,.dstAccessMask=vk::AccessFlagBits2::eTransferRead,
-            .oldLayout=vk::ImageLayout::eGeneral,.newLayout=vk::ImageLayout::eGeneral,
-            .image=vk::Image(ui_image),.subresourceRange={vk::ImageAspectFlagBits::eColor,0,1,0,1}};
-        cmd.pipelineBarrier2({.imageMemoryBarrierCount=1,.pImageMemoryBarriers=&to_copy});
-        const vk::ImageCopy copy{
-            .srcSubresource={vk::ImageAspectFlagBits::eColor,0,0,1},
-            .dstSubresource={vk::ImageAspectFlagBits::eColor,0,0,1},
-            .extent={target_width,target_height,1}};
-        cmd.copyImage(vk::Image(ui_image),vk::ImageLayout::eGeneral,color.GetImage(),
-            vk::ImageLayout::eTransferDstOptimal,copy);
-    }
-    if (native_hdr_frames % 300 == 0)
-        std::printf("TLOU FSR HDR: direct=%u total=%u render=%ux%u output=%ux%u\n",
-                    direct_hdr_frames, native_hdr_frames+1,render_width,render_height,
-                    target_width,target_height);
-    if(native_hdr_frames%300==0)
-        std::printf("TLOU FSR reference: SDK=3.1.4 geometry-buffer-frames=%u/%u (not pixel coverage)\n",
-                    native_object_frames,native_hdr_frames+1);
-    ui_phase=false;
-    hdr_written = true;
-    if (capture_stages) CaptureStage(scene,"fsr");
-    ++native_hdr_frames;
-    if(host_scene_fsr && native_hdr_frames%300==0) scene_targets.ReportCopies();
-    if (const char* trace=std::getenv("TLOU_FSR_NATIVE_TRACE");trace && trace[0]=='1' &&
-        (native_hdr_frames==120 || native_hdr_frames==2000)) FrameCapture::Request();
-    FinishCompositeTiming();
-}
-
-void TemporalUpscaler::FinishCompositeTiming() {
-    if (pending_unified_timing>=0) {
-        MarkUnifiedTiming(scheduler.CommandBuffer(),pending_unified_timing,2);
-        pending_unified_timing=-1;
-    }
-}
-
-void TemporalUpscaler::FinishUnifiedFrame() {
-    native_camera_valid = native_depth_valid = false;
-    depth_prepass = false;
-    ui_phase = false;
-    camera_motion.OnDisplayPass({});
-    const bool changed=OnFrameStart();
-    camera_motion.AdvanceObjectFrame(changed);
-    camera_motion.SetJitter(Jitter());
-}
-
-// VideoOut consumes the host image after the HUD. If the exact compute
-// boundary is unavailable (e.g. different guest variant/driver), keep the
-// previously validated VideoOut path.
-bool TemporalUpscaler::ResolveUnifiedScene(VideoCore::ImageId frame, Display& display, bool srgb, bool sdr) {
-    const auto& c = texture_cache.GetImage(frame).info;
-    if (pending_videoout_capture && pending_videoout_capture == c.guest_address) {
-        pending_videoout_capture = 0;
-        CaptureStage(frame,"videoout");
-    }
-    if (!compute_composite_seen) {
-        if (unified_srgb != srgb) reset = true;
-        unified_srgb = srgb;
-    }
-    const bool depth = camera_motion.CurrentDepthReady();
-    const auto format = LdrFormat(c.pixel_format);
-    const bool supported = sdr && (format == vk::Format::eR8G8B8A8Unorm ||
-                            format == vk::Format::eA2B10G10R10UnormPack32) &&
-        c.num_samples == 1 && c.size.width >= render_width && c.size.height >= render_height &&
-        c.size.width * render_height == c.size.height * render_width;
-    bool resolved=false;
-    if (compute_composite_seen) {
-        std::scoped_lock lock{display_mutex};
-        auto consume=[&](auto& buffers) {
-            auto it=buffers.find(c.guest_address);
-            if (it==buffers.end() || !it->second.valid) return false;
-            it->second.valid=false;
-            if (!sdr || !srgb) return false;
-            display={vk::Image(it->second.image),it->second.format,it->second.width,it->second.height};
-            return true;
-        };
-        resolved=consume(displays);
-        if (!resolved && consume(linear_displays)) {
-            resolved=true;
-            ++linear_present_frames;
-        }
-    } else {
-        if (!NativeHdr() && Active() && depth && supported) {
-            ldr_target=frame;
-            RunScaled();
-        }
-        resolved=ui_phase;
-        if(resolved) display={vk::Image(ui_image),ui_format,ui_width,ui_height};
-    }
-    if (!compute_composite_seen && !resolved && !depth) ++unified_skip_depth;
-    else if (!compute_composite_seen && !resolved && !supported) ++unified_skip_format;
-    if (resolved) {
-        ++unified_resolves;
-        // Record two bounded render graphs from real gameplay, not the
-        // startup/video frame. FrameCapture records descriptors and shader IDs.
-        static const bool native_trace = [] {
-            const char* e=std::getenv("TLOU_FSR_NATIVE_TRACE"); return e && e[0]=='1';
-        }();
-        if (native_trace && (unified_resolves == 120 || unified_resolves == 2000))
-            FrameCapture::Request();
-    }
-    ++unified_frames;
-    if (unified_frames == 1 || (resolved && unified_resolves == 1) || unified_frames % 300 == 0) {
-        std::printf("TLOU FSR 3.1 VideoOut: dispatched=%u/%u active=%d depth=%d "
-                    "display=%ux%u format=%u supported=%d render=%ux%u output=%ux%u phase=%u "
-                    "jitter=(%.3f,%.3f) history-resets=%u skip-depth=%u skip-format=%u linear-fp16=1 source-srgb=%d native-camera=%u optical-fallback=%u tonemap-resolve=%u hud-passes=%u hdr-native=%u stencil-mask=%u linear-present=%u packed-late=%u\n",
-                    unified_resolves, unified_frames, int(Active()), int(depth),
-                    c.size.width, c.size.height, u32(c.pixel_format), int(supported), render_width,
-                    render_height, target_width, target_height, jitter_index,
-                    jitter[0], jitter[1], unified_history_resets, unified_skip_depth, unified_skip_format, int(unified_srgb),
-                    native_motion_frames, optical_motion_frames,compute_composites,compute_hud_passes,
-                    native_hdr_frames,stencil_frames,linear_present_frames,packed_late_frames);
-        std::fflush(stdout);
-    }
-    if (!compute_composite_seen) FinishUnifiedFrame();
-    return resolved;
-}
-
 void TemporalUpscaler::OnDraw(u64 vs_hash, VideoCore::ImageId color,
                               VideoCore::ImageId depth, bool native_viewport) {
-    if (unified_fsr) return;
     if (composite_frames) {
         return; // the UI starts at OnComposite, not at Bloodborne's Scaleform draws
     }
@@ -1867,8 +1491,7 @@ void TemporalUpscaler::OnDraw(u64 vs_hash, VideoCore::ImageId color,
 void TemporalUpscaler::EnsureUiResources(u32 w, u32 h, vk::Format color, vk::Format depth) {
     const bool resized = w != ui_width || h != ui_height;
     const bool new_color = !ui_image || resized || color != ui_format;
-    // VideoOut FSR resolves the already-composited guest frame: it never redirects UI depth.
-    const bool new_depth = !unified_fsr && (!ui_depth_image || resized || depth != ui_depth_format);
+    const bool new_depth = !ui_depth_image || resized || depth != ui_depth_format;
     if (!new_color && !new_depth) {
         return;
     }
@@ -2060,80 +1683,7 @@ void TemporalUpscaler::RunUiOnly(VideoCore::ImageId color_id, VideoCore::ImageId
     }
 }
 
-// Timestamp the actual motion preparation and FidelityFX work, not CPU waits.
-// Do not enable the heavyweight per-draw profiler or wait on timestamp results.
-int TemporalUpscaler::BeginUnifiedTiming(vk::CommandBuffer cmd) {
-    if (!unified_fsr || Gow3Settings::Get().upscaler != Gow3Settings::UpscalerFsr3 ||
-        (++unified_timer_attempts % 32) != 1) return -1;
-    const auto device = instance.GetDevice();
-    if (!unified_timer_pool) {
-        const auto physical = instance.GetPhysicalDevice();
-        const auto families = physical.getQueueFamilyProperties();
-        const auto family = instance.GetGraphicsQueueFamilyIndex();
-        if (family >= families.size() || !families[family].timestampValidBits) return -1;
-        const auto bits = families[family].timestampValidBits;
-        unified_timer_period_ns = physical.getProperties().limits.timestampPeriod;
-        if (unified_timer_period_ns <= 0) return -1;
-        unified_timer_mask = bits >= 64 ? ~u64{0} : (u64{1} << bits) - 1;
-        auto created = device.createQueryPoolUnique(vk::QueryPoolCreateInfo{
-            .queryType = vk::QueryType::eTimestamp, .queryCount = 24});
-        if (created.result != vk::Result::eSuccess) return -1;
-        unified_timer_pool = std::move(created.value);
-    }
-    int free_slot = -1;
-    for (u32 i = 0; i < unified_timer_ticks.size(); ++i) {
-        if (unified_timer_ticks[i] && scheduler.IsFree(unified_timer_ticks[i])) {
-            std::array<u64, 3> values{};
-            const auto result = device.getQueryPoolResults(*unified_timer_pool, i * 3, 3,
-                sizeof(values), values.data(), sizeof(u64), vk::QueryResultFlagBits::e64);
-            if (result == vk::Result::eSuccess) {
-                unified_timer_motion_ms += double((values[1] - values[0]) & unified_timer_mask)
-                    * unified_timer_period_ns / 1e6;
-                unified_timer_fsr_ms += double((values[2] - values[1]) & unified_timer_mask)
-                    * unified_timer_period_ns / 1e6;
-                ++unified_timer_samples;
-                unified_timer_ticks[i] = 0;
-            }
-        }
-        if (!unified_timer_ticks[i] && free_slot < 0) free_slot = int(i);
-    }
-    const auto now = std::chrono::steady_clock::now();
-    if (unified_timer_samples && now - unified_timer_report >= std::chrono::seconds(5)) {
-        std::printf("TLOU FSR3 GPU sampled: motion+prep=%.3f ms sdk+output=%.3f ms total=%.3f ms samples=%llu (no query waits)\n",
-            unified_timer_motion_ms / unified_timer_samples,
-            unified_timer_fsr_ms / unified_timer_samples,
-            (unified_timer_motion_ms + unified_timer_fsr_ms) / unified_timer_samples,
-            static_cast<unsigned long long>(unified_timer_samples));
-        unified_timer_motion_ms = unified_timer_fsr_ms = 0;
-        unified_timer_samples = 0;
-        unified_timer_report = now;
-    }
-    if (free_slot < 0) return -1;
-    cmd.resetQueryPool(*unified_timer_pool, u32(free_slot)*3, 3);
-    cmd.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, *unified_timer_pool, u32(free_slot)*3);
-    return free_slot;
-}
-
-void TemporalUpscaler::MarkUnifiedTiming(vk::CommandBuffer cmd, int slot, u32 phase) {
-    if (slot < 0) return;
-    cmd.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, *unified_timer_pool, u32(slot)*3+phase);
-    if (phase == 2) unified_timer_ticks[slot] = scheduler.CurrentTick();
-}
-
-vk::ImageView TemporalUpscaler::UnifiedPresentView(vk::Image image, vk::Format format) {
-    // The same output image is sampled each frame on the draw scheduler.
-    // Existing EnsureUiResources waits and clears ui_views before replacing it.
-    vk::ComponentMapping mapping{};
-    mapping.a = vk::ComponentSwizzle::eOne;
-    std::scoped_lock lock{display_mutex};
-    for (auto& [address,buffer] : linear_displays) {
-        if (vk::Image(buffer.image)==image)
-            return Mirror(image,buffer.views,format,mapping);
-    }
-    return Mirror(image,ui_views,format,mapping);
-}
-
-void TemporalUpscaler::RunScaled(bool hdr, bool include_composite) {
+void TemporalUpscaler::RunScaled() {
     if (auto* profiler = GpuProfiler::Get()) {
         const char* label = Gow3Settings::Get().upscaler == Gow3Settings::UpscalerTaa
             ? "upscaler RunScaled (TAA)" : "upscaler RunScaled (FSR)";
@@ -2146,46 +1696,25 @@ void TemporalUpscaler::RunScaled(bool hdr, bool include_composite) {
     const u32 iw = color.info.size.width, ih = color.info.size.height;
     const auto [w, h] = SceneSize(iw, ih);
     const u32 ow = target_width, oh = target_height;
-    const bool native_motion = unified_fsr && native_camera_valid && native_depth_valid &&
-        (host_scene_fsr ? RenderTarget(depth.info.size.width,depth.info.size.height) :
-                          depth.info.size.width == w && depth.info.size.height == h);
-    if (unified_fsr && native_motion != last_native_motion) reset = true;
-    if ((!unified_fsr && (depth.info.size.width != iw || depth.info.size.height != ih)) ||
-        w > ow || h > oh) {
+    if (depth.info.size.width != iw || depth.info.size.height != ih || w > ow || h > oh) {
         return;
     }
     // TAA resolves at the render size (tw x th); FSR 1 (or a bilinear stretch) brings it to the
     // output size after. The others upscale themselves.
     const bool taa = Gow3Settings::Get().upscaler == Gow3Settings::UpscalerTaa;
     const u32 tw = taa ? w : ow, th = taa ? h : oh;
-    if (!EnsureResources(w, h, tw, th, hdr)) {
+    if (!EnsureResources(w, h, tw, th, false)) {
         failed = true;
         return;
     }
-    // The motion pass converts VideoOut to linear FP16 before FSR reads history.
-    // Keep the original packed format only on the sampled guest view.
-    const auto input_format = LdrFormat(color.info.pixel_format);
-    const auto fsr_format = unified_fsr ? vk::Format::eR16G16B16A16Sfloat : input_format;
-    // Only the host-raster path has independent proxy input and native
-    // output. Native AA must never sample and write the same guest image.
-    const auto& dst = color.backing->image.image_ci;
-    const auto required = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eStorage;
-    direct_hdr_output = hdr && host_scene_fsr && unified_fsr && !taa &&
-        Gow3Settings::Get().upscaler == Gow3Settings::UpscalerFsr3 &&
-        dst.format == fsr_format && dst.imageType == vk::ImageType::e2D &&
-        dst.extent.width == ow && dst.extent.height == oh && dst.extent.depth == 1 &&
-        dst.arrayLayers == 1 && dst.mipLevels == 1 && dst.samples == vk::SampleCountFlagBits::e1 &&
-        (dst.usage & required) == required;
-    if (!direct_hdr_output) EnsureUiResources(ow, oh, fsr_format, depth.info.pixel_format);
-    if (!unified_fsr) PrepareUiDepth(camera_motion.Depth());
+    EnsureUiResources(ow, oh, LdrFormat(color.info.pixel_format), depth.info.pixel_format);
+    PrepareUiDepth(camera_motion.Depth());
     const auto depth_format = depth.info.pixel_format;
     // Views kept across frames: FSR 4 registers images by view in a registry of eight.
     vk::Image depth_image = depth.GetImage(), color_image = color.GetImage();
     vk::ImageView depth_view{}, color_view{};
-    auto sdk_color_usage=color.usage_flags;
-    auto sdk_depth_usage=depth.usage_flags;
     u32 source_width = iw, source_height = ih;
-    if (!scaled_session || host_scene_fsr) {
+    if (!scaled_session) {
         VideoCore::ImageViewInfo ci, di;
         ci.format = color.info.pixel_format;
         di.format = depth_format;
@@ -2195,13 +1724,11 @@ void TemporalUpscaler::RunScaled(bool hdr, bool include_composite) {
         color_view = cp.view;
         depth_image = dp.image;
         depth_view = dp.view;
-        sdk_color_usage=cp.usage;
-        sdk_depth_usage=dp.usage;
         source_width = w;
         source_height = h;
     } else {
         depth_view = CachedView(depth, depth_format, vk::ImageAspectFlagBits::eDepth);
-        color_view = CachedView(color, input_format, vk::ImageAspectFlagBits::eColor);
+        color_view = CachedView(color, LdrFormat(color.info.pixel_format), vk::ImageAspectFlagBits::eColor);
         runtime.Transit(&depth, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
                         vk::AccessFlagBits2::eShaderRead);
         runtime.Transit(&color, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
@@ -2210,12 +1737,7 @@ void TemporalUpscaler::RunScaled(bool hdr, bool include_composite) {
     }
 
     scheduler.EndRendering();
-    if (direct_hdr_output) {
-        if (color_image == color.GetImage()) { failed = true; return; }
-        runtime.PrepareHdrOverwrite(color);
-    }
     const auto cmdbuf = scheduler.CommandBuffer();
-    const int timing_slot = BeginUnifiedTiming(cmdbuf);
     const auto barrier = [&](vk::Image image, vk::ImageAspectFlags aspect,
                              vk::ImageLayout old_layout, vk::PipelineStageFlags2 src_stage,
                              vk::AccessFlags2 src_access, vk::ImageLayout new_layout,
@@ -2237,105 +1759,12 @@ void TemporalUpscaler::RunScaled(bool hdr, bool include_composite) {
                               vk::AccessFlagBits2::eColorAttachmentWrite;
     const auto rw = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite;
     // The previous frame's display pass read it: all commands before.
-    if (!direct_hdr_output) barrier(vk::Image(ui_image), vk::ImageAspectFlagBits::eColor, vk::ImageLayout::eUndefined,
+    barrier(vk::Image(ui_image), vk::ImageAspectFlagBits::eColor, vk::ImageLayout::eUndefined,
             all, vk::AccessFlagBits2::eNone, vk::ImageLayout::eGeneral, all, rw);
     barrier(vk::Image(motion_image), vk::ImageAspectFlagBits::eColor, vk::ImageLayout::eUndefined,
             all, vk::AccessFlagBits2::eNone, vk::ImageLayout::eGeneral,
             vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderWrite);
-    if (unified_fsr) {
-        const auto compute = vk::PipelineStageFlagBits2::eComputeShader;
-        const auto read = vk::AccessFlagBits2::eShaderRead;
-        const auto write = vk::AccessFlagBits2::eShaderWrite;
-        const auto general = vk::ImageLayout::eGeneral;
-        const auto aspect = vk::ImageAspectFlagBits::eColor;
-        const u32 slot = history_slot;
-        history_slot ^= 1;
-        if (std::chrono::steady_clock::now() - last_frame > std::chrono::milliseconds(250))
-            reset = true;
-        const bool packed = input_format == vk::Format::eA2B10G10R10UnormPack32;
-        if (previous_input != input_format) reset = true;
-        previous_input = input_format;
-        struct MotionParams {
-            u32 flags, pad;
-            std::array<float,2> jitter_delta;
-            std::array<float,4> current_jitter;
-            TlouNativeCamera::Constants camera;
-        };
-        static_assert(sizeof(MotionParams)==128);
-        const bool native_objects_requested=std::getenv("TLOU_NATIVE_OBJECT_MOTION")!=nullptr;
-        bool object_valid=false;
-        vk::ImageView object_view{};
-        if (native_objects_requested && native_motion && stencil_mask_supported &&
-            depth_format==vk::Format::eD32SfloatS8Uint &&
-            bool(depth.usage_flags & vk::ImageUsageFlagBits::eSampled))
-            object_view=camera_motion.PrepareObjectMotion(cmdbuf,w,h,object_valid);
-        if (object_valid) ++native_object_frames;
-        const MotionParams params{
-            (reset ? 1u : 0u) | (packed ? 2u : 0u) | (unified_srgb ? 4u : 0u) |
-            (native_motion ? 8u : 0u) | (object_valid ? 16u : 0u) |
-            (object_valid ? 32u : 0u), 0,
-            {unified_previous_jitter[0]-jitter[0], unified_previous_jitter[1]-jitter[1]},
-            {jitter[0],jitter[1],0.f,0.f},native_camera};
-        unified_previous_jitter = jitter;
-        if (reset) ++unified_history_resets;
-        barrier(vk::Image(unified_history[slot]), aspect, vk::ImageLayout::eUndefined,
-                all, {}, general, compute, write);
-        if (reset) {
-            barrier(vk::Image(unified_history[slot ^ 1]), aspect, vk::ImageLayout::eUndefined,
-                    all, {}, general, compute, read);
-        }
-        barrier(vk::Image(reactive_image), aspect, vk::ImageLayout::eUndefined,
-                all, {}, general, compute, write);
-        barrier(vk::Image(composition_image), aspect, vk::ImageLayout::eUndefined,
-                all, {}, general, compute, write);
-        // PC XeSS uses stencil bits 0x50 for characters. Here adapt that
-        // identification to an FSR reactive mask, not a fabricated velocity.
-        const bool stencil = stencil_mask_supported && native_motion && depth_format==vk::Format::eD32SfloatS8Uint &&
-            bool(depth.usage_flags & vk::ImageUsageFlagBits::eSampled);
-        const auto stencil_view=stencil?(host_scene_fsr?scene_targets.ReadStencil(camera_motion.Depth()):
-            CachedView(depth,depth_format,vk::ImageAspectFlagBits::eStencil)):vk::ImageView{};
-        if(stencil) ++stencil_frames;
-        const std::array<vk::ImageView, 8> views{*unified_views[slot], *motion_view,
-            *reactive_view, color_view, *unified_views[slot ^ 1], depth_view,stencil_view,
-            object_valid?object_view:depth_view};
-        std::array<vk::DescriptorImageInfo, 9> descriptors{};
-        std::array<vk::WriteDescriptorSet, 9> writes{};
-        const u32 count=stencil?8u:6u;
-        for (u32 i = 0; i < count; ++i) {
-            descriptors[i].imageLayout = general;
-            descriptors[i].imageView = views[i];
-            writes[i] = vk::WriteDescriptorSet{
-                .dstBinding = i, .descriptorCount = 1,
-                .descriptorType = i < 3 ? vk::DescriptorType::eStorageImage
-                                        : vk::DescriptorType::eSampledImage,
-                .pImageInfo = &descriptors[i]};
-        }
-        descriptors[count]={.imageView=*composition_view,.imageLayout=general};
-        writes[count]={.dstBinding=8,.descriptorCount=1,
-            .descriptorType=vk::DescriptorType::eStorageImage,.pImageInfo=&descriptors[count]};
-        cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, stencil?*unified_stencil_pipeline:*unified_pipeline);
-        cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *merge_pipeline_layout, 0,
-            std::span<const vk::WriteDescriptorSet>{writes.data(),count+1});
-        cmdbuf.pushConstants(*merge_pipeline_layout, vk::ShaderStageFlagBits::eCompute,
-                            0, sizeof(params), &params);
-        cmdbuf.dispatch((w + 7) / 8, (h + 7) / 8, 1);
-        // Original HDR input is already linear FP16, no conversion required.
-        // Keep the private copy only for previous-frame color comparisons.
-        const bool original_hdr=hdr && !packed && !unified_srgb &&
-            input_format==vk::Format::eR16G16B16A16Sfloat &&
-            color_image!=color.GetImage() && // distinct from direct output
-            bool(sdk_color_usage & vk::ImageUsageFlagBits::eSampled);
-        if (!original_hdr) {
-            color_image = vk::Image(unified_history[slot]);
-            sdk_color_usage=vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eStorage;
-        }
-        source_width = w;
-        source_height = h;
-        barrier(vk::Image(unified_history[slot]), aspect, general, compute, write, general, all, read);
-        barrier(vk::Image(reactive_image), aspect, general, compute, write, general, all, read);
-        barrier(vk::Image(composition_image), aspect, general, compute, write, general, all, read);
-        mask_ready = true;
-    } else if (camera_motion.VelocityMode()) {
+    if (camera_motion.VelocityMode()) {
         camera_motion.RecordVelocity(cmdbuf, depth_view, *motion_view, w, h);
     } else {
         camera_motion.RecordMotion(cmdbuf, depth_view, *motion_view, w, h);
@@ -2344,31 +1773,6 @@ void TemporalUpscaler::RunScaled(bool hdr, bool include_composite) {
             vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderWrite,
             vk::ImageLayout::eGeneral, all, vk::AccessFlagBits2::eShaderRead);
 
-    // Capture one non-reset frame on explicit user request. All motion inputs
-    // are still in GENERAL and the SDK has not touched them yet.
-    static const char* trigger = std::getenv("TLOU_STAGE_TRIGGER");
-    if (hdr && unified_fsr && native_motion && !reset && trigger &&
-        native_hdr_frames % 12 == 0 && std::remove(trigger)==0) {
-        capture_stages = true;
-        std::printf("TLOU FSR stages: SDK frame=%llu jitter=%f,%f size=%ux%u -> %ux%u\n",
-            (unsigned long long)frame_id,jitter[0],jitter[1],w,h,ow,oh);
-        DumpImages(instance,scheduler,cmdbuf,0,{
-            {color_image,w,h,8,"input","rgba16f"},
-            {vk::Image(unified_history[history_slot]),w,h,8,"previous","rgba16f"},
-            {vk::Image(motion_image),w,h,4,"motion","rg16f"},
-            {vk::Image(reactive_image),w,h,1,"mask","r8"},
-            {vk::Image(composition_image),w,h,1,"composition","r8"}});
-        if (const auto geometry=camera_motion.ObjectMotionImage(w,h); geometry)
-            DumpImages(instance,scheduler,cmdbuf,0,{{geometry,w,h,16,"geometry","rgba32f"}});
-        if (sdk_depth_usage & vk::ImageUsageFlagBits::eTransferSrc)
-            DumpImages(instance,scheduler,cmdbuf,0,{{depth_image,w,h,4,"depth","d32f",
-                vk::ImageAspectFlagBits::eDepth}});
-        if (depth_format==vk::Format::eD32SfloatS8Uint &&
-            (sdk_depth_usage & vk::ImageUsageFlagBits::eTransferSrc))
-            DumpImages(instance,scheduler,cmdbuf,0,{{depth_image,w,h,1,"stencil","r8",
-                vk::ImageAspectFlagBits::eStencil}});
-    }
-    MarkUnifiedTiming(cmdbuf, timing_slot, 1);
     const auto now = std::chrono::steady_clock::now();
     float frame_ms = std::chrono::duration<float, std::milli>(now - last_frame).count();
     if (frame_ms <= 0.0f || frame_ms > 200.0f) {
@@ -2482,36 +1886,30 @@ void TemporalUpscaler::RunScaled(bool hdr, bool include_composite) {
     FfxVkPortableUpscaleDispatchInfo info{};
     info.structSize = sizeof(info);
     info.commandBuffer = cmdbuf;
-    info.color = Describe(color_image, fsr_format, source_width, source_height,
-                          sdk_color_usage, vk::ImageAspectFlagBits::eColor,
+    info.color = Describe(color_image, LdrFormat(color.info.pixel_format), source_width, source_height,
+                          color.usage_flags, vk::ImageAspectFlagBits::eColor,
                           FFX_VK_PORTABLE_RESOURCE_STATE_GENERIC_READ);
-    info.depth = Describe(depth_image, depth_format, source_width, source_height, sdk_depth_usage,
+    info.depth = Describe(depth_image, depth_format, source_width, source_height, depth.usage_flags,
                           vk::ImageAspectFlagBits::eDepth,
                           FFX_VK_PORTABLE_RESOURCE_STATE_GENERIC_READ);
     info.motionVectors = Describe(vk::Image(motion_image), vk::Format::eR16G16Sfloat, w, h,
                                   vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled,
                                   vk::ImageAspectFlagBits::eColor,
                                   FFX_VK_PORTABLE_RESOURCE_STATE_GENERIC_READ);
-    info.output = Describe(direct_hdr_output ? color.GetImage() : vk::Image(ui_image),
-                           unified_fsr ? fsr_format : vk::Format::eR8G8B8A8Unorm, ow, oh,
-                           direct_hdr_output ? dst.usage : (required | vk::ImageUsageFlagBits::eColorAttachment),
+    info.output = Describe(vk::Image(ui_image), vk::Format::eR8G8B8A8Unorm, ow, oh,
+                           vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled |
+                               vk::ImageUsageFlagBits::eColorAttachment,
                            vk::ImageAspectFlagBits::eColor,
                            FFX_VK_PORTABLE_RESOURCE_STATE_UNORDERED_ACCESS);
     info.exposure.structSize = sizeof(info.exposure);
     info.reactiveMask.structSize = sizeof(info.reactiveMask);
-    if (mask_ready && (unified_fsr || ReactiveOn())) {
+    if (mask_ready && ReactiveOn()) {
         info.reactiveMask = Describe(vk::Image(reactive_image), vk::Format::eR8Unorm, w, h,
             vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled,
             vk::ImageAspectFlagBits::eColor, FFX_VK_PORTABLE_RESOURCE_STATE_GENERIC_READ);
     }
 
     info.transparencyAndCompositionMask.structSize = sizeof(info.transparencyAndCompositionMask);
-    if (unified_fsr && mask_ready && native_motion) {
-        info.transparencyAndCompositionMask = Describe(vk::Image(composition_image),
-            vk::Format::eR8Unorm,w,h,
-            vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled,
-            vk::ImageAspectFlagBits::eColor,FFX_VK_PORTABLE_RESOURCE_STATE_GENERIC_READ);
-    }
     const float sign = Gow3Toggle::Disabled(1u << 26) ? -1.0f : 1.0f;
     info.jitterOffset = {sign * jitter[0], sign * jitter[1]};
     info.motionVectorScale = {1.0f, 1.0f};
@@ -2519,9 +1917,9 @@ void TemporalUpscaler::RunScaled(bool hdr, bool include_composite) {
     info.outputSize = {ow, oh};
     info.frameTimeMilliseconds = frame_ms;
     info.preExposure = 1.0f;
-    info.cameraNear = native_motion ? TlouNativeCamera::Near(native_camera) : unified_fsr ? 0.1f : camera_motion.Near();
-    info.cameraFar = native_motion ? TlouNativeCamera::Far(native_camera) : 3000.0f;
-    info.cameraVerticalFovRadians = native_motion ? TlouNativeCamera::Fov(native_camera) : unified_fsr ? 1.0f : camera_motion.VerticalFov();
+    info.cameraNear = camera_motion.Near();
+    info.cameraFar = 3000.0f;
+    info.cameraVerticalFovRadians = camera_motion.VerticalFov();
     info.viewSpaceToMeters = 1.0f;
     info.sharpness = std::min(settings.sharpness.load(), 1.0f);
     info.enableSharpening = settings.sharpen ? VK_TRUE : VK_FALSE;
@@ -2530,8 +1928,6 @@ void TemporalUpscaler::RunScaled(bool hdr, bool include_composite) {
 
     FfxVkPortableUpscaleCreateInfo create_info{};
     create_info.structSize = sizeof(create_info);
-    create_info.flags = hdr ? FFX_VK_PORTABLE_CONTEXT_HDR_COLOR_INPUT |
-                                   FFX_VK_PORTABLE_CONTEXT_AUTO_EXPOSURE : 0;
     create_info.maxRenderSize = {w, h};
     create_info.maxOutputSize = {ow, oh};
     bool ok = false;
@@ -2545,53 +1941,7 @@ void TemporalUpscaler::RunScaled(bool hdr, bool include_composite) {
         ok = true;
         reset = false;
         dispatched_last_frame = true;
-        if (unified_fsr) {
-            if (native_motion) ++native_motion_frames;
-            else ++optical_motion_frames;
-            last_native_motion = native_motion;
-        }
-        if (hdr && unified_fsr) {
-            // Real Android capture: input alpha 1..171.25, SDK output alpha
-            // always 1. TLOU's RGBA16F scene is not just an RGB presentation
-            // surface. Preserve the auxiliary channel exactly as the original
-            // nearest proxy resolve does; never feed it into temporal filtering.
-            const auto out=direct_hdr_output?color.GetImage():vk::Image(ui_image);
-            vk::ImageView dst_view{};
-            if (direct_hdr_output) {
-                dst_view=CachedView(color,fsr_format,vk::ImageAspectFlagBits::eColor);
-            } else {
-                if (!ui_storage_view) ui_storage_view=Check(instance.GetDevice().createImageViewUnique({
-                    .image=out,.viewType=vk::ImageViewType::e2D,.format=fsr_format,
-                    .subresourceRange={vk::ImageAspectFlagBits::eColor,0,1,0,1}}));
-                dst_view=*ui_storage_view;
-            }
-            const auto aspect=vk::ImageAspectFlagBits::eColor;
-            const auto compute=vk::PipelineStageFlagBits2::eComputeShader;
-            const auto general=vk::ImageLayout::eGeneral;
-            // The private history contains the untouched RGBA sample from this
-            // frame, and remains independent of both the SDK input and output.
-            const auto alpha=vk::Image(unified_history[history_slot^1]);
-            barrier(alpha,aspect,general,all,vk::AccessFlagBits2::eMemoryWrite,
-                    general,compute,vk::AccessFlagBits2::eShaderRead);
-            barrier(out,aspect,general,all,vk::AccessFlagBits2::eMemoryWrite,
-                    general,compute,rw);
-            const std::array<vk::DescriptorImageInfo,2> desc{{
-                {.imageView=dst_view,.imageLayout=general},
-                {.imageView=*unified_views[history_slot^1],.imageLayout=general}}};
-            const std::array<vk::WriteDescriptorSet,2> writes{{
-                {.dstBinding=0,.descriptorCount=1,.descriptorType=vk::DescriptorType::eStorageImage,
-                 .pImageInfo=&desc[0]},
-                {.dstBinding=3,.descriptorCount=1,.descriptorType=vk::DescriptorType::eSampledImage,
-                 .pImageInfo=&desc[1]}}};
-            cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute,*hdr_alpha_pipeline);
-            cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute,*merge_pipeline_layout,0,writes);
-            cmdbuf.dispatch((ow+7)/8,(oh+7)/8,1);
-            barrier(out,aspect,general,compute,vk::AccessFlagBits2::eShaderWrite,
-                    general,all,vk::AccessFlagBits2::eMemoryRead|vk::AccessFlagBits2::eMemoryWrite);
-            if (++hdr_alpha_frames==1 || hdr_alpha_frames%300==0)
-                std::printf("TLOU FSR HDR auxiliary alpha preserved: frames=%u\n",hdr_alpha_frames);
-        }
-        if (!unified_fsr) ExtraSharpen(cmdbuf, vk::Image(ui_image), true, ow, oh);
+        ExtraSharpen(cmdbuf, vk::Image(ui_image), true, ow, oh);
         // GOW3_DUMP_TRIGGER: the inputs, the motion with and without the characters' own and
         // the scene stencil (motion vector checks).
         if (const int dump = DumpFrame(); dump >= 0 && camera_motion.VelocityMode()) {
@@ -2613,12 +1963,10 @@ void TemporalUpscaler::RunScaled(bool hdr, bool include_composite) {
                        {{vk::Image(motion_image), w, h, 4, "camera", "rg16f"}});
         }
     }
-    if (!direct_hdr_output) barrier(vk::Image(ui_image), vk::ImageAspectFlagBits::eColor, vk::ImageLayout::eGeneral, all,
+    barrier(vk::Image(ui_image), vk::ImageAspectFlagBits::eColor, vk::ImageLayout::eGeneral, all,
             rw, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eColorAttachmentOutput,
             color_access);
 
-    if (include_composite) pending_unified_timing=timing_slot;
-    else MarkUnifiedTiming(cmdbuf, timing_slot, 2);
     done_this_frame = true; // the UI is not jittered
     if (ok) {
         ui_phase = true;
@@ -2652,29 +2000,6 @@ vk::ImageView TemporalUpscaler::Mirror(vk::Image image, std::vector<MirrorView>&
 
 bool TemporalUpscaler::RedirectColor(VideoCore::ImageId color,
                                      const VideoCore::ImageViewInfo& view_info, Target& target) {
-    if (unified_fsr) {
-        if (!compute_composite_seen) return false;
-        const auto& image=texture_cache.GetImage(color);
-        std::scoped_lock lock{display_mutex};
-        const auto address=image.info.guest_address;
-        auto source=linear_displays.find(address);
-        if (source!=linear_displays.end() && source->second.valid) {
-            if (!packed_display_supported || !display_encode_pipeline ||
-                image.info.pixel_format!=vk::Format::eA2B10G10R10UnormPack32) {
-                source->second.valid=false;
-                return false;
-            }
-            auto& packed=HostDisplay(address,image.info.pixel_format);
-            EncodeUnifiedDisplay(source->second,packed);
-        }
-        const auto it=displays.find(address);
-        if(it==displays.end() || !it->second.valid || it->second.format!=image.info.pixel_format) return false;
-        auto& display=it->second;
-        target={Mirror(vk::Image(display.image),display.views,view_info.format,{}),
-            vk::ImageLayout::eGeneral,display.width,display.height,false};
-        ++compute_hud_passes;
-        return true;
-    }
     if (ui_phase && color == ui_color) {
         target = {Mirror(vk::Image(ui_image), ui_views, view_info.format, {}),
                   vk::ImageLayout::eGeneral, ui_width, ui_height, true};
@@ -2714,15 +2039,13 @@ bool TemporalUpscaler::RedirectColor(VideoCore::ImageId color,
     return true;
 }
 
-TemporalUpscaler::DisplayImage& TemporalUpscaler::HostDisplay(VAddr address, vk::Format format, bool linear) {
-    auto& display = (linear ? linear_displays : displays)[address];
+TemporalUpscaler::DisplayImage& TemporalUpscaler::HostDisplay(VAddr address, vk::Format format) {
+    auto& display = displays[address];
     if (!display.image || display.format != format || display.width != ui_width ||
         display.height != ui_height) {
         const auto device = instance.GetDevice();
         scheduler.Finish();
         display.views.clear();
-        display.storage_view.reset();
-        display.valid=false;
         std::printf("Display: host buffer %ux%u (live)\n", ui_width, ui_height);
         display.format = format;
         display.width = ui_width;
@@ -2738,8 +2061,7 @@ TemporalUpscaler::DisplayImage& TemporalUpscaler::HostDisplay(VAddr address, vk:
             .samples = vk::SampleCountFlagBits::e1,
             .tiling = vk::ImageTiling::eOptimal,
             .usage = vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eSampled |
-                     vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eTransferDst |
-                     (unified_fsr ? vk::ImageUsageFlagBits::eStorage : vk::ImageUsageFlags{}),
+                     vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eTransferDst,
             .initialLayout = vk::ImageLayout::eUndefined,
         });
         display.views.clear();
@@ -2932,7 +2254,7 @@ bool TemporalUpscaler::OnComposite(u64 ps_hash, VideoCore::ImageId color) {
 }
 
 bool TemporalUpscaler::RedirectDepth(VideoCore::ImageId depth, Target& target) {
-    if (unified_fsr || !ui_phase || depth != ui_depth) {
+    if (!ui_phase || depth != ui_depth) {
         return false;
     }
     target = {*ui_depth_view, vk::ImageLayout::eGeneral, ui_width, ui_height, true};
@@ -2942,7 +2264,7 @@ bool TemporalUpscaler::RedirectDepth(VideoCore::ImageId depth, Target& target) {
 bool TemporalUpscaler::RedirectSampled(VideoCore::ImageId image,
                                        const VideoCore::ImageViewInfo& info, vk::ImageView& view,
                                        vk::ImageLayout& layout) {
-    if (unified_fsr || !display_redirect || image != ui_color) {
+    if (!display_redirect || image != ui_color) {
         return false;
     }
     if (!ui_read_barrier) {

@@ -5,7 +5,6 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
-#include <mutex>
 #include <string>
 #include <system_error>
 #include <vector>
@@ -38,39 +37,6 @@ bool LoadRecoverySpirv(vk::Device device,vk::ShaderModule module,u64 hash,u64 ke
         out.assign(fresh.begin(),fresh.end());return true;
     }
     return LoadExactComputeSpirv(hash,key,out);
-}
-// TLOU's native motion blur consumers are known from the renderer. Capture
-// their actual compiled variants, not an invented shader or an arbitrary DB entry.
-// Also collect the historical combine trigger if it really exists in this title.
-void CaptureFsrNativeCompute(vk::Device device, vk::ShaderModule module, u64 hash, u64 key,
-                             std::span<const u32> fresh) {
-    if (hash != 0xdd3851a0 && hash != 0x0eeec117 && hash != 0x9a9cf8a9) return;
-    const char* flag=std::getenv("TLOU_FSR_NATIVE_TRACE");
-    const char* dir=std::getenv("GOW3_GPU_USER_DIR");
-    if (!flag || flag[0]!='1' || !dir || !*dir) return;
-    static std::mutex lock;
-    std::scoped_lock guard(lock);
-    for (unsigned slot=0; slot<2; ++slot) {
-        const auto path=std::filesystem::path(dir)/fmt::format("fsr-native-cs-{:08x}-{}.spv",u32(hash),slot);
-        const auto meta=std::filesystem::path(dir)/fmt::format("fsr-native-cs-{:08x}-{}.txt",u32(hash),slot);
-        if (std::filesystem::exists(path)) {
-            std::ifstream in(meta);
-            u64 saved_key{};
-            if (in >> std::hex >> saved_key && saved_key == key) return;
-            continue;
-        }
-        std::vector<u32> code;
-        if (!LoadRecoverySpirv(device,module,hash,key,code,fresh) ||
-            code.size()<5 || code.size()>262144 || code[0]!=0x07230203) return;
-        std::ofstream out(path,std::ios::binary);
-        if (!out) return;
-        out.write(reinterpret_cast<const char*>(code.data()),std::streamsize(code.size()*sizeof(u32)));
-        if (!out) return;
-        std::ofstream info(meta);
-        info << std::hex << key << "\n";
-        std::printf("TLOU native FSR trace: compute %08x slot=%u bytes=%zu\n",u32(hash),slot,code.size()*sizeof(u32));
-        return;
-    }
 }
 // Only entered when the proprietary Qualcomm compiler fails every non-shader-
 // altering pipeline retry. Preserve the actual SPIR-V generated for this
@@ -339,7 +305,6 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
         .pBindings = bindings.data(),
     };
     const auto device = instance.GetDevice();
-    CaptureFsrNativeCompute(device,module,info_.pgm_hash,compute_key.value,fresh_spirv);
     auto [descriptor_set_result, descriptor_set] =
         device.createDescriptorSetLayoutUnique(desc_layout_ci);
     ASSERT_MSG(descriptor_set_result == vk::Result::eSuccess,

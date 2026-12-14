@@ -18,18 +18,12 @@ export PATH="$headers/bin:$PATH"
 export PKG_CONFIG_LIBDIR="$prefix/lib/pkgconfig:$prefix/share/pkgconfig"
 export PKG_CONFIG_PATH=$PKG_CONFIG_LIBDIR
 unset PKG_CONFIG_SYSROOT_DIR
-for patch in gow3_pc/gpu/patches/fsr-vulkan/*.patch; do
-    if ! git -C gow3_pc/gpu/third_party/fsr-vulkan apply --reverse --check "$root/$patch" 2>/dev/null; then
-        git -C gow3_pc/gpu/third_party/fsr-vulkan apply "$root/$patch"
-    fi
-done
 # TLOU PC gains ~10% from trained PGO+LTO; an x86 profile cannot train ARM64.
 # Reuse its LTO setup for the Android GPU only. Can disable at build time with
 # TLOU_ANDROID_LTO=OFF; this is a binary setting, not a launcher experiment.
 # Let CMake discover include/vma as well as include; discard the old forced cache path.
 mkdir -p "$build/.cmake/api/v1/query"
 touch "$build/.cmake/api/v1/query/codemodel-v2"
-python3 android/bionic/fsr_dispatch.py "$prefix/share/vulkan/registry/vk.xml" "$build/fsr_dispatch.cpp"
 cmake -S gow3_pc/gpu -B "$build" -G Ninja \
     -DCMAKE_TOOLCHAIN_FILE="$ndk/build/cmake/android.toolchain.cmake" \
   -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM="android-$api" -DANDROID_STL=c++_shared \

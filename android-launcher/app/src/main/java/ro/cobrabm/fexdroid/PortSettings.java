@@ -31,6 +31,11 @@ final class PortSettings {
     // Old experiment preferences cannot silently reactivate discarded modes.
     static void retireTestPreferences(Context context) {
         SharedPreferences.Editor edit=prefs(context).edit();
+        SharedPreferences saved=prefs(context);
+        if(saved.contains("upscaler")) {
+            edit.putBoolean("fsr1","fsr1".equals(saved.getString("upscaler","off")));
+            edit.remove("upscaler").remove("fsr3_output").remove("fsr3_preset");
+        }
         for(String key:new String[]{"memory_walk_once","ring_binding_cursor","draw_counter_trim",
             "compute_perm_memo","host_copy_batch","srt_hot_readbacks","fetch_no_block",
             "land_on_guest","static_min_512","stack_mapped_readback","inline_single_copy",
@@ -64,53 +69,24 @@ final class PortSettings {
     static File patchOptions(Context context) throws Exception {
         SharedPreferences p=prefs(context);
         JSONObject options=new JSONObject();
-        // The AOT variant and Vulkan must agree on the scene and HUD size.
-        // Keep the manual setting intact when a temporal preset overrides it.
-        final String resolution=effectiveResolution(p);
+        // GPU-heavy proxy scaling kept the game native at 1080p and resolved
+        // intermediate targets repeatedly. Direct 01.00 executable scaling
+        // reduces ALL scene/post allocations; the existing Vulkan UI composer
+        // expands the completed LDR background before drawing the HUD at 1080p.
+        // "proxy" is the earlier fallback with separately allocated Vulkan
+        // targets. The user has tested the direct-performance method at 720p
+        // and original 1080p, NOT the proxy fallback in this build.
+        // Never silently change the saved resolution.
+        final String resolution=p.getString("resolution","original");
         options.put("resolution",resolution);
         // A6xx: use the original guest wake predicates and idle threshold.
         // The AOT baseline must agree with these runtime-selected patches.
         options.put("job_sleep",patchedJobSleep());
         for(String key:EFFECTS) options.put(key,p.getBoolean(key,false));
-        // PC preserves dbdfaf50. With temporal FSR the renderer disables
-        // visual blur, never the guest's velocity producer.
-        if(fsr3(p)) options.put("motion_blur",false);
         for(String key:CHEATS) options.put(key,p.getBoolean(key,false));
         File file=new File(context.getFilesDir(),"patch-options.json");
         Files.write(file.toPath(),options.toString().getBytes(StandardCharsets.UTF_8));
         return file;
-    }
-
-    static boolean fsr3(SharedPreferences p) {
-        return "fsr3".equals(upscaler(p));
-    }
-
-    static String output(SharedPreferences p) {
-        return "720".equals(p.getString("fsr3_output","1080"))?"720":"1080";
-    }
-
-    static String effectiveResolution(SharedPreferences p) {
-        if(!fsr3(p)) return p.getString("resolution","original");
-        // Guest allocations, HUD and movie plane always use output pixels.
-        return "720".equals(output(p))?"720":"original";
-    }
-
-    static String fsrRenderResolution(SharedPreferences p) {
-        String preset=p.getString("fsr3_preset","quality");
-        if("native".equals(preset)) return "720".equals(output(p))?"720":"original";
-        boolean performance="performance".equals(preset);
-        // Only use resolutions already covered by both AOT variant catalogs.
-        if("720".equals(output(p))) return performance?"360":"540";
-        return performance?"540":"720";
-    }
-
-    static String fsrSummary(SharedPreferences p) {
-        String render=fsrRenderResolution(p);
-        return "FSR 3.1 · "+("original".equals(render)?"1080":render)+"p → "+output(p)+"p";
-    }
-
-    static String upscaler(SharedPreferences p) {
-        return p.getString("upscaler",p.getBoolean("fsr1",false)?"fsr1":"off");
     }
 
     static void environment(Context context,Map<String,String> env) {
@@ -121,63 +97,24 @@ final class PortSettings {
     static void environment(Context context,Map<String,String> env,String compiledAotResolution) {
         SharedPreferences p=prefs(context);
         String resolution=compiledAotResolution!=null?compiledAotResolution:
-                effectiveResolution(p);
-        // Keep the guest at the output resolution. Only host scene raster
-        // attachments are reduced, never the guest HUD/movie coordinate domain.
+                p.getString("resolution","original");
+        // The proven unified path is mandatory: no legacy proxy/composite mode.
+        // Keep the original movie decoder, scale scene/HUD/aim as one domain.
         final String scaledPreset=resolution.equals("720")?"1":
             resolution.equals("540")?"3":resolution.equals("360")?"4":null;
         env.put("TLOU_EXPECT_SCENE_SIZE","1920x1080");
-        String mode=upscaler(p);
-        boolean temporal="fsr3".equals(mode)
-                && resolution.equals(effectiveResolution(p));
-        final String render=temporal?fsrRenderResolution(p):resolution;
-        final String renderSize=render.equals("720")?"1280x720":
-                render.equals("540")?"960x540":render.equals("360")?"640x360":"1920x1080";
-        String spatial="fsr1".equals(mode)?"1":"0";
-        env.put("GOW3_FSR1",spatial);
-        env.put("GOW3_RCAS",spatial);
-        // Do not allocate or instrument geometry by default: the real
-        // 49785743 capture has zero valid geometry buffers across gameplay.
-        env.put("GOW3_OBJECT_MOTION","0");
-        env.remove("TLOU_NATIVE_OBJECT_MOTION");
-        env.put("GOW3_JITTER",temporal?"1":"0");
-        env.put("GOW3_NO_MOTION_BLUR",temporal && p.getBoolean("motion_blur",false)?"1":"0");
-        if(temporal) env.put("GOW3_JITTER_PS","a1f94b7c");
-        else env.remove("GOW3_JITTER_PS");
         env.put("GOW3_UPSCALER","off");
-        final boolean captureFsr = "1".equals(env.get("TLOU_FSR_NATIVE_TRACE"));
-        env.remove("TLOU_FSR_NATIVE_TRACE");
-        env.remove("GOW3_FSR_SHARPNESS");
-        env.remove("TLOU_FSR_BYPASS_BLUR");
-        env.remove("GOW3_CAPTURE_PASSES");
-        env.put("GOW3_OUTPUT_RES",temporal && "720".equals(output(p))?"1280x720":"1920x1080");
+        env.put("GOW3_OUTPUT_RES","1920x1080");
         env.remove("GOW3_RENDER_RES");
-        env.remove("GOW3_SCENE_SIZE");
         env.remove("GOW3_UPSCALE_PRESET");
-        env.remove("GOW3_UPSCALE_BEFORE_CS");
         env.remove("TLOU_SPATIAL_SCENE");
         env.remove("TLOU_HOST_SCENE_MODE");
-        if(scaledPreset!=null || temporal) {
+        if(scaledPreset!=null) {
             final String actualSize=resolution.equals("720")?"1280x720":
-                resolution.equals("540")?"960x540":resolution.equals("360")?"640x360":"1920x1080";
-            if(temporal) {
-                env.put("GOW3_UPSCALER","fsr3");
-                // Avoid dumping shaders and 512-pass graphs during normal gameplay.
-                if(captureFsr) {
-                    env.put("TLOU_FSR_NATIVE_TRACE","1");
-                    env.put("GOW3_CAPTURE_PASSES","512");
-                }
-                env.put("TLOU_FSR_BYPASS_BLUR","1");
-                // Use the existing integrated RCAS pass only on reduced raster.
-                if(!renderSize.equals(actualSize)) env.put("GOW3_FSR_SHARPNESS","0.5");
-                env.put("GOW3_RENDER_RES",renderSize);
-                env.put("GOW3_SCENE_SIZE",actualSize);
-                if(!renderSize.equals(actualSize)) env.put("TLOU_HOST_SCENE_MODE","native-hud-fsr");
-                env.put("GOW3_UPSCALE_BEFORE_CS","8bfb95d1");
-            }
+                resolution.equals("540")?"960x540":"640x360";
             env.put("TLOU_UNIFIED_GUEST_UI","1");
             env.put("TLOU_EXPECT_SCENE_SIZE",actualSize);
-            env.put("TLOU_EXPECT_HOST_SCENE",renderSize);
+            env.put("TLOU_EXPECT_HOST_SCENE",actualSize);
             env.put("GOW3_MOVIE_SIZE",actualSize);
         } else {
             env.remove("TLOU_UNIFIED_GUEST_UI");
@@ -290,7 +227,7 @@ final class PortSettings {
 
     static String experimentReport(Context context,Map<String,String> env) {
         StringBuilder result=new StringBuilder("TLOU launch settings: resolution=")
-            .append(effectiveResolution(prefs(context)));
+            .append(prefs(context).getString("resolution","original"));
         result.append("; renderer=Vulkan; CPU=native AOT ARM64");
         result.append("; shader-scan-diagnostic=").append(env.containsKey("TLOU_SHADER_SCAN_PROFILE")?"on":"off");
         result.append("; shader-scan-method=NEON");
@@ -304,16 +241,9 @@ final class PortSettings {
         result.append("; host-scene=")
               .append(env.getOrDefault("TLOU_EXPECT_HOST_SCENE","native"));
         result.append("; scene-composite=")
-              .append(env.containsKey("TLOU_HOST_SCENE_MODE")?"host-scene-native-hdr-native-hud":
-                      env.containsKey("TLOU_UNIFIED_GUEST_UI")?"unified-direct-no-ui-blit":
+              .append(env.containsKey("TLOU_UNIFIED_GUEST_UI")?"unified-direct-no-ui-blit":
                       env.containsKey("TLOU_SPATIAL_SCENE")?"proxy-spatial-compat":"native");
-        result.append("; spatial-fsr=").append("1".equals(env.get("GOW3_FSR1"))?"on":"off")
-              .append("; requested-upscaler=").append(upscaler(prefs(context)))
-              .append("; fsr3-preset=").append(prefs(context).getString("fsr3_preset","quality"))
-              .append("; output=").append(env.get("GOW3_OUTPUT_RES"))
-              .append("; temporal-fsr=").append(env.getOrDefault("GOW3_UPSCALER","off"));
-        if("fsr3".equals(env.get("GOW3_UPSCALER"))) result.append("; fsr-integration=HDR-before-exposure-native-output; motion-blur-renderer=")
-              .append(env.getOrDefault("GOW3_NO_MOTION_BLUR","0"));
+        result.append("; spatial-fsr=").append(prefs(context).getBoolean("fsr1",false)?"on":"off");
         result.append("; frames-in-flight=").append(env.getOrDefault("GOW3_FRAMES_IN_FLIGHT","0"));
         result.append("; geometry-sync=full");
         result.append("; async-global-protect=").append(env.containsKey("GOW3_ASYNC_READBACK")?"on":"off");
@@ -338,7 +268,7 @@ final class PortSettings {
         SharedPreferences p=prefs(context);
         String r=p.getString("resolution","original"), limit=fpsLimit(context);
         String res=r.equals("original")?"Original":r+"p";
-        return (fsr3(p)?fsrSummary(p):res)+"  ·  "+(limit+" FPS")+"  ·  "+
+        return res+"  ·  "+(limit+" FPS")+"  ·  "+
             ("120".equals(limit)?TlouLanguage.t(context,"VSync OFF (desbloqueio)"):
              p.getBoolean("vsync",true)?"VSync ON":"VSync OFF");
     }

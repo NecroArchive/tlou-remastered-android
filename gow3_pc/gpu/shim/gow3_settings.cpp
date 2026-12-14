@@ -113,11 +113,15 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         }
     }
     if (key == "upscaler") {
+#ifndef __ANDROID__
         for (int u = 0; u < UpscalerCount; ++u) {
             if (value == UpscalerName(u)) {
                 v.upscaler = u;
             }
         }
+#else
+        v.upscaler = UpscalerOff;
+#endif
     } else if (key == "preset") {
         v.preset = std::clamp(i, 0, PresetCount - 1);
     } else if (key == "sharpen") {
@@ -252,12 +256,16 @@ void Load() {
         std::printf("Settings: %s\n", Path());
     }
     // Environment overrides (scripts, A/B tests).
+#ifndef __ANDROID__
     if (const char* env = std::getenv("GOW3_UPSCALER")) {
         v.upscaler = UpscalerOff;
         for (int u = 0; u < UpscalerCount; ++u) {
             if (std::strcmp(env, UpscalerName(u)) == 0) v.upscaler = u;
         }
     }
+#else
+    v.upscaler = UpscalerOff;
+#endif
     const std::pair<const char*, const char*> env_keys[] = {
         {"GOW3_FSR_SHARPNESS", "sharpness"},        {"GOW3_JITTER", "jitter"},
         {"GOW3_REACTIVE", "reactive"},              {"GOW3_REACTIVE_SCALE", "reactive_scale"},
@@ -308,6 +316,7 @@ void ConfigureUpscalerSupport(bool fsr4, bool fsr411) {
     auto& v = Get();
     v.fsr4_supported = fsr4;
     v.fsr411_supported = fsr4 && fsr411;
+#ifndef __ANDROID__
     const int requested = v.upscaler;
     if ((requested == UpscalerFsr4 && !v.fsr4_supported) ||
         (requested == UpscalerFsr411 && !v.fsr411_supported)) {
@@ -316,6 +325,8 @@ void ConfigureUpscalerSupport(bool fsr4, bool fsr411) {
                     UpscalerName(requested));
         v.upscaler = UpscalerFsr3;
     }
+#endif
+
 }
 
 void ConfigureDlssSupport(bool available, const char* problem) {
@@ -324,11 +335,14 @@ void ConfigureDlssSupport(bool available, const char* problem) {
     static std::string kept;
     kept = problem ? problem : "";
     v.dlss_problem = available || kept.empty() ? nullptr : kept.c_str();
+#ifndef __ANDROID__
     if (v.upscaler == UpscalerDlss && !available) {
         std::printf("Upscaler: DLSS unavailable (%s); falling back to FSR 3.1\n",
                     kept.empty() ? "gow3_dlss.dll or nvngx_dlss.dll missing" : kept.c_str());
         v.upscaler = UpscalerFsr3;
     }
+#endif
+
 }
 
 bool FixedRenderSession() {
@@ -489,8 +503,14 @@ const char* PresetName(int preset) {
 }
 
 const char* UpscalerName(int upscaler) {
+#ifndef __ANDROID__
     static constexpr const char* names[UpscalerCount] = {"off", "fsr3", "fsr4", "fsr411", "taa", "dlss"};
     return names[std::clamp(upscaler, 0, UpscalerCount - 1)];
+#else
+    (void)upscaler;
+    return "off";
+#endif
+
 }
 
 } // namespace Gow3Settings

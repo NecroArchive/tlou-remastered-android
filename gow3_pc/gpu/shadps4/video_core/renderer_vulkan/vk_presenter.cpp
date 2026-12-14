@@ -425,24 +425,12 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
     }
     // gow3: scaled upscaler presets: the output-size display buffer drawn by the port.
     TemporalUpscaler::Display display{};
-    auto& upscaler = rasterizer->GetUpscaler();
-    bool upscaled = !upscaler.UnifiedFsr() && upscaler.DisplayOverride(cpu_address, display);
+    const bool upscaled = rasterizer->GetUpscaler().DisplayOverride(cpu_address, display);
     VideoCore::ImageId image_id{};
     if (!upscaled) {
         auto desc = VideoCore::TextureCache::ImageDesc{attribute, cpu_address};
         image_id = texture_cache.FindImage(desc);
         texture_cache.UpdateImage(image_id);
-        if (upscaler.UnifiedFsr()) {
-            draw_scheduler.EndRendering();
-            using PixelFormat = Libraries::VideoOut::PixelFormat;
-            const auto pf = attribute.attrib.pixel_format;
-            // PQ is not sRGB and needs a separate HDR integration. Do not feed
-            // encoded HDR pixels to the SDR temporal context.
-            const bool encoded = pf == PixelFormat::A2R10G10B10Srgb ||
-                pf == PixelFormat::A8B8G8R8Srgb || pf == PixelFormat::A8R8G8B8Srgb;
-            upscaled = upscaler.ResolveUnifiedScene(image_id, display, encoded,
-                pf != PixelFormat::A2R10G10B10Bt2020Pq);
-        }
     }
 
     Frame* frame = GetRenderFrame();
@@ -596,35 +584,21 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
 
     vk::ImageView image_view{};
     vk::Extent2D image_size{};
-    const bool linear_fsr_output=upscaled && upscaler.UnifiedFsr() &&
-        display.format==vk::Format::eR16G16B16A16Sfloat;
     if (upscaled) {
         const auto device = instance.GetDevice();
-        // Packed VideoOut was converted and swizzled by tlou_motion.comp.
-        // Preserve the original sRGB decode in pp_settings below.
-        if (linear_fsr_output) {
-            // FSR output is already linear FP16, irrespective of guest VideoOut format.
-            view_info.format = display.format;
-        }
-        if (linear_fsr_output) {
-            image_view = upscaler.UnifiedPresentView(display.image,view_info.format);
-        } else {
-            const vk::ImageViewUsageCreateInfo sample_usage{.usage=vk::ImageUsageFlagBits::eSampled};
-            image_view = Check(device.createImageView({
-                .pNext = &sample_usage,
-                .image = display.image,
-                .viewType = vk::ImageViewType::e2D,
-                .format = view_info.format,
-                .components = {vk::ComponentSwizzle::eIdentity, vk::ComponentSwizzle::eIdentity,
-                               vk::ComponentSwizzle::eIdentity, vk::ComponentSwizzle::eOne},
-                .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
-            }));
-            draw_scheduler.DeferOperation([device, image_view] { device.destroyImageView(image_view); });
-        }
+        image_view = Check(device.createImageView({
+            .image = display.image,
+            .viewType = vk::ImageViewType::e2D,
+            .format = view_info.format,
+            .components = {vk::ComponentSwizzle::eIdentity, vk::ComponentSwizzle::eIdentity,
+                           vk::ComponentSwizzle::eIdentity, vk::ComponentSwizzle::eOne},
+            .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+        }));
+        draw_scheduler.DeferOperation([device, image_view] { device.destroyImageView(image_view); });
         image_size = vk::Extent2D{display.width, display.height};
         const vk::ImageMemoryBarrier2 to_read{
-            .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
-            .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
+            .srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+            .srcAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
             .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
             .dstAccessMask = vk::AccessFlagBits2::eShaderRead,
             .oldLayout = vk::ImageLayout::eGeneral,
@@ -678,7 +652,6 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
     // Vulkan has no sRGB variant of the 10-bit format, so an A2R10G10B10Srgb buffer reaches
     // the post process pass still sRGB encoded and has to be decoded there instead.
     pp_settings.srgb_input =
-        !linear_fsr_output &&
         attribute.attrib.pixel_format == Libraries::VideoOut::PixelFormat::A2R10G10B10Srgb;
     pp_pass.Render(cmdbuf, image_view, image_size, *frame, pp_settings);
     if (frame_dump) {

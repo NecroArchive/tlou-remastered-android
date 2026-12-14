@@ -394,7 +394,12 @@ void Scheduler::WaitHostCopies(std::source_location caller) {
         // A short spin keeps uncontended completions fast. For longer waits,
         // park until the recorder publishes the required sequence instead of
         // scheduling this thread repeatedly while game workers need CPU time.
-        Detail::WaitForHostCopySequence(host_copies_done, host_copies_issued);
+#ifdef __ANDROID__
+        static const bool cortex = tlou_aot_cortex_render_enabled();
+#else
+        constexpr bool cortex = false;
+#endif
+        Detail::WaitForHostCopySequence(host_copies_done, host_copies_issued, cortex);
         const auto now = OrderClock::now();
         Gow3Stats::host_copies_wait_ns.fetch_add(OrderNs(now - start), std::memory_order_relaxed);
         if (profile) {

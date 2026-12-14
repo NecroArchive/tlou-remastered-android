@@ -39,15 +39,11 @@
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
-#include "video_core/renderer_vulkan/vk_shader_util.h"
 #include "video_core/renderer_vulkan/tlou_physics_readback.h"
 #include "video_core/renderer_vulkan/tlou_auto_readback.h"
 #include "video_core/renderer_vulkan/ring_binding_cursor.h"
 #include "video_core/renderer_vulkan/tlou_ring_stage_lookup.h"
 #include "video_core/renderer_vulkan/tlou_adpf.h"
-#include "video_core/renderer_vulkan/tlou_fsr_fxaa.h"
-#include "video_core/host_shaders/tlou_edges_comp.h"
-#include "video_core/host_shaders/tlou_pack_comp.h"
 #include "video_core/renderer_vulkan/tlou_readback_hot_stats.h"
 #include "video_core/renderer_vulkan/tlou_srt_batch_plan.h"
 #include "video_core/renderer_vulkan/tlou_cpu_phase_sample.h"
@@ -1302,11 +1298,7 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
     // gow3: the G-buffer pass (5+ color targets) holds the scene depth, and its constants the
     // main camera (shadow passes bind the same layout with the light's camera).
     gbuffer_draw = camera_motion->Enabled() && std::popcount(key.mrt_mask) >= 5 && db_desc.first;
-    if (upscaler->UnifiedFsr()) {
-        if (db_desc.first && regs.depth_control.depth_write_enable) {
-            upscaler->TrackUnifiedDepth(db_desc.first, key.mrt_mask == 0);
-        }
-    } else if (gbuffer_draw) {
+    if (gbuffer_draw) {
         camera_motion->OnGBufferPass(db_desc.first);
     } else if (camera_motion->VelocityMode() && db_desc.first && !camera_motion->Depth()) {
         // Without a G-buffer of 5 targets, the frame's first pass at the render size that is
@@ -2931,7 +2923,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     // Below the output size such frames start at the upscale instead
     // (TemporalUpscaler::OnComposite): its finished frame, the copy back and the HUD are
     // several draws into the display buffer.
-    if (!upscaler->UnifiedFsr() && camera_motion->Enabled() && !upscaler->CompositeFrames() && regs.color_buffers[0] &&
+    if (camera_motion->Enabled() && !upscaler->CompositeFrames() && regs.color_buffers[0] &&
         FrameCapture::IsDisplayBuffer(regs.color_buffers[0].Address()) &&
         (scene_started || regs.color_buffers[0].Address() != frame_display_address ||
          Gow3Toggle::Disabled(Gow3Toggle::OneFrameStart))) {
@@ -2949,7 +2941,6 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     bind_prepared = used_prepared;
     motion_draw = pipeline->GetGraphicsKey().motion_vectors;
     motion_geometry = 0;
-    push_data.motion_param=0;
 
     cpu_sample.Phase(1);
     PrepareRenderState(pipeline);
@@ -3039,16 +3030,6 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                                                                     buffer.GetSize());
         }
         if (character_draw && !motion_geometry) {
-            if (std::getenv("TLOU_NATIVE_OBJECT_MOTION")) {
-                // Require a stream identity, not just identical mesh sizes.
-                for (const auto& resource:vs.buffers) {
-                    if (resource.IsSpecial()) continue;
-                    const auto buffer=resource.GetSharp(vs);
-                    if (!buffer.Valid() || buffer.GetStride()==16) continue;
-                    const auto address=buffer.base_address;
-                    hash=XXH3_64bits_withSeed(&address,sizeof(address),hash);
-                }
-            }
             motion_geometry = hash;
         }
     }
@@ -3342,7 +3323,6 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     // Indirect arguments may be GPU-written: leave these draws on camera fallback.
     motion_draw = false;
     motion_geometry = 0;
-    push_data.motion_param=0;
     PrepareRenderState(pipeline);
     if (upscaler->Enabled() && std::popcount(pipeline->GetGraphicsKey().mrt_mask) == 1) {
         const auto& viewport = Regs().viewports[0];
@@ -3611,60 +3591,11 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
             });
         }
     };
-    if (upscaler->NativeHdr() && cs.pgm_hash==0x8bfb95d1) {
-        // The PC trigger consumes the original lit HDR image. Use the actual
-        // read descriptor, not a guessed address or previous color target.
-        for(const auto& resource:cs.images) {
-            if(resource.is_written) continue;
-            const auto sharp=resource.GetSharp(cs);
-            if(!sharp.Valid() || !sharp.Address()) continue;
-            VideoCore::TextureCache::ImageDesc desc(sharp,resource);
-            if(desc.info.pixel_format!=vk::Format::eR16G16B16A16Sfloat ||
-                !upscaler->RenderSizeTarget(desc.info.size.width,desc.info.size.height)) continue;
-            upscaler->OnUnifiedHdr(texture_cache.FindImage(desc));
-            break;
-        }
-    }
     if (upscaler->Enabled()) {
         upscaler->OnDispatch(cs.pgm_hash);
     }
     if (ExecuteShaderHLE(cs, Regs(), cs_program, *this)) {
         return;
-    }
-    // Both low-resolution blur writers have only the 440ca07c composite
-    // consumer in the captured graph. Never skip until its shader module
-    // has been successfully patched; unknown permutations keep producers.
-    if (upscaler->UnifiedFsr() && TlouFsrBlurBypassReady() &&
-        (cs.pgm_hash==0xdd3851a0 || cs.pgm_hash==0x0eeec117)) {
-        static u64 skipped=0;
-        if ((++skipped % 600)==2) std::printf("TLOU FSR blur: skipped dispatches=%llu\n",
-            static_cast<unsigned long long>(skipped));
-        return;
-    }
-    // Read the live descriptor identities of the two verified motion blur
-    // consumers. Do not bind these to FSR until their scale/sign/composition
-    // has been established from the original shader.
-    if (cs.pgm_hash == 0xdd3851a0 || cs.pgm_hash == 0x0eeec117 || cs.pgm_hash == 0x9a9cf8a9) {
-        static const bool trace = [] { const char* e=std::getenv("TLOU_FSR_NATIVE_TRACE"); return e && e[0]=='1'; }();
-        static unsigned reports[3]{};
-        const unsigned which = cs.pgm_hash==0xdd3851a0?0:cs.pgm_hash==0x0eeec117?1:2;
-        if (trace && reports[which] < 3) {
-            ++reports[which];
-            u32 slot=0, vk_binding=u32(cs.buffers.size());
-            for (const auto& resource : cs.images) {
-                const auto sharp=resource.GetSharp(cs);
-                const u32 count=resource.NumBindings(cs);
-                // Raw T# only: no extra ImageDesc, texture allocation or
-                // cache lookup in this diagnostic. Binding order matches
-                // ComputePipeline's descriptor-layout construction.
-                std::printf("TLOU native FSR input cs=%08x slot=%u binding=%u count=%u %s addr=%llx valid=%d datafmt=%u numfmt=%u size=%ux%u groups=%ux%ux%u\n",
-                    u32(cs.pgm_hash),slot++,vk_binding,count,resource.is_written?"write":"read",
-                    static_cast<unsigned long long>(sharp.Address()),int(sharp.Valid()),
-                    u32(sharp.GetDataFmt()),u32(sharp.GetNumberFmt()),
-                    u32(sharp.width)+1,u32(sharp.height)+1,u32(cs_program.dim_x),u32(cs_program.dim_y),u32(cs_program.dim_z));
-                vk_binding+=count;
-            }
-        }
     }
     // gow3 31 Oct 2026 (GOW3_NO_MOTION_BLUR=1, The Last of Us): the two motion blur shaders run on
     // cleared velocity buffers (RG16F, camera dd3851a0, objects eeec117), so they blur nothing.
@@ -3737,7 +3668,6 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
         }
     }
     cpu_sample.Phase(2);
-    fsr_edge_constants = false;
     if (!BindResources(pipeline)) {
         return;
     }
@@ -3770,42 +3700,7 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
         std::span<const vk::DescriptorImageInfo>{image_infos.data(), image_infos.size()});
     const u64 serial_after_bind = scheduler.RecordSerial();
 
-    // Use the verified guest layout directly. Keep its barriers, packed
-    // destination, dispatch and HUD ordering. Unknown variants retain FXAA.
-    vk::Pipeline handle = pipeline->Handle();
-    if (fsr_edge_constants && cs.pgm_hash == 0x15d34dcb &&
-        upscaler->HostSceneFsr() && upscaler->ReconstructedHdr() &&
-        cs.buffers.size()==1 && cs.images.size()==2 && cs.samplers.size()==1 &&
-        !cs.images[0].is_written && cs.images[1].is_written &&
-        cs.images[0].NumBindings(cs)==1 && cs.images[1].NumBindings(cs)==1) {
-        const auto input = cs.images[0].GetSharp(cs);
-        const auto output = cs.images[1].GetSharp(cs);
-        const auto extent = upscaler->HdrOutputSize();
-        if (input.Valid() && output.Valid() && input.Address()!=output.Address() &&
-            FrameCapture::IsDisplayBuffer(output.Address()) &&
-            u32(input.width)+1==extent.width && u32(input.height)+1==extent.height &&
-            u32(output.width)+1==extent.width && u32(output.height)+1==extent.height &&
-            cs_program.dim_x==(extent.width+7)/8 && cs_program.dim_y==(extent.height+7)/8 &&
-            cs_program.dim_z==1) {
-            if (!fsr_edges_attempted) {
-                fsr_edges_attempted = true;
-                const auto device = instance.GetDevice();
-                const bool directional=std::getenv("TLOU_FSR_DIRECTIONAL_RESOLVE")!=nullptr;
-                const auto module = directional ? CompileSPV(TLOU_EDGES_COMP,device) :
-                                                 CompileSPV(TLOU_PACK_COMP,device);
-                auto [result, edges] = device.createComputePipelineUnique(
-                    vk::PipelineCache{}, vk::ComputePipelineCreateInfo{
-                        .stage = {.stage = vk::ShaderStageFlagBits::eCompute,
-                                  .module = module, .pName = "main"},
-                        .layout = pipeline->GetLayout()});
-                device.destroyShaderModule(module);
-                if (result==vk::Result::eSuccess) fsr_edges_pipeline=std::move(edges);
-                std::printf("TLOU FSR final resolve: %s %ux%u active=%d\n",
-                    directional?"directional":"pack-only",extent.width,extent.height,int(bool(fsr_edges_pipeline)));
-            }
-            if (fsr_edges_pipeline) handle=*fsr_edges_pipeline;
-        }
-    }
+    const vk::Pipeline handle = pipeline->Handle();
     const u32 dim_x = cs_program.dim_x, dim_y = cs_program.dim_y, dim_z = cs_program.dim_z;
     const bool split64 = TlouComputeSplit::Use(cs.pgm_hash,
         {cs_program.num_thread_x.full, cs_program.num_thread_y.full, cs_program.num_thread_z.full},
@@ -3862,31 +3757,6 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     DebugState.IncDispatch();
 
     ResetBindings(true);
-    // The verified passes read and write distinct surfaces. Capture both
-    // sides after dispatch so descriptor layouts are never changed mid-bind.
-    if (upscaler->CapturingStages() &&
-        (cs.pgm_hash==0x01c6d4a7 || cs.pgm_hash==0x15d34dcb)) {
-        for (const auto& resource:cs.images) {
-            const auto sharp=resource.GetSharp(cs);
-            if (!sharp.Valid() || !sharp.Address()) continue;
-            if (cs.pgm_hash==0x01c6d4a7 && resource.is_written) continue;
-            VideoCore::TextureCache::ImageDesc desc(sharp,resource);
-            const char* label=cs.pgm_hash==0x01c6d4a7 ? "post" :
-                (resource.is_written ? "fxaa" : "prefxaa");
-            upscaler->CaptureStage(texture_cache.FindImage(desc),label);
-        }
-    }
-    // PC frame hook: exact tonemap writer, after dispatch writes are tracked.
-    if (upscaler->UnifiedFsr() && cs.pgm_hash==0x15d34dcb) {
-        for (const auto& resource:cs.images) {
-            if (!resource.is_written) continue;
-            const auto sharp=resource.GetSharp(cs);
-            if (!FrameCapture::IsDisplayBuffer(sharp.Address())) continue;
-            VideoCore::TextureCache::ImageDesc desc(sharp,resource);
-            upscaler->OnUnifiedCompute(texture_cache.FindImage(desc));
-            break;
-        }
-    }
     // (After ResetBindings: the dispatch's writes are tracked then, so the copies wait for them.)
     PeekSkinOutputs();
     if (ClothTraceEnabled() && (cs.pgm_hash == 0x1c957b01 || cs.pgm_hash == 0x809864d3)) {
@@ -5142,42 +5012,18 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
     image_infos.clear();
     buffer_cache.PollReadbacks();
     // gow3: G-buffer passes sample material textures for a scene rendered below the output
-    // size; FSR3 scene material samplers use AMD's log2(render/output)-1.
-    // Shadows, post-processing and UI keep the guest's bias.
+    // size; the temporal upscaler restores the detail of the output's mip level (FSR guide:
+    // log2(render / output)). Shadows, post-processing and UI keep the guest's bias.
     sampler_lod_bias = 0.0f;
-    // PC upstream 2026-11-21: TLOU has one/two color targets, unlike GOW3.
-    // Match scene geometry by its actual target extent and depth attachment.
-    const bool graphics = !pipeline->IsCompute();
-    bool scene_material = false;
-    if (graphics && upscaler->Enabled()) {
-        const auto& key = static_cast<const GraphicsPipeline*>(pipeline)->GetGraphicsKey();
-        scene_material = std::popcount(key.mrt_mask & 0xff) >= 5;
-        if (!scene_material && upscaler->UnifiedFsr() && db_desc.first) {
-            for (u32 cb=0; cb<std::bit_width(key.mrt_mask) && cb<cb_descs.size(); ++cb) {
-                if (const auto id=cb_descs[cb].first) {
-                    const auto& image=texture_cache.GetImage(id);
-                    scene_material=upscaler->RenderSizeTarget(image.info.size.width,image.info.size.height);
-                    break;
-                }
-            }
-        }
-    }
-    if (scene_material && !Gow3Toggle::Disabled(Gow3Toggle::SceneMipBias)) {
+    if (!pipeline->IsCompute() && !Gow3Toggle::Disabled(Gow3Toggle::SceneMipBias) &&
+        std::popcount(static_cast<const GraphicsPipeline*>(pipeline)->GetGraphicsKey().mrt_mask &
+                      0xff) >= 5) {
         sampler_lod_bias = upscaler->SceneMipBias();
         static float reported = 0.0f;
         if (sampler_lod_bias != reported) {
             reported = sampler_lod_bias;
             std::printf("Upscaler: scene texture LOD bias %.2f\n", sampler_lod_bias);
         }
-    }
-
-    // Report only from the recording thread; no per-draw clocks.
-    if (graphics && upscaler->UnifiedFsr()) {
-        static u64 draws=0, biased=0;
-        ++draws; biased += sampler_lod_bias != 0.f;
-        if ((draws & 65535u)==0)
-            std::printf("TLOU FSR LOD: bias=%.3f draws=%llu/%llu\n",upscaler->SceneMipBias(),
-                static_cast<unsigned long long>(biased),static_cast<unsigned long long>(draws));
     }
 
     bool uses_dma = false;
@@ -5205,12 +5051,7 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
     // Bind resource buffers and textures.
     Shader::Backend::Bindings binding{};
     push_data = MakeUserData(Regs());
-    // Native velocity producer: resolve its exact depth on the recording
-    // thread, not on the parallel helper. All other draws retain the fast path.
-    const auto* native_ps = pipeline->IsCompute() ? nullptr : pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
-    const bool native_velocity = native_ps && native_ps->pgm_hash == 0xdbdfaf50 && upscaler->UnifiedFsr();
-    if (native_velocity) upscaler->BeginNativeMotion();
-    if (native_velocity || !HelperEligible(pipeline)) {
+    if (!HelperEligible(pipeline)) {
         ++helper_serial;
         for (const auto* stage : pipeline->GetStages()) {
             if (!stage) {
@@ -6074,13 +5915,6 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
     const bool capture_active = FrameCapture::Active();
     const bool bone_trace = VideoCore::BufferCache::BoneTraceEnabled();
     const bool traced_stage = TracedShader(stage.pgm_hash);
-    const bool native_velocity = stage.pgm_hash == 0xdbdfaf50 && upscaler->UnifiedFsr();
-    const auto read_native_camera = [&](VAddr address,u64 size) {
-        if (!native_velocity || size != 320 || !address) return;
-        TlouNativeCamera::Constants constants{};
-        if (memory->TryReadBacking(address,constants.data(),sizeof(constants)))
-            upscaler->OnNativeMotionConstants(constants);
-    };
     // Hoist a stable per-stage user-data view only, never a V# value.
     static const bool hoist_flat = [] {
         const char* env = std::getenv("TLOU_HOIST_SHARP_FLAT");
@@ -6196,36 +6030,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                 std::fflush(stdout);
             }
         }
-        bool tuned_edges = false;
-        if (compute_stage && stage.pgm_hash == 0x15d34dcb && buffer_index == 0 &&
-            !desc.IsSpecial() && !desc.is_written && upscaler->ReconstructedHdr()) {
-            TlouFsrFxaa::Constants params{};
-            bool valid = false;
-            if (ring && ring->size == sizeof(params)) {
-                std::memcpy(params.data(), constant_ring->Data(ring->offset), sizeof(params));
-                valid = true;
-            } else if (!ring) {
-                const auto sharp = prepared ? prepared->buffer_sharps[buffer_index] : desc.GetSharp(stage);
-                valid = sharp.GetSize() == sizeof(params) && sharp.base_address &&
-                        memory->TryReadBacking(sharp.base_address, params.data(), sizeof(params));
-            }
-            const auto output = upscaler->HdrOutputSize();
-            tuned_edges = valid && TlouFsrFxaa::TuneEdges(params, output.width, output.height);
-            if (tuned_edges) {
-                fsr_edge_constants = true;
-                auto& stream = buffer_cache.GetStreamBuffer();
-                const auto offset = stream.Copy(params.data(), sizeof(params), alignment);
-                buffer_infos.emplace_back(stream.Handle(), offset, sizeof(params));
-                push_data.AddOffset(binding.buffer, 0);
-                static u64 edge_passes = 0;
-                if (++edge_passes % 300 == 1)
-                    std::printf("TLOU FSR post: verified edge constants count=%llu after HDR\n",
-                                static_cast<unsigned long long>(edge_passes));
-            }
-        }
-        if (tuned_edges) {
-            // The private descriptor above replaces just this dispatch's constants.
-        } else if (ring) {
+        if (ring) {
             if (sample_bind) ++hot.ring_buffers;
             // Copied by the GPU command thread into the constant ring (read-only).
             if (capture_active && memory->IsValidGpuMapping(ring->address, 0)) {
@@ -6233,13 +6038,6 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                                      reinterpret_cast<const void*>(ring->address), ring->size);
             }
             if (!desc.IsSpecial()) {
-                // The producer can reuse guest memory before the recording thread
-                // reaches this draw. Use the same snapshot as the velocity shader.
-                if (native_velocity && ring->size == 320) {
-                    TlouNativeCamera::Constants constants{};
-                    std::memcpy(constants.data(), constant_ring->Data(ring->offset), sizeof(constants));
-                    upscaler->OnNativeMotionConstants(constants);
-                }
                 if (ring->size == 864 && gbuffer_draw &&
                     memory->IsValidGpuMapping(ring->address, 0)) {
                     camera_motion->OnConstants(reinterpret_cast<const float*>(ring->address));
@@ -6313,7 +6111,6 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
             const auto vsharp =
                 prepared ? prepared->buffer_sharps[buffer_index] : (hoist_flat ? desc.GetSharp(stage, flat_data) : desc.GetSharp(stage));
             if (sample_bind) hot.sharp_ns += Detail::ThreadCpuSampleClock::CpuNs() - sharp_start;
-            read_native_camera(vsharp.base_address,vsharp.GetSize());
             if (vsharp.GetSize() == 864 && gbuffer_draw &&
                 memory->IsValidGpuMapping(vsharp.base_address, 0)) {
                 camera_motion->OnConstants(reinterpret_cast<const float*>(vsharp.base_address));
@@ -6929,8 +6726,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
     }
     const u32 first_image_idx = image_infos.size();
     TextureSet* set_slot = nullptr;
-    const bool native_velocity = !on_helper && stage.pgm_hash == 0xdbdfaf50 && upscaler->UnifiedFsr();
-    if (!on_helper && !native_velocity && BindTexturesFromSet(stage, prepared, first_image_idx, barrier, set_slot)) {
+    if (!on_helper && BindTexturesFromSet(stage, prepared, first_image_idx, barrier, set_slot)) {
         // Descriptor writes: one per image (no mip arrays in a memoized set).
         for (u32 i = 0; i < stage.images.size(); ++i) {
             auto& set_write = set_writes[write_index++];
@@ -7188,41 +6984,6 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                 image_id, desc, memo_entry ? &memo_entry->view_memo : nullptr, !on_helper);
             const auto binding = image.binding;
 
-            // dbdfaf50 samples normalized depth and emits both blur vectors.
-            // Keep the exact reduced depth on GPU, avoiding a full-size
-            // depth/stencil resolve just to sample it back at 360p/540p.
-            if (native_velocity && upscaler->HostSceneFsr() && !is_storage &&
-                !binding.force_general && !binding.is_target && stage.images.size()==1 &&
-                binding_index==0 && image.info.props.is_depth &&
-                scene_targets->EligibleScene(image) &&
-                desc.view_info.range.base.level==0 && desc.view_info.range.extent.levels==1) {
-                upscaler->OnNativeMotionDepth(image_id);
-                const auto proxy=scene_targets->Read(image_id,desc.view_info,
-                    vk::PipelineStageFlagBits2::eFragmentShader,vk::AccessFlagBits2::eShaderRead);
-                image.usage.texture=1u;
-                image_infos.emplace_back(VK_NULL_HANDLE,proxy.view,proxy.layout);
-                if (FrameCapture::Active()) FrameCapture::Sampled(image.info,false);
-                set_ok=false;
-                ++proxy_samples;
-                continue;
-            }
-            // Normalized depth-only sampling can use the current raster directly.
-            // Exclude feedback, stencil views, texel fetches and postprocess passes.
-            if (binding_proxy_ok[binding_index] && image.info.props.is_depth &&
-                upscaler->HostSceneFsr() && upscaler->RasterScaling() &&
-                !is_storage && !binding.force_general && !binding.is_target &&
-                scene_targets->EligibleScene(image) && image.scene_proxy &&
-                LiverpoolToVK::IsFormatDepthCompatible(desc.view_info.format) &&
-                desc.view_info.range.base.level == 0 && desc.view_info.range.extent.levels == 1) {
-                if (const auto proxy = scene_targets->SampleProxy(image, desc.view_info, true)) {
-                    image.usage.texture = 1u;
-                    image_infos.emplace_back(VK_NULL_HANDLE, proxy->view, proxy->layout);
-                    if (FrameCapture::Active()) FrameCapture::Sampled(image.info, false);
-                    set_ok = false;
-                    ++proxy_samples;
-                    continue;
-                }
-            }
             // gow3: a proxied scene image sampled with normalized coordinates reads the proxy:
             // no resample to the native size (the native image is not touched).
             if (binding_proxy_ok[binding_index] && !is_storage && !binding.force_general &&
@@ -7269,15 +7030,11 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                                                 : vk::ImageLayout::eShaderReadOnlyOptimal;
                     barrier |= runtime.Transit(
                         &image, new_layout, vk::PipelineStageFlagBits2::eAllCommands,
-                        vk::AccessFlagBits2::eShaderRead, desc.view_info.range,
-                        image.info.props.is_depth && upscaler->HostSceneFsr() &&
-                            LiverpoolToVK::IsFormatDepthCompatible(desc.view_info.format));
+                        vk::AccessFlagBits2::eShaderRead, desc.view_info.range);
                 }
             }
             image.usage.storage |= is_storage;
             image.usage.texture |= !is_storage;
-            if (native_velocity && !is_storage && stage.images.size() == 1 && binding_index == 0)
-                upscaler->OnNativeMotionDepth(image_id);
             if (FrameCapture::Active()) {
                 FrameCapture::Sampled(image.info, is_storage);
             }
@@ -7606,11 +7363,8 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
             std::fflush(stdout);
         }
     }
-    // TLOU's real geometry is not a five-MRT G-buffer. The verified
-    // full-size scene depth starts its reduced raster domain instead.
-    if ((std::popcount(key.mrt_mask & 0x7f) >= 5 || upscaler->HostSceneFsr()) &&
-        db_desc.first && scene_targets->EligibleScene(texture_cache.GetImage(db_desc.first)))
-        scene_started = true;
+    if (std::popcount(key.mrt_mask & 0x7f) >= 5 && db_desc.first &&
+        scene_targets->EligibleScene(texture_cache.GetImage(db_desc.first))) scene_started = true;
     // A proxy attachment cannot represent MSAA or a feedback loop that reads the
     // same image through the guest's native descriptor during this draw.
     bool reduced = scene_started && upscaler->RasterScaling() && key.num_samples == 1;
@@ -7668,8 +7422,7 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
         }
         std::printf("Scene pass: reduced %d %s\n", reduced, why.c_str());
     }
-    push_data.scene_size = reduced ? SceneResolution::Pack(SceneResolution::ShaderRatioSize(
-        scene_targets->Size(),scene_targets->GuestSize())) : 0;
+    push_data.scene_size = reduced ? SceneResolution::Pack(scene_targets->Size()) : 0;
     if (Gow3Stats::enabled) {
         Gow3Stats::reduced_draws.fetch_add(reduced, std::memory_order_relaxed);
         Gow3Stats::scene_draws.fetch_add(scene_started, std::memory_order_relaxed);
@@ -7737,14 +7490,12 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
         attachment.is_clear = is_clear;
 
         if (reduced) {
-            const auto target = scene_targets->Attachment(image_id, desc.view_info,
-                upscaler->HostSceneFsr() && is_clear);
+            const auto target = scene_targets->Attachment(image_id, desc.view_info);
             attachment.image_view = target.view;
             attachment.image_layout = target.layout;
         }
         image->usage.render_target = 1u;
-        if (cb == 0 && upscaler->Enabled() &&
-            (!upscaler->UnifiedFsr() || (!db_desc.first && state.num_color_attachments==1))) {
+        if (cb == 0 && upscaler->Enabled()) {
             color_redirected = upscaler->RedirectColor(image_id, desc.view_info, redirect);
             if (color_redirected) {
                 guest_extent = {image->info.size.width, image->info.size.height};
@@ -7859,15 +7610,7 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
         }
 
         if (reduced) {
-            const bool full_clear=attachment.has_depth && attachment.depth_clear &&
-                (!has_stencil || (attachment.has_stencil && attachment.stencil_clear));
-            const auto target = scene_targets->Attachment(image_id, desc.view_info,
-                upscaler->HostSceneFsr() && full_clear,
-                upscaler->HostSceneFsr() && !is_depth_clear && !is_stencil_clear &&
-                    !regs.depth_control.depth_write_enable && !regs.depth_control.stencil_enable,
-                upscaler->HostSceneFsr() && has_stencil && !is_depth_clear &&
-                    !regs.depth_control.depth_write_enable &&
-                    (is_stencil_clear || regs.depth_control.stencil_enable));
+            const auto target = scene_targets->Attachment(image_id, desc.view_info);
             attachment.image_view = target.view;
             attachment.image_layout = target.layout;
         }
@@ -7951,8 +7694,7 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
         const auto proxy = pass_size.value_or(size);
         state.width = proxy.width;
         state.height = proxy.height;
-        const auto guest=scene_targets->GuestSize();
-        target_scale = {float(size.width) / float(guest.width), float(size.height) / float(guest.height)};
+        target_scale = {float(size.width) / 1920.0f, float(size.height) / 1080.0f};
     }
     if (FrameCapture::Active()) {
         std::array<const VideoCore::ImageInfo*, AmdGpu::NUM_COLOR_BUFFERS> colors{};
@@ -8694,18 +8436,6 @@ void Rasterizer::UpdateViewportScissorState() const {
             viewport.y = (yoffset - yscale) * target_scale[1] + draw_jitter[1];
             viewport.width = xscale * 2.0f * target_scale[0];
             viewport.height = yscale * 2.0f * target_scale[1];
-            // PC upstream #188: jitter must not leave the final row/column
-            // unrasterized. Expand one pixel around the unchanged center.
-            static const bool pad = [] {
-                const char* env=std::getenv("GOW3_JITTER_VIEWPORT_PAD");
-                return !(env && env[0]=='0');
-            }();
-            if (pad && (draw_jitter[0]!=0.f || draw_jitter[1]!=0.f)) {
-                const float sx=viewport.width<0.f?-1.f:1.f;
-                const float sy=viewport.height<0.f?-1.f:1.f;
-                viewport.x-=.5f*sx; viewport.width+=sx;
-                viewport.y-=.5f*sy; viewport.height+=sy;
-            }
         }
 
         // gow3 diagnostic ("clear far" in GOW3_DMA_TRIGGER): a shadow map clear quad

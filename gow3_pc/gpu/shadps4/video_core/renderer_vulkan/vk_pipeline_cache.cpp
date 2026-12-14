@@ -2,8 +2,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <format>
-#include <cmath>
-#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
@@ -39,7 +37,6 @@
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/tlou_compute_cached_hit_gate.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
-#include "video_core/renderer_vulkan/tlou_fsr_native_shader_trace.h"
 
 extern thread_local bool gow3_assert_throws; // shim/common/assert.cpp
 
@@ -585,9 +582,8 @@ bool PipelineCache::QueueShader(Program& program, HwStage stage, SwStage l_stage
         DumpShader(spv, build->info.pgm_hash, build->info.hw_stage, build->permutation, "spv");
         auto patch = GetShaderPatch(build->info.pgm_hash, build->info.hw_stage,
                                     build->permutation, "spv");
-        const auto& effective_spv = patch && EmulatorSettings.IsPatchShaders() ? *patch : spv;
-        TlouNativeFsrTrace::Capture(build->info.pgm_hash, build->permutation, effective_spv);
-        build->module = CompileGuestSPV(effective_spv, instance.GetDevice(),build->info.pgm_hash);
+        build->module = CompileSPV(patch && EmulatorSettings.IsPatchShaders() ? *patch : spv,
+                                    instance.GetDevice());
         build->binary = std::move(spv);
         build->ir.reset();
         compiler_pools.Recycle(std::move(build->pools));
@@ -1650,19 +1646,8 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
         const bool stencil_gbuffer = Shader::MotionVectors::stencil_gate && bound >= 1 &&
                                        regs.depth_control.stencil_enable &&
                                        regs.depth_control.depth_write_enable;
-        static const bool tlou_geometry=std::getenv("TLOU_NATIVE_OBJECT_MOTION")!=nullptr;
-        static const auto tlou_extent=[] {
-            std::array<u32,2> result{1920,1080};
-            if (const char* size=std::getenv("GOW3_SCENE_SIZE"))
-                std::sscanf(size,"%ux%u",&result[0],&result[1]);
-            return result;
-        }();
-        const bool tlou_scene=stencil_gbuffer && regs.num_interp<30 &&
-            regs.depth_control.depth_enable &&
-            std::abs(std::abs(regs.viewports[0].xscale)*2.f-float(tlou_extent[0]))<8.f &&
-            std::abs(std::abs(regs.viewports[0].yscale)*2.f-float(tlou_extent[1]))<8.f;
         motion_possible = Shader::MotionVectors::positions_address != 0 &&
-                          (tlou_geometry ? tlou_scene : (bound >= 5 || stencil_gbuffer)) &&
+                          (bound >= 5 || stencil_gbuffer) &&
                           !regs.color_buffers[Shader::MotionVectors::Output] &&
                           regs.depth_buffer.DepthValid() &&
                           regs.depth_buffer.NumSamples() == 1 && !regs.IsClipDisabled() &&
@@ -1995,12 +1980,11 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
 
     auto patch = GetShaderPatch(info.pgm_hash, info.hw_stage, perm_idx, "spv");
     const bool is_patched = patch && EmulatorSettings.IsPatchShaders();
-    TlouNativeFsrTrace::Capture(info.pgm_hash, perm_idx, is_patched ? *patch : spv);
     if (is_patched) {
         LOG_INFO(Loader, "Loaded patch for {} shader {:#x}", info.hw_stage, info.pgm_hash);
-        module = CompileGuestSPV(*patch, instance.GetDevice(),info.pgm_hash);
+        module = CompileSPV(*patch, instance.GetDevice());
     } else {
-        module = CompileGuestSPV(spv, instance.GetDevice(),info.pgm_hash);
+        module = CompileSPV(spv, instance.GetDevice());
     }
 
     const auto name = GetShaderName(info.hw_stage, info.pgm_hash, perm_idx);

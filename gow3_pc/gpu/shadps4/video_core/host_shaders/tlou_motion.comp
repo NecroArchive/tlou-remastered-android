@@ -106,14 +106,10 @@ void main() {
                     float error=abs(currentLuma-previous);
                     // A static edge may alternate between the two sides of
                     // a texel under jitter. Do not reject it just because a
-                    // bilinear estimate blends both sides. Exclude characters,
-                    // camera motion and changes outside the sampled range.
+                    // bilinear estimate blends both sides. This also applies
+                    // to the stationary outline of a marked character.
                     if (dot(motionPx,motionPx)<0.0625 &&
-                        dot(jitterDelta,jitterDelta)>0.0001 && error>0.04
-#ifdef TLOU_STENCIL
-                        && (bits & 0x50u)==0u
-#endif
-                    ) {
+                        dot(jitterDelta,jitterDelta)>0.0001 && error>0.04) {
                         vec2 low=min(taps.xy,taps.zw), high=max(taps.xy,taps.zw);
                         float lower=sqrt(max(0.0,min(low.x,low.y)));
                         float upper=sqrt(max(0.0,max(high.x,high.y)));
@@ -124,8 +120,8 @@ void main() {
                 }
             } else mismatch=1.0;
 #ifdef TLOU_STENCIL
-            // Mark only PC-identified character stencil bits. A conservative
-            // reactive floor/boost rejects more history during animation.
+            // Stencil marks possible object motion, not permanent reactivity.
+            // Stable surfaces need the full jitter sequence for reconstruction.
             if ((bits & 0x50u)!=0u) {
                 bool confident=false;
                 // HDR inputs share the render extent and linear-light encoding.
@@ -152,13 +148,30 @@ void main() {
                             }
                         }
                         if(base-bestCost>0.025 && second-bestCost>0.008 && bestCost<base*0.7) {
-                            motionPx=vec2(center+bestOffset-p)-jitterDelta;
-                            mismatch=smoothstep(0.04,0.24,bestCost);
+                            // Fit the local cost minimum between pixel centers.
+                            // Preserve exact matches, and avoid amplifying an
+                            // ambiguous or flat minimum.
+                            ivec2 hit=center+bestOffset;
+                            vec2 residual=vec2(0.0);
+                            float cost=bestCost-0.006;
+                            if(cost>0.002) {
+                                vec2 left=vec2(patchError(current,hit-ivec2(1,0)),
+                                               patchError(current,hit-ivec2(0,1)));
+                                vec2 right=vec2(patchError(current,hit+ivec2(1,0)),
+                                                patchError(current,hit+ivec2(0,1)));
+                                vec2 curvature=left+right-2.0*cost;
+                                vec2 delta=0.5*(left-right)/max(curvature,vec2(0.001));
+                                residual=mix(vec2(0.0),clamp(delta,vec2(-0.5),vec2(0.5)),
+                                    greaterThan(min(left,right),vec2(cost+0.004)));
+                            }
+                            motionPx=vec2(hit-p)+residual-jitterDelta;
+                            mismatch=smoothstep(0.04,0.24,cost);
                             confident=true;
                         }
                     }
                 }
-                mismatch=max(mismatch,confident?0.05+0.4*mismatch:0.15+0.65*mismatch);
+                if (!confident)
+                    mismatch=max(mismatch,smoothstep(0.02,0.5,mismatch)*(0.15+0.65*mismatch));
             }
 #endif
         }

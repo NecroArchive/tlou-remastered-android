@@ -1615,27 +1615,33 @@ void TemporalUpscaler::OnUnifiedHdr(VideoCore::ImageId scene) {
     RunScaled(true,true);
     if (!ui_phase) { done_this_frame=true; FinishCompositeTiming(); return; }
     scheduler.EndRendering();
-    // The HDR reconstruction overwrites every output pixel; never blit
-    // the old low-resolution scene into the guest just before replacing it.
+    // Commit invalidation after a successful dispatch only. On failure
+    // the normal native read can still resolve the reduced scene.
     if (host_scene_fsr) scene_targets.DiscardForFullOverwrite(color);
-    runtime.Transit(&color,vk::ImageLayout::eTransferDstOptimal,
-        vk::PipelineStageFlagBits2::eTransfer,vk::AccessFlagBits2::eTransferWrite);
-    runtime.FlushBarriers();
-    const auto cmd=scheduler.CommandBuffer();
-    const vk::ImageMemoryBarrier2 to_copy{
-        .srcStageMask=vk::PipelineStageFlagBits2::eAllCommands,.srcAccessMask=vk::AccessFlagBits2::eMemoryWrite,
-        .dstStageMask=vk::PipelineStageFlagBits2::eTransfer,.dstAccessMask=vk::AccessFlagBits2::eTransferRead,
-        .oldLayout=vk::ImageLayout::eGeneral,.newLayout=vk::ImageLayout::eGeneral,
-        .image=vk::Image(ui_image),.subresourceRange={vk::ImageAspectFlagBits::eColor,0,1,0,1}};
-    cmd.pipelineBarrier2({.imageMemoryBarrierCount=1,.pImageMemoryBarriers=&to_copy});
-    const vk::ImageCopy copy{
-        .srcSubresource={vk::ImageAspectFlagBits::eColor,0,0,1},
-        .dstSubresource={vk::ImageAspectFlagBits::eColor,0,0,1},
-        .extent={target_width,target_height,1}};
-    cmd.copyImage(vk::Image(ui_image),vk::ImageLayout::eGeneral,color.GetImage(),
-        vk::ImageLayout::eTransferDstOptimal,copy);
-    // Destination remains tracked as a transfer write; the real postprocess
-    // binding transitions it to read. Do not redirect or upscale its HUD.
+    if (direct_hdr_output) {
+        ++direct_hdr_frames;
+    } else {
+        runtime.Transit(&color,vk::ImageLayout::eTransferDstOptimal,
+            vk::PipelineStageFlagBits2::eTransfer,vk::AccessFlagBits2::eTransferWrite);
+        runtime.FlushBarriers();
+        const auto cmd=scheduler.CommandBuffer();
+        const vk::ImageMemoryBarrier2 to_copy{
+            .srcStageMask=vk::PipelineStageFlagBits2::eAllCommands,.srcAccessMask=vk::AccessFlagBits2::eMemoryWrite,
+            .dstStageMask=vk::PipelineStageFlagBits2::eTransfer,.dstAccessMask=vk::AccessFlagBits2::eTransferRead,
+            .oldLayout=vk::ImageLayout::eGeneral,.newLayout=vk::ImageLayout::eGeneral,
+            .image=vk::Image(ui_image),.subresourceRange={vk::ImageAspectFlagBits::eColor,0,1,0,1}};
+        cmd.pipelineBarrier2({.imageMemoryBarrierCount=1,.pImageMemoryBarriers=&to_copy});
+        const vk::ImageCopy copy{
+            .srcSubresource={vk::ImageAspectFlagBits::eColor,0,0,1},
+            .dstSubresource={vk::ImageAspectFlagBits::eColor,0,0,1},
+            .extent={target_width,target_height,1}};
+        cmd.copyImage(vk::Image(ui_image),vk::ImageLayout::eGeneral,color.GetImage(),
+            vk::ImageLayout::eTransferDstOptimal,copy);
+    }
+    if (native_hdr_frames % 300 == 0)
+        std::printf("TLOU FSR HDR: direct=%u total=%u render=%ux%u output=%ux%u\n",
+                    direct_hdr_frames, native_hdr_frames+1,render_width,render_height,
+                    target_width,target_height);
     ui_phase=false;
     hdr_written = true;
     ++native_hdr_frames;
@@ -2112,7 +2118,17 @@ void TemporalUpscaler::RunScaled(bool hdr, bool include_composite) {
     // Keep the original packed format only on the sampled guest view.
     const auto input_format = LdrFormat(color.info.pixel_format);
     const auto fsr_format = unified_fsr ? vk::Format::eR16G16B16A16Sfloat : input_format;
-    EnsureUiResources(ow, oh, fsr_format, depth.info.pixel_format);
+    // Only the host-raster path has independent proxy input and native
+    // output. Native AA must never sample and write the same guest image.
+    const auto& dst = color.backing->image.image_ci;
+    const auto required = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eStorage;
+    direct_hdr_output = hdr && host_scene_fsr && unified_fsr && !taa &&
+        Gow3Settings::Get().upscaler == Gow3Settings::UpscalerFsr3 &&
+        dst.format == fsr_format && dst.imageType == vk::ImageType::e2D &&
+        dst.extent.width == ow && dst.extent.height == oh && dst.extent.depth == 1 &&
+        dst.arrayLayers == 1 && dst.mipLevels == 1 && dst.samples == vk::SampleCountFlagBits::e1 &&
+        (dst.usage & required) == required;
+    if (!direct_hdr_output) EnsureUiResources(ow, oh, fsr_format, depth.info.pixel_format);
     if (!unified_fsr) PrepareUiDepth(camera_motion.Depth());
     const auto depth_format = depth.info.pixel_format;
     // Views kept across frames: FSR 4 registers images by view in a registry of eight.
@@ -2142,6 +2158,10 @@ void TemporalUpscaler::RunScaled(bool hdr, bool include_composite) {
     }
 
     scheduler.EndRendering();
+    if (direct_hdr_output) {
+        if (color_image == color.GetImage()) { failed = true; return; }
+        runtime.PrepareHdrOverwrite(color);
+    }
     const auto cmdbuf = scheduler.CommandBuffer();
     const int timing_slot = BeginUnifiedTiming(cmdbuf);
     const auto barrier = [&](vk::Image image, vk::ImageAspectFlags aspect,
@@ -2165,7 +2185,7 @@ void TemporalUpscaler::RunScaled(bool hdr, bool include_composite) {
                               vk::AccessFlagBits2::eColorAttachmentWrite;
     const auto rw = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite;
     // The previous frame's display pass read it: all commands before.
-    barrier(vk::Image(ui_image), vk::ImageAspectFlagBits::eColor, vk::ImageLayout::eUndefined,
+    if (!direct_hdr_output) barrier(vk::Image(ui_image), vk::ImageAspectFlagBits::eColor, vk::ImageLayout::eUndefined,
             all, vk::AccessFlagBits2::eNone, vk::ImageLayout::eGeneral, all, rw);
     barrier(vk::Image(motion_image), vk::ImageAspectFlagBits::eColor, vk::ImageLayout::eUndefined,
             all, vk::AccessFlagBits2::eNone, vk::ImageLayout::eGeneral,
@@ -2372,9 +2392,9 @@ void TemporalUpscaler::RunScaled(bool hdr, bool include_composite) {
                                   vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled,
                                   vk::ImageAspectFlagBits::eColor,
                                   FFX_VK_PORTABLE_RESOURCE_STATE_GENERIC_READ);
-    info.output = Describe(vk::Image(ui_image), unified_fsr ? fsr_format : vk::Format::eR8G8B8A8Unorm, ow, oh,
-                           vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled |
-                               vk::ImageUsageFlagBits::eColorAttachment,
+    info.output = Describe(direct_hdr_output ? color.GetImage() : vk::Image(ui_image),
+                           unified_fsr ? fsr_format : vk::Format::eR8G8B8A8Unorm, ow, oh,
+                           direct_hdr_output ? dst.usage : (required | vk::ImageUsageFlagBits::eColorAttachment),
                            vk::ImageAspectFlagBits::eColor,
                            FFX_VK_PORTABLE_RESOURCE_STATE_UNORDERED_ACCESS);
     info.exposure.structSize = sizeof(info.exposure);
@@ -2444,7 +2464,7 @@ void TemporalUpscaler::RunScaled(bool hdr, bool include_composite) {
                        {{vk::Image(motion_image), w, h, 4, "camera", "rg16f"}});
         }
     }
-    barrier(vk::Image(ui_image), vk::ImageAspectFlagBits::eColor, vk::ImageLayout::eGeneral, all,
+    if (!direct_hdr_output) barrier(vk::Image(ui_image), vk::ImageAspectFlagBits::eColor, vk::ImageLayout::eGeneral, all,
             rw, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eColorAttachmentOutput,
             color_access);
 

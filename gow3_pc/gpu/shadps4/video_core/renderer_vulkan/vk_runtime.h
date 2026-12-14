@@ -56,6 +56,10 @@ public:
     void InlineData(const VideoCore::Buffer* dst, u64 offset, u32 value);
     void InlineWords(const VideoCore::Buffer* dst, u64 offset, std::span<const u32> words);
 
+    // Prepare the native image for a complete compute overwrite. The caller
+    // commits the proxy invalidation only after successfully recording FSR.
+    void PrepareHdrOverwrite(VideoCore::Image& image);
+
     bool Transit(VideoCore::Image* image, vk::ImageLayout dst_layout,
                  vk::PipelineStageFlags2 dst_stage, vk::AccessFlags2 dst_access,
                  std::optional<VideoCore::SubresourceRange> subres_range = {},

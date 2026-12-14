@@ -21,16 +21,30 @@ int main() {
         unsigned w=h*16/9;
         const Constants src{1.f/w,1.f/h,.75f,.166f,.0833f,300,0,0};
         auto params=src;
-        assert(!SelectCenter(params,w/2,h/2) && params==src);
-        assert(SelectCenter(params,w,h));
+        assert(!TuneEdges(params,w/2,h/2) && params==src);
+        assert(TuneEdges(params,w,h));
         for (unsigned i=0;i<8;++i)
-            assert(i==4 ? params[i]>65504.f : params[i]==src[i]);
+            assert(i==2 ? params[i]==.25f : params[i]==src[i]);
         for (unsigned i=0;i<=4;++i) {
             params=src;
             params[i]=std::numeric_limits<float>::quiet_NaN();
-            assert(!SelectCenter(params,w,h));
+            assert(!TuneEdges(params,w,h));
         }
     }
 }
 """)
             subprocess.run([str(exe)], check=True)
+
+    def test_direct_hdr_requires_distinct_compatible_output(self):
+        code = (V / 'vk_temporal_upscaler.cpp').read_text()
+        run = code[code.index('void TemporalUpscaler::RunScaled('):code.index('vk::ImageView TemporalUpscaler::Mirror(')]
+        for guard in ('hdr && host_scene_fsr && unified_fsr', 'dst.format == fsr_format',
+                      'dst.extent.width == ow && dst.extent.height == oh',
+                      '(dst.usage & required) == required', 'dst.mipLevels == 1'):
+            self.assertIn(guard, run)
+        self.assertLess(run.index('color_image == color.GetImage()'), run.index('runtime.PrepareHdrOverwrite(color)'))
+        self.assertLess(run.index('runtime.PrepareHdrOverwrite(color)'), run.index('ffxVkPortableUpscaleContextRecordDispatch'))
+        hdr = code[code.index('void TemporalUpscaler::OnUnifiedHdr('):code.index('void TemporalUpscaler::FinishCompositeTiming(')]
+        self.assertLess(hdr.index('if (!ui_phase)'), hdr.index('DiscardForFullOverwrite'))
+        self.assertIn('if (direct_hdr_output)', hdr)
+        self.assertIn('cmd.copyImage(', hdr)

@@ -226,6 +226,8 @@ private:
     u64 trigger_hash = 0x9a9cf8a9;
     VideoCore::ImageId scene_color{};
     bool hdr_written = false;
+    bool direct_hdr_output = false;
+    u32 direct_hdr_frames = 0;
     bool done_this_frame = false;
     u32 preset_file_frames = 0; ///< GOW3_PRESET_FILE polling
     int applied_output = -1;

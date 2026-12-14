@@ -6132,7 +6132,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                 std::fflush(stdout);
             }
         }
-        bool center_sample = false;
+        bool tuned_edges = false;
         if (compute_stage && stage.pgm_hash == 0x15d34dcb && buffer_index == 0 &&
             !desc.IsSpecial() && !desc.is_written && upscaler->ReconstructedHdr()) {
             TlouFsrFxaa::Constants params{};
@@ -6146,19 +6146,19 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                         memory->TryReadBacking(sharp.base_address, params.data(), sizeof(params));
             }
             const auto output = upscaler->HdrOutputSize();
-            center_sample = valid && TlouFsrFxaa::SelectCenter(params, output.width, output.height);
-            if (center_sample) {
+            tuned_edges = valid && TlouFsrFxaa::TuneEdges(params, output.width, output.height);
+            if (tuned_edges) {
                 auto& stream = buffer_cache.GetStreamBuffer();
                 const auto offset = stream.Copy(params.data(), sizeof(params), alignment);
                 buffer_infos.emplace_back(stream.Handle(), offset, sizeof(params));
                 push_data.AddOffset(binding.buffer, 0);
-                static u64 bypasses = 0;
-                if (++bypasses % 300 == 1)
-                    std::printf("TLOU FSR post: FXAA center sample=%llu after HDR\n",
-                                static_cast<unsigned long long>(bypasses));
+                static u64 edge_passes = 0;
+                if (++edge_passes % 300 == 1)
+                    std::printf("TLOU FSR post: FXAA edges subpixel=0.25 count=%llu after HDR\n",
+                                static_cast<unsigned long long>(edge_passes));
             }
         }
-        if (center_sample) {
+        if (tuned_edges) {
             // The private descriptor above replaces just this dispatch's constants.
         } else if (ring) {
             if (sample_bind) ++hot.ring_buffers;

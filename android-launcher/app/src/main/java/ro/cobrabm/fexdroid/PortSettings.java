@@ -72,6 +72,9 @@ final class PortSettings {
         // The AOT baseline must agree with these runtime-selected patches.
         options.put("job_sleep",patchedJobSleep());
         for(String key:EFFECTS) options.put(key,p.getBoolean(key,false));
+        // PC preserves dbdfaf50. With temporal FSR the renderer disables
+        // visual blur, never the guest's velocity producer.
+        if(fsr3(p)) options.put("motion_blur",false);
         for(String key:CHEATS) options.put(key,p.getBoolean(key,false));
         File file=new File(context.getFilesDir(),"patch-options.json");
         Files.write(file.toPath(),options.toString().getBytes(StandardCharsets.UTF_8));
@@ -124,6 +127,9 @@ final class PortSettings {
         env.put("GOW3_RCAS",spatial);
         env.put("GOW3_OBJECT_MOTION","0");
         env.put("GOW3_JITTER",temporal?"1":"0");
+        env.put("GOW3_NO_MOTION_BLUR",temporal && p.getBoolean("motion_blur",false)?"1":"0");
+        if(temporal) env.put("GOW3_JITTER_PS","a1f94b7c");
+        else env.remove("GOW3_JITTER_PS");
         env.put("GOW3_UPSCALER","off");
         env.remove("TLOU_FSR_NATIVE_TRACE");
         env.remove("GOW3_CAPTURE_PASSES");

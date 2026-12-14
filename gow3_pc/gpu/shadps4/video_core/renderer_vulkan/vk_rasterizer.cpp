@@ -5044,15 +5044,39 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
     // size; the temporal upscaler restores the detail of the output's mip level (FSR guide:
     // log2(render / output)). Shadows, post-processing and UI keep the guest's bias.
     sampler_lod_bias = 0.0f;
-    if (!pipeline->IsCompute() && !Gow3Toggle::Disabled(Gow3Toggle::SceneMipBias) &&
-        std::popcount(static_cast<const GraphicsPipeline*>(pipeline)->GetGraphicsKey().mrt_mask &
-                      0xff) >= 5) {
+    // PC upstream 2026-11-21: TLOU has one/two color targets, unlike GOW3.
+    // Match scene geometry by its actual target extent and depth attachment.
+    const bool graphics = !pipeline->IsCompute();
+    bool scene_material = false;
+    if (graphics && upscaler->Enabled()) {
+        const auto& key = static_cast<const GraphicsPipeline*>(pipeline)->GetGraphicsKey();
+        scene_material = std::popcount(key.mrt_mask & 0xff) >= 5;
+        if (!scene_material && db_desc.first) {
+            for (u32 cb=0; cb<std::bit_width(key.mrt_mask) && cb<cb_descs.size(); ++cb) {
+                if (const auto id=cb_descs[cb].first) {
+                    const auto& image=texture_cache.GetImage(id);
+                    scene_material=upscaler->RenderSizeTarget(image.info.size.width,image.info.size.height);
+                    break;
+                }
+            }
+        }
+    }
+    if (scene_material && !Gow3Toggle::Disabled(Gow3Toggle::SceneMipBias)) {
         sampler_lod_bias = upscaler->SceneMipBias();
         static float reported = 0.0f;
         if (sampler_lod_bias != reported) {
             reported = sampler_lod_bias;
             std::printf("Upscaler: scene texture LOD bias %.2f\n", sampler_lod_bias);
         }
+    }
+
+    // Report only from the recording thread; no per-draw clocks.
+    if (graphics && upscaler->UnifiedFsr()) {
+        static u64 draws=0, biased=0;
+        ++draws; biased += sampler_lod_bias != 0.f;
+        if ((draws & 65535u)==0)
+            std::printf("TLOU FSR LOD: bias=%.3f draws=%llu/%llu\n",upscaler->SceneMipBias(),
+                static_cast<unsigned long long>(biased),static_cast<unsigned long long>(draws));
     }
 
     bool uses_dma = false;
@@ -8482,6 +8506,18 @@ void Rasterizer::UpdateViewportScissorState() const {
             viewport.y = (yoffset - yscale) * target_scale[1] + draw_jitter[1];
             viewport.width = xscale * 2.0f * target_scale[0];
             viewport.height = yscale * 2.0f * target_scale[1];
+            // PC upstream #188: jitter must not leave the final row/column
+            // unrasterized. Expand one pixel around the unchanged center.
+            static const bool pad = [] {
+                const char* env=std::getenv("GOW3_JITTER_VIEWPORT_PAD");
+                return !(env && env[0]=='0');
+            }();
+            if (pad && (draw_jitter[0]!=0.f || draw_jitter[1]!=0.f)) {
+                const float sx=viewport.width<0.f?-1.f:1.f;
+                const float sy=viewport.height<0.f?-1.f:1.f;
+                viewport.x-=.5f*sx; viewport.width+=sx;
+                viewport.y-=.5f*sy; viewport.height+=sy;
+            }
         }
 
         // gow3 diagnostic ("clear far" in GOW3_DMA_TRIGGER): a shadow map clear quad

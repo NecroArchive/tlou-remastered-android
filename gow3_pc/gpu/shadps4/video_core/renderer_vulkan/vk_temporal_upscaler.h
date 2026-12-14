@@ -69,6 +69,7 @@ public:
     /// Start of a frame in the command stream (display pass).
     bool OnFrameStart();
     bool UnifiedFsr() const { return unified_fsr; }
+    bool RenderSizeTarget(u32 w,u32 h) const { return RenderTarget(w,h); }
     void TrackUnifiedDepth(VideoCore::ImageId id, bool depth_only);
     void BeginNativeMotion() { native_camera_valid = native_depth_valid = false; }
     void OnNativeMotionConstants(const TlouNativeCamera::Constants& values);

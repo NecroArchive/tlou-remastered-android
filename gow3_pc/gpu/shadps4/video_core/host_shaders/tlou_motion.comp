@@ -10,6 +10,7 @@ layout(binding=2,r8) uniform writeonly image2D reactive;
 layout(binding=3) uniform texture2D displayFrame;
 layout(binding=4) uniform texture2D previousFrame;
 layout(binding=5) uniform texture2D nativeDepth;
+layout(binding=8,r8) uniform writeonly image2D composition;
 #ifdef TLOU_STENCIL
 layout(binding=6) uniform utexture2D nativeStencil;
 layout(binding=7) uniform texture2D nativeObject;
@@ -111,22 +112,6 @@ shared float objectCosts[289];
 shared uint objectTapCount, objectNeed, objectAnchorLane;
 shared ivec2 objectAnchor;
 shared vec4 objectMatch;
-// Fractional candidates use real bilinear samples, rather than fitting a
-// parabola to three integer SAD costs (which are not quadratic).
-float objectBilinear(vec2 p) {
-    ivec2 lo=ivec2(floor(p)), hi=min(lo+1,ivec2(23));
-    vec2 f=fract(p);
-    return mix(mix(objectPatch[lo.y*24+lo.x],objectPatch[lo.y*24+hi.x],f.x),
-               mix(objectPatch[hi.y*24+lo.x],objectPatch[hi.y*24+hi.x],f.x),f.y);
-}
-float objectFractionalCost(vec2 d) {
-    float e=0.0;
-    for(int t=0;t<16;t++) {
-        float cur=objectTaps[t];
-        if(cur>=0.0) e+=abs(cur-objectBilinear(vec2(9+2*(t%4),9+2*(t/4))+d));
-    }
-    return e/float(objectTapCount)+0.0003*(abs(d.x)+abs(d.y));
-}
 vec4 searchObjectTile(int lane, ivec2 origin, ivec2 size, bool marked,
                       bool needsSearch, vec2 prediction, float currentLuma) {
     if(lane==0) {
@@ -172,41 +157,24 @@ vec4 searchObjectTile(int lane, ivec2 origin, ivec2 size, bool marked,
         float bestCost=objectCosts[winner],baseCost=objectCosts[144],second=1e20;
         for(int i=0;i<289;i++) if(i!=winner) second=min(second,objectCosts[i]);
         ivec2 delta=ivec2(winner%17,winner/17)-8;
-        // Keep the integer uniqueness guard; refine the actual SAD surface
-        // before applying the improvement threshold. This permits correct
-        // fractional matches that look weak at every integer position.
-        if(second-bestCost>0.001) {
-            vec2 refined=vec2(delta);
-            for(int level=0;level<2;level++) {
-                float step=level==0?0.5:0.25;
-                vec2 center=refined;
-                for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++) {
-                    vec2 candidate=center+vec2(x,y)*step;
-                    if(any(greaterThan(abs(candidate),vec2(8)))) continue;
-                    float e=objectFractionalCost(candidate);
-                    if(e<bestCost) { bestCost=e; refined=candidate; }
-                }
+        // Reject flat, ambiguous and low-improvement tiles.
+        if(baseCost-bestCost>0.008 && bestCost<baseCost*0.7 && second-bestCost>0.001) {
+            vec2 fraction=vec2(0);
+            if(abs(delta.x)<8) {
+                float l=objectCosts[winner-1],r=objectCosts[winner+1];
+                float curve=l+r-2.0*bestCost;
+                if(curve>0.0001) fraction.x=clamp(0.5*(l-r)/curve,-0.5,0.5);
             }
-            if(baseCost-bestCost>0.008 && bestCost<baseCost*0.7)
-                objectMatch=vec4(vec2(objectAnchor)+refined,1.0,bestCost);
+            if(abs(delta.y)<8) {
+                float l=objectCosts[winner-17],r=objectCosts[winner+17];
+                float curve=l+r-2.0*bestCost;
+                if(curve>0.0001) fraction.y=clamp(0.5*(l-r)/curve,-0.5,0.5);
+            }
+            objectMatch=vec4(vec2(objectAnchor+delta)+fraction,1.0,bestCost);
         }
     }
     barrier();
     return objectMatch;
-}
-float previousLumaAt(vec2 p,ivec2 size) {
-    p=clamp(p,vec2(0),vec2(size-1));
-    ivec2 lo=ivec2(floor(p)),hi=min(lo+1,size-1);
-    vec2 f=fract(p);
-    return mix(mix(luma(texelFetch(previousFrame,lo,0).rgb),
-                   luma(texelFetch(previousFrame,ivec2(hi.x,lo.y),0).rgb),f.x),
-               mix(luma(texelFetch(previousFrame,ivec2(lo.x,hi.y),0).rgb),
-                   luma(texelFetch(previousFrame,hi,0).rgb),f.x),f.y);
-}
-float fractionalPatchError(vec3 current,vec2 old,ivec2 size) {
-    vec3 samples=vec3(previousLumaAt(old,size),
-        previousLumaAt(old+vec2(1,0),size),previousLumaAt(old+vec2(0,1),size));
-    return dot(abs(current-samples),vec3(1.0/3.0));
 }
 float patchError(vec3 current,ivec2 old) {
     vec3 previous=vec3(luma(texelFetch(previousFrame,old,0).rgb),
@@ -240,6 +208,7 @@ void main() {
         float mismatch=0.0;
         bool reprojected=false;
         bool geometryMotion=false;
+        float shadingChange=0.0;
         if (!resetHistory) {
 #ifdef TLOU_STENCIL
             uint bits=texelFetch(nativeStencil,min(p,size-1),0).r;
@@ -314,24 +283,7 @@ void main() {
             // A valid geometry vector wins per pixel, not for the entire frame.
             bool estimate=marked && !geometryMotion;
             vec2 fine=smallMotion(lane,origin,size,estimate,motionPx);
-            if(estimate && mismatch<=0.12 && dot(fine,fine)>0.0) {
-                // Do not apply a tile's small-motion correction to a pixel
-                // whose own history matches the camera better.
-                vec2 old=vec2(p)+motionPx+jitterDelta;
-                vec2 corrected=old+fine;
-                if(all(greaterThanEqual(corrected,vec2(0))) &&
-                   all(lessThan(corrected,vec2(size-1)))) {
-                    vec3 current=vec3(luma(c.rgb),
-                        luma(texelFetch(displayFrame,min(p+ivec2(1,0),size-1),0).rgb),
-                        luma(texelFetch(displayFrame,min(p+ivec2(0,1),size-1),0).rgb));
-                    float before=fractionalPatchError(current,old,size);
-                    float after=fractionalPatchError(current,corrected,size);
-                    if(after+0.001<before) {
-                        motionPx+=fine;
-                        mismatch=min(mismatch,smoothstep(0.04,0.24,after));
-                    }
-                }
-            }
+            if(estimate && mismatch<=0.12) motionPx+=fine;
             bool needsSearch=estimate && mismatch>0.12;
             vec4 tileMatch=searchObjectTile(lane,origin,size,estimate,needsSearch,motionPx,luma(c.rgb));
             // Stencil marks possible object motion, not permanent reactivity.
@@ -341,15 +293,15 @@ void main() {
                 // A tile may cross a silhouette. Confirm its motion on the
                 // individual pixel before using it; otherwise retain the camera.
                 if(needsSearch && tileMatch.z>0.5) {
-                    vec2 hit=vec2(p)+tileMatch.xy;
-                    vec2 old=vec2(p)+motionPx+jitterDelta;
-                    if(all(greaterThanEqual(hit,vec2(0))) && all(lessThan(hit,vec2(size-1))) &&
-                       all(greaterThanEqual(old,vec2(0))) && all(lessThan(old,vec2(size-1)))) {
+                    ivec2 hit=ivec2(round(vec2(p)+tileMatch.xy));
+                    ivec2 old=ivec2(round(vec2(p)+motionPx+jitterDelta));
+                    if(all(greaterThanEqual(hit,ivec2(0))) && all(lessThan(hit,size-1)) &&
+                       all(greaterThanEqual(old,ivec2(0))) && all(lessThan(old,size-1))) {
                         vec3 current=vec3(luma(c.rgb),
                             luma(texelFetch(displayFrame,min(p+ivec2(1,0),size-1),0).rgb),
                             luma(texelFetch(displayFrame,min(p+ivec2(0,1),size-1),0).rgb));
-                        float before=fractionalPatchError(current,old,size);
-                        float after=fractionalPatchError(current,hit,size);
+                        float before=patchError(current,old);
+                        float after=patchError(current,hit);
                         if(before-after>0.004 && after<before*0.85) {
                             motionPx=tileMatch.xy-jitterDelta;
                             mismatch=smoothstep(0.04,0.24,after);
@@ -395,22 +347,22 @@ void main() {
                                 residual=mix(vec2(0.0),clamp(delta,vec2(-0.5),vec2(0.5)),
                                     greaterThan(min(left,right),vec2(cost+0.004)));
                             }
-                            // Confirm the actual fractional vector; a parabolic
-                            // minimum can lie on the wrong side of an edge.
-                            vec2 old=vec2(p)+motionPx+jitterDelta;
-                            float before=fractionalPatchError(current,old,size);
-                            vec2 subpixel=vec2(hit)+residual;
-                            float after=fractionalPatchError(current,subpixel,size);
-                            if(after+0.004<before && after<before*0.85) {
-                                motionPx=subpixel-vec2(p)-jitterDelta;
-                                mismatch=smoothstep(0.04,0.24,after);
-                                confident=true;
-                            }
+                            motionPx=vec2(hit-p)+residual-jitterDelta;
+                            mismatch=smoothstep(0.04,0.24,cost);
+                            confident=true;
                         }
                     }
                 }
                 if (!confident)
                     mismatch=max(mismatch,smoothstep(0.02,0.5,mismatch)*(0.15+0.65*mismatch));
+            } else if(reprojected && mismatch<254.5/255.0) {
+                // Non-character shading changes with an in-bounds reprojection
+                // (including possible reflections) are not proof of transparent
+                // geometry. Let the SDK adjust locks/clamping without forcing
+                // the same reduction in history as a reactive pixel. Preserve
+                // fully rejected history and all character reactivity.
+                shadingChange=mismatch;
+                mismatch=0.0;
             }
 #endif
         }
@@ -418,6 +370,7 @@ void main() {
         imageStore(nextFrame,p,c);
         imageStore(motion,p,vec4(motionPx,0,0));
         imageStore(reactive,p,vec4(mismatch));
+        imageStore(composition,p,vec4(shadingChange));
         return;
     }
     tile[lane]=luma(c.rgb);
@@ -498,4 +451,5 @@ void main() {
     imageStore(nextFrame,p,c);
     imageStore(motion,p,vec4(vector,0,0));
     imageStore(reactive,p,vec4(mismatch));
+    imageStore(composition,p,vec4(0.0));
 }

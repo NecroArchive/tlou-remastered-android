@@ -632,6 +632,8 @@ bool TemporalUpscaler::EnsureResources(u32 w, u32 h, u32 ow, u32 oh, bool hdr) {
                    vk::ImageUsageFlagBits::eTransferSrc);
     make_image(reactive_image, reactive_view, vk::Format::eR8Unorm,
                vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferSrc);
+    if (unified_fsr) make_image(composition_image, composition_view, vk::Format::eR8Unorm,
+               vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferSrc);
     for (u32 i = 0; i < taa_history.size(); ++i) {
         taa_history_views[i].reset();
         taa_history[i] = VideoCore::UniqueImage{};
@@ -708,18 +710,18 @@ void TemporalUpscaler::CreatePipelines() {
         return pipeline;
     };
     {
-        // Merge: three storage images followed by sampled images.
-        std::array<vk::DescriptorSetLayoutBinding, 8> bindings{};
+        // Merge: storage outputs 0..2 and 8; sampled inputs 3..7.
+        std::array<vk::DescriptorSetLayoutBinding, 9> bindings{};
         for (u32 i = 0; i < bindings.size(); ++i) {
             bindings[i] = {.binding = i,
-                           .descriptorType = i < 3 ? vk::DescriptorType::eStorageImage
+                           .descriptorType = (i < 3 || i == 8) ? vk::DescriptorType::eStorageImage
                                                    : vk::DescriptorType::eSampledImage,
                            .descriptorCount = 1,
                            .stageFlags = vk::ShaderStageFlagBits::eCompute};
         }
         merge_desc_layout = Check(device.createDescriptorSetLayoutUnique({
             .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
-            .bindingCount = unified_fsr ? 8u : 5u,
+            .bindingCount = unified_fsr ? 9u : 5u,
             .pBindings = bindings.data(),
         }));
         const vk::PushConstantRange push{.stageFlags = vk::ShaderStageFlagBits::eCompute,
@@ -2284,6 +2286,8 @@ void TemporalUpscaler::RunScaled(bool hdr, bool include_composite) {
         }
         barrier(vk::Image(reactive_image), aspect, vk::ImageLayout::eUndefined,
                 all, {}, general, compute, write);
+        barrier(vk::Image(composition_image), aspect, vk::ImageLayout::eUndefined,
+                all, {}, general, compute, write);
         // PC XeSS uses stencil bits 0x50 for characters. Here adapt that
         // identification to an FSR reactive mask, not a fabricated velocity.
         const bool stencil = stencil_mask_supported && native_motion && depth_format==vk::Format::eD32SfloatS8Uint &&
@@ -2294,8 +2298,8 @@ void TemporalUpscaler::RunScaled(bool hdr, bool include_composite) {
         const std::array<vk::ImageView, 8> views{*unified_views[slot], *motion_view,
             *reactive_view, color_view, *unified_views[slot ^ 1], depth_view,stencil_view,
             object_valid?object_view:depth_view};
-        std::array<vk::DescriptorImageInfo, 8> descriptors{};
-        std::array<vk::WriteDescriptorSet, 8> writes{};
+        std::array<vk::DescriptorImageInfo, 9> descriptors{};
+        std::array<vk::WriteDescriptorSet, 9> writes{};
         const u32 count=stencil?8u:6u;
         for (u32 i = 0; i < count; ++i) {
             descriptors[i].imageLayout = general;
@@ -2306,9 +2310,12 @@ void TemporalUpscaler::RunScaled(bool hdr, bool include_composite) {
                                         : vk::DescriptorType::eSampledImage,
                 .pImageInfo = &descriptors[i]};
         }
+        descriptors[count]={.imageView=*composition_view,.imageLayout=general};
+        writes[count]={.dstBinding=8,.descriptorCount=1,
+            .descriptorType=vk::DescriptorType::eStorageImage,.pImageInfo=&descriptors[count]};
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, stencil?*unified_stencil_pipeline:*unified_pipeline);
         cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *merge_pipeline_layout, 0,
-            std::span<const vk::WriteDescriptorSet>{writes.data(),count});
+            std::span<const vk::WriteDescriptorSet>{writes.data(),count+1});
         cmdbuf.pushConstants(*merge_pipeline_layout, vk::ShaderStageFlagBits::eCompute,
                             0, sizeof(params), &params);
         cmdbuf.dispatch((w + 7) / 8, (h + 7) / 8, 1);
@@ -2326,6 +2333,7 @@ void TemporalUpscaler::RunScaled(bool hdr, bool include_composite) {
         source_height = h;
         barrier(vk::Image(unified_history[slot]), aspect, general, compute, write, general, all, read);
         barrier(vk::Image(reactive_image), aspect, general, compute, write, general, all, read);
+        barrier(vk::Image(composition_image), aspect, general, compute, write, general, all, read);
         mask_ready = true;
     } else if (camera_motion.VelocityMode()) {
         camera_motion.RecordVelocity(cmdbuf, depth_view, *motion_view, w, h);
@@ -2348,7 +2356,8 @@ void TemporalUpscaler::RunScaled(bool hdr, bool include_composite) {
             {color_image,w,h,8,"input","rgba16f"},
             {vk::Image(unified_history[history_slot]),w,h,8,"previous","rgba16f"},
             {vk::Image(motion_image),w,h,4,"motion","rg16f"},
-            {vk::Image(reactive_image),w,h,1,"mask","r8"}});
+            {vk::Image(reactive_image),w,h,1,"mask","r8"},
+            {vk::Image(composition_image),w,h,1,"composition","r8"}});
         if (const auto geometry=camera_motion.ObjectMotionImage(w,h); geometry)
             DumpImages(instance,scheduler,cmdbuf,0,{{geometry,w,h,16,"geometry","rgba32f"}});
         if (sdk_depth_usage & vk::ImageUsageFlagBits::eTransferSrc)
@@ -2497,6 +2506,12 @@ void TemporalUpscaler::RunScaled(bool hdr, bool include_composite) {
     }
 
     info.transparencyAndCompositionMask.structSize = sizeof(info.transparencyAndCompositionMask);
+    if (unified_fsr && mask_ready && native_motion) {
+        info.transparencyAndCompositionMask = Describe(vk::Image(composition_image),
+            vk::Format::eR8Unorm,w,h,
+            vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled,
+            vk::ImageAspectFlagBits::eColor,FFX_VK_PORTABLE_RESOURCE_STATE_GENERIC_READ);
+    }
     const float sign = Gow3Toggle::Disabled(1u << 26) ? -1.0f : 1.0f;
     info.jitterOffset = {sign * jitter[0], sign * jitter[1]};
     info.motionVectorScale = {1.0f, 1.0f};

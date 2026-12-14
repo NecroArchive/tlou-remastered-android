@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <deque>
 #include <functional>
@@ -181,7 +182,10 @@ public:
     /// gow3: draws go through the two-stage draw pipeline (multithreaded rendering).
     // A disabled toggle can still leave an allocated pipe to drain; test the
     // actual pipe existence, not the toggle, before eliding a no-op drain.
-    [[nodiscard]] bool HasDrawPipe() const { return bool(draw_pipe); }
+    [[nodiscard]] bool HasDrawPipe() const {
+        return draw_pipe && !direct_after_physics.load(std::memory_order_acquire);
+    }
+    void FinishCompactPipeAtSubmissionEnd();
     bool DrawPipeActive() const {
         return UseDrawPipe();
     }
@@ -776,6 +780,11 @@ private:
     u64 ring_seen_flush = ~0ULL;
     /// Submissions (prepared draws) kept alive until stage B reaches the position.
     std::deque<std::pair<u64, std::shared_ptr<const void>>> pipe_keepalive;
+    // Only the automatically enabled six/seven-core path may retire.
+    // Keep both the pipe and its Vulkan ring alive for outstanding GPU users.
+    bool compact_auto = false;
+    std::atomic<bool> physics_seen{false};
+    std::atomic<bool> direct_after_physics{false};
     std::unique_ptr<DrawPipe> draw_pipe;
 #ifdef __ANDROID__
     // Stage A only. Count EXACT call sites which actually blocked for Stage B,

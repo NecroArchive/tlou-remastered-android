@@ -573,6 +573,9 @@ void Liverpool::ProcessLoop(std::stop_token stoken) {
                 rasterizer->Flush();
 #endif
             rasterizer->WaitDeferredSignals();
+#ifdef __ANDROID__
+            rasterizer->FinishCompactPipeAtSubmissionEnd();
+#endif
         }
         {
             std::scoped_lock lk{submit_mutex};

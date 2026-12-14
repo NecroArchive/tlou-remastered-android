@@ -222,6 +222,10 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
 
     GpuProfiler::Init(instance, scheduler);
     if (DrawPipeWanted()) {
+#ifdef __ANDROID__
+        const char* forced = std::getenv("GOW3_DRAW_PIPE");
+        compact_auto = (!forced || !forced[0]) && Gow3Threads::Available() < 8;
+#endif
         constant_ring = std::make_unique<ConstantRing>(instance, scheduler);
         draw_pipe = std::make_unique<DrawPipe>(&RunDrawPacket, this);
     }
@@ -1011,9 +1015,9 @@ bool IsEopReadbackShader(u64 hash) {
 
 /// A written binding whose output the guest reads after the next end-of-pipe event (at most 64
 /// KiB for The Last of Us's).
-bool IsEopReadbackBinding(u64 hash, u32 slot, u64 size) {
+bool IsEopReadbackBinding(u64 hash, bool known_binding, u64 size) {
     return IsEopReadbackShader(hash) ||
-           (TlouEopReadbackBinding(hash, slot) && size <= 64_KB && EopReadbackMode() != 0);
+           (known_binding && size <= 64_KB && EopReadbackMode() != 0);
 }
 
 /// gow3: a T# that passes the format check but cannot be a real texture: the treasure
@@ -1467,7 +1471,7 @@ bool Rasterizer::DrawPipeWanted() {
 }
 
 bool Rasterizer::UseDrawPipe() const {
-    return draw_pipe && !host_markers_enabled && !Gow3Toggle::Disabled(Gow3Toggle::DrawPipeline);
+    return HasDrawPipe() && !host_markers_enabled && !Gow3Toggle::Disabled(Gow3Toggle::DrawPipeline);
 }
 
 bool Rasterizer::OnStageA() const {
@@ -1487,7 +1491,7 @@ std::unordered_map<const char*, std::unordered_map<u32, u64>> drain_sites;
 } // namespace
 
 void Rasterizer::DrainDrawPipe(u32 reason, u32 line, const char* function) {
-    if (!draw_pipe || !OnStageA()) {
+    if (!HasDrawPipe() || !OnStageA()) {
         return;
     }
     static const bool stats = std::getenv("GOW3_FRAME_STATS") != nullptr;
@@ -1528,7 +1532,7 @@ bool Rasterizer::IsGpuSideThreadId(u32 tid) const {
     // The userfaultfd thread handles the fault while the faulting thread waits: without locks
     // only if that thread owns the caches. The GPU command thread does not while the draw
     // recording thread may be running, so its faults take the locked path of guest threads.
-    if (draw_pipe) {
+    if (HasDrawPipe()) {
         return tid == draw_pipe->StageBThreadId();
     }
     return tid == liverpool->GetGpuCommandProcessorThreadId();
@@ -1588,7 +1592,7 @@ bool IsTableCopyShader(u64 hash) {
 } // namespace
 
 void Rasterizer::NotePendingGpuWrite(VAddr address, u64 size) {
-    if (!draw_pipe || !size) {
+    if (!HasDrawPipe() || !size) {
         return;
     }
     // Draws write the same buffers over and over: an entry for the range only moves on.
@@ -1754,7 +1758,7 @@ bool Rasterizer::PendingFilterHit(VAddr begin, VAddr end) const {
 }
 
 bool Rasterizer::NeedsComputeIndirectBufferDrain(VAddr address, u64 size) {
-    if (!draw_pipe || !OnStageA() || !size || address + size < address) {
+    if (!HasDrawPipe() || !OnStageA() || !size || address + size < address) {
         return true; // uncertain range => keep the original barrier
     }
     if (draw_pipe->Idle() || (pending_writes.empty() && pending_copy_writes.empty())) {
@@ -2363,7 +2367,7 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
 }
 
 void Rasterizer::RetireSubmission() {
-    if (!draw_pipe || !OnStageA()) {
+    if (!HasDrawPipe() || !OnStageA()) {
         return;
     }
     while (!pipe_keepalive.empty() && draw_pipe->Reached(pipe_keepalive.front().first)) {
@@ -3908,6 +3912,26 @@ void Rasterizer::Finish() {
     scheduler.Finish();
 }
 
+// The first exact physics output marks the guest-dependent part of TLOU.
+// Stage B requests the handoff. Only Stage A can perform it, after the
+// normal end-of-submission drain. No packet can be enqueued across it.
+void Rasterizer::FinishCompactPipeAtSubmissionEnd() {
+    if (!compact_auto || !HasDrawPipe() || !physics_seen.load(std::memory_order_acquire) ||
+        !OnStageA() || !draw_pipe->Idle()) {
+        return;
+    }
+    // No new packet can observe old ring bindings. Complete older guest
+    // copies and signals, but keep readback watches and GPU ticks intact.
+    scheduler.WaitHostCopies();
+    scheduler.WaitDeferredSignals();
+    if (!draw_pipe->Idle()) return;
+    direct_after_physics.store(true, std::memory_order_release);
+    std::printf("TLOU physics handoff: compact-cortex=1 direct=1 packets=%llu flips=%llu\n",
+                (unsigned long long)draw_pipe->packets,
+                (unsigned long long)AmdGpu::g_gow3_flips.load(std::memory_order_relaxed));
+    std::fflush(stdout);
+}
+
 void Rasterizer::EndSubmission() {
     // gow3 24 Oct 2026: the per-submission upkeep (OnSubmit: the buffer and texture caches, the
     // readbacks, all owned by the draw recording thread while it runs) and the flush run in order
@@ -4683,7 +4707,7 @@ void Rasterizer::SyncSrtTables(const Shader::Info& info) {
         // GOW3_SRT_PENDING_DRAIN: a copy shader queued for stage B (scalar copy HLE) that writes
         // into this table runs before the walk reads it. Parents come first in the plan, so the
         // pointers read so far are current.
-        if (table && node.extent && draw_pipe && !pending_copy_writes.empty() &&
+        if (table && node.extent && HasDrawPipe() && !pending_copy_writes.empty() &&
             PendingCopyWriteOverlaps(table, node.extent) && IsMapped(table, node.extent)) {
             const bool report = SrtPendingDrain() == 2;
             const u32 bytes = std::min<u32>(node.extent, 512);
@@ -6416,13 +6440,14 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                     bound_buffers.emplace_back(buffer, offset, tracked_size, desc.is_written);
                 }
                 if (desc.is_written) {
+                    const bool known_binding = TlouEopReadbackBinding(stage.pgm_hash, binding.buffer);
                     const bool physics_shape_fallback =
                         compute_stage && EopReadbackMode() != 0 &&
-                        !TlouEopReadbackBinding(stage.pgm_hash, binding.buffer) &&
+                        !known_binding &&
                         TlouAndroidPhysicsShape(stage.pgm_hash, binding.buffer, vsharp.stride,
                                                 vsharp.num_records, size);
                     const bool exact_result =
-                        IsEopReadbackBinding(stage.pgm_hash, binding.buffer, size) ||
+                        IsEopReadbackBinding(stage.pgm_hash, known_binding, size) ||
                         physics_shape_fallback;
                     // Unlike a per-character/per-shader fix, this recognizes tiny
                     // writable compute buffers by ownership and descriptor layout,
@@ -6487,7 +6512,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                                             static_cast<unsigned long long>(stage.pgm_hash),
                                             binding.buffer, vsharp.stride, vsharp.num_records,
                                             static_cast<unsigned long long>(size),
-                                            TlouEopReadbackBinding(stage.pgm_hash, binding.buffer),
+                                            known_binding,
                                             physics_shape_fallback);
                             }
                         }
@@ -6506,7 +6531,11 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                     }
                     // gow3 24 Oct 2026 diagnostics: The Last of Us's result bindings left without
                     // a readback (too large, or past the 256 ranges an event holds), every 5 s.
-                    if (TlouEopReadbackBinding(stage.pgm_hash, binding.buffer) || physics_shape_fallback) {
+                    if (known_binding || physics_shape_fallback) {
+                        if (compact_auto && compute_stage && exact_result &&
+                            DrawPipe::OnStageB() && size && size <= 64_KB) {
+                            physics_seen.store(true, std::memory_order_release);
+                        }
                         static std::atomic<u32> results{0}, too_large{0}, over_cap{0};
                         static std::atomic<s64> last_report{0};
                         ++results;
@@ -8269,7 +8298,7 @@ void Rasterizer::LandWatchedReadback(VAddr addr, bool assume_locks) {
 // count below zero, heap corruption). The command thread pushes nothing meanwhile, so the
 // recording thread runs dry: the capture waits for that first (logged after 2 s).
 void Rasterizer::WaitDrawPipeForCapture() {
-    if (!draw_pipe || !PipelineCache::capturing_for_gpu_thread || DrawPipe::OnStageB()) {
+    if (!HasDrawPipe() || !PipelineCache::capturing_for_gpu_thread || DrawPipe::OnStageB()) {
         return;
     }
     const auto warn_at = std::chrono::steady_clock::now() + std::chrono::seconds{2};

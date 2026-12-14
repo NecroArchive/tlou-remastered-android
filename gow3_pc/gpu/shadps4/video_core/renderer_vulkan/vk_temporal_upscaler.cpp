@@ -2176,6 +2176,8 @@ void TemporalUpscaler::RunScaled(bool hdr, bool include_composite) {
     // Views kept across frames: FSR 4 registers images by view in a registry of eight.
     vk::Image depth_image = depth.GetImage(), color_image = color.GetImage();
     vk::ImageView depth_view{}, color_view{};
+    auto sdk_color_usage=color.usage_flags;
+    auto sdk_depth_usage=depth.usage_flags;
     u32 source_width = iw, source_height = ih;
     if (!scaled_session || host_scene_fsr) {
         VideoCore::ImageViewInfo ci, di;
@@ -2187,6 +2189,8 @@ void TemporalUpscaler::RunScaled(bool hdr, bool include_composite) {
         color_view = cp.view;
         depth_image = dp.image;
         depth_view = dp.view;
+        sdk_color_usage=cp.usage;
+        sdk_depth_usage=dp.usage;
         source_width = w;
         source_height = h;
     } else {
@@ -2308,8 +2312,12 @@ void TemporalUpscaler::RunScaled(bool hdr, bool include_composite) {
         // Keep the private copy only for previous-frame color comparisons.
         const bool original_hdr=hdr && !packed && !unified_srgb &&
             input_format==vk::Format::eR16G16B16A16Sfloat &&
-            color_image!=color.GetImage(); // distinct from direct output
-        if (!original_hdr) color_image = vk::Image(unified_history[slot]);
+            color_image!=color.GetImage() && // distinct from direct output
+            bool(sdk_color_usage & vk::ImageUsageFlagBits::eSampled);
+        if (!original_hdr) {
+            color_image = vk::Image(unified_history[slot]);
+            sdk_color_usage=vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eStorage;
+        }
         source_width = w;
         source_height = h;
         barrier(vk::Image(unified_history[slot]), aspect, general, compute, write, general, all, read);
@@ -2337,11 +2345,13 @@ void TemporalUpscaler::RunScaled(bool hdr, bool include_composite) {
             {vk::Image(unified_history[history_slot]),w,h,8,"previous","rgba16f"},
             {vk::Image(motion_image),w,h,4,"motion","rg16f"},
             {vk::Image(reactive_image),w,h,1,"mask","r8"}});
-        if (depth.usage_flags & vk::ImageUsageFlagBits::eTransferSrc)
+        if (const auto geometry=camera_motion.ObjectMotionImage(w,h); geometry)
+            DumpImages(instance,scheduler,cmdbuf,0,{{geometry,w,h,16,"geometry","rgba32f"}});
+        if (sdk_depth_usage & vk::ImageUsageFlagBits::eTransferSrc)
             DumpImages(instance,scheduler,cmdbuf,0,{{depth_image,w,h,4,"depth","d32f",
                 vk::ImageAspectFlagBits::eDepth}});
         if (depth_format==vk::Format::eD32SfloatS8Uint &&
-            (depth.usage_flags & vk::ImageUsageFlagBits::eTransferSrc))
+            (sdk_depth_usage & vk::ImageUsageFlagBits::eTransferSrc))
             DumpImages(instance,scheduler,cmdbuf,0,{{depth_image,w,h,1,"stencil","r8",
                 vk::ImageAspectFlagBits::eStencil}});
     }
@@ -2460,10 +2470,9 @@ void TemporalUpscaler::RunScaled(bool hdr, bool include_composite) {
     info.structSize = sizeof(info);
     info.commandBuffer = cmdbuf;
     info.color = Describe(color_image, fsr_format, source_width, source_height,
-                          unified_fsr ? (vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eStorage)
-                                      : color.usage_flags, vk::ImageAspectFlagBits::eColor,
+                          sdk_color_usage, vk::ImageAspectFlagBits::eColor,
                           FFX_VK_PORTABLE_RESOURCE_STATE_GENERIC_READ);
-    info.depth = Describe(depth_image, depth_format, source_width, source_height, depth.usage_flags,
+    info.depth = Describe(depth_image, depth_format, source_width, source_height, sdk_depth_usage,
                           vk::ImageAspectFlagBits::eDepth,
                           FFX_VK_PORTABLE_RESOURCE_STATE_GENERIC_READ);
     info.motionVectors = Describe(vk::Image(motion_image), vk::Format::eR16G16Sfloat, w, h,

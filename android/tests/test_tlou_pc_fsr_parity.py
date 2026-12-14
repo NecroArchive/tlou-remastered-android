@@ -98,7 +98,7 @@ class PcFsrParity(unittest.TestCase):
         self.assertIn('if("native".equals(preset)) return "720".equals(output(p))?"720":"original";',j)
         self.assertIn('layout(binding=6) uniform utexture2D nativeStencil',s)
         self.assertIn('bits & 0x50u',s)
-        self.assertIn('stencil?7u:6u',c)
+        self.assertIn('stencil?8u:6u',c)
         for i in range(101):
             m=i/100
             masked=max(m,.15+.65*m)

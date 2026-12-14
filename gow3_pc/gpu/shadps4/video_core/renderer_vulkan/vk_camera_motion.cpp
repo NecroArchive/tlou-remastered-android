@@ -234,7 +234,8 @@ std::array<std::array<float, 4>, 3> CameraMotion::TaaDepthParameters() const noe
 
 vk::ImageView CameraMotion::PrepareObjectMotion(vk::CommandBuffer cmd,u32 w,u32 h,bool& valid) {
     valid=false;
-    if (!object_motion || !object_motion->Enabled()) return {};
+    if (!object_motion || !object_motion->Enabled() || !object_motion->Image(w,h))
+        return {};
     return object_motion->PrepareRead(cmd,w,h,valid);
 }
 void CameraMotion::AdvanceObjectFrame(bool invalidate) {

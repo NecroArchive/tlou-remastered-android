@@ -86,7 +86,7 @@ class PcFsrParity(unittest.TestCase):
         self.assertIn('SceneResolution::ShaderRatioSize(',r)
         self.assertIn('TLOU_HOST_SCENE_MODE","native-hud-fsr',j)
         self.assertIn('!NativeHdr() && Active() && depth && supported',c)
-        self.assertIn('nativeAa',j)
+        self.assertIn('if("native".equals(preset)) return "720".equals(output(p))?"720":"original";',j)
         self.assertIn('layout(binding=6) uniform utexture2D nativeStencil',s)
         self.assertIn('bits & 0x50u',s)
         self.assertIn('stencil?7u:6u',c)

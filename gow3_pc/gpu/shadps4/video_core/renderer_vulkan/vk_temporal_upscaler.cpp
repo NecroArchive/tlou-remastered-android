@@ -202,6 +202,17 @@ TemporalUpscaler::TemporalUpscaler(const Instance& instance_, Scheduler& schedul
     scaled_session = std::getenv("GOW3_RENDER_RES") && std::getenv("GOW3_RENDER_RES")[0];
     unified_fsr = scaled_session && std::getenv("TLOU_UNIFIED_GUEST_UI") &&
                   env && std::strcmp(env, "fsr3") == 0;
+    if (unified_fsr) {
+        const auto physical=instance.GetPhysicalDevice();
+        const auto packed=physical.getFormatProperties(vk::Format::eA2B10G10R10UnormPack32).optimalTilingFeatures;
+        packed_display_supported=physical.getFeatures().shaderStorageImageExtendedFormats &&
+            bool(packed & vk::FormatFeatureFlagBits::eStorageImage) &&
+            bool(packed & vk::FormatFeatureFlagBits::eColorAttachment);
+        stencil_mask_supported=bool(physical.getFormatProperties(vk::Format::eD32SfloatS8Uint).optimalTilingFeatures &
+            vk::FormatFeatureFlagBits::eSampledImage);
+        std::printf("TLOU FSR PC hooks: packed-HUD=%d stencil-mask=%d\n",
+                    int(packed_display_supported),int(stencil_mask_supported));
+    }
     // Independently select spatial-only scaling without activating a temporal
     // reconstruction provider. Retain guest camera/aim/UI coordinates at 1080p.
     const char* spatial_env = std::getenv("TLOU_SPATIAL_SCENE");
@@ -700,8 +711,9 @@ void TemporalUpscaler::CreatePipelines() {
     }
     if (unified_fsr) {
         unified_pipeline = compute(TLOU_MOTION_COMP, *merge_pipeline_layout);
-        unified_stencil_pipeline = compute(TLOU_MOTION_STENCIL_COMP,*merge_pipeline_layout);
-        if (instance.GetPhysicalDevice().getFeatures().shaderStorageImageExtendedFormats) {
+        if (stencil_mask_supported)
+            unified_stencil_pipeline = compute(TLOU_MOTION_STENCIL_COMP,*merge_pipeline_layout);
+        if (packed_display_supported) {
             storage_layout(2, display_encode_desc, display_encode_layout, sizeof(u32));
             display_encode_pipeline = compute(TLOU_FSR_DISPLAY_COMP,*display_encode_layout);
         }
@@ -1492,10 +1504,7 @@ void TemporalUpscaler::OnUnifiedCompute(VideoCore::ImageId frame) {
         FinishUnifiedFrame();
         return;
     }
-    const auto features=instance.GetPhysicalDevice().getFormatProperties(c.pixel_format).optimalTilingFeatures;
-    if (!instance.GetPhysicalDevice().getFeatures().shaderStorageImageExtendedFormats ||
-        !(features & vk::FormatFeatureFlagBits::eStorageImage) ||
-        !(features & vk::FormatFeatureFlagBits::eColorAttachment)) return;
+    if (!packed_display_supported) return;
     // Once this boundary is observed, do not resolve the same frame again
     // at VideoOut (the guest command stream may already be a frame ahead).
     compute_composite_seen=true;
@@ -1507,7 +1516,7 @@ void TemporalUpscaler::OnUnifiedCompute(VideoCore::ImageId frame) {
         if (!unified_srgb) reset=true;
         unified_srgb=true; // verified SDR tonemap compute 15d34dcb
         ldr_target=frame;
-        RunScaled();
+        RunScaled(false,true);
         if (ui_phase && display_encode_pipeline) {
             std::scoped_lock lock{display_mutex};
             auto& display=HostDisplay(address,c.pixel_format);
@@ -1554,6 +1563,7 @@ void TemporalUpscaler::OnUnifiedCompute(VideoCore::ImageId frame) {
             ++compute_composites;
         }
     }
+    FinishCompositeTiming();
     FinishUnifiedFrame();
 }
 
@@ -1569,8 +1579,8 @@ void TemporalUpscaler::OnUnifiedHdr(VideoCore::ImageId scene) {
     if (unified_srgb) reset=true;
     unified_srgb=false;
     ldr_target=scene;
-    RunScaled(true);
-    if (!ui_phase) return;
+    RunScaled(true,true);
+    if (!ui_phase) { FinishCompositeTiming(); return; }
     scheduler.EndRendering();
     runtime.Transit(&color,vk::ImageLayout::eTransferDstOptimal,
         vk::PipelineStageFlagBits2::eTransfer,vk::AccessFlagBits2::eTransferWrite);
@@ -1592,6 +1602,14 @@ void TemporalUpscaler::OnUnifiedHdr(VideoCore::ImageId scene) {
     // binding transitions it to read. Do not redirect or upscale its HUD.
     ui_phase=false;
     ++native_hdr_frames;
+    FinishCompositeTiming();
+}
+
+void TemporalUpscaler::FinishCompositeTiming() {
+    if (pending_unified_timing>=0) {
+        MarkUnifiedTiming(scheduler.CommandBuffer(),pending_unified_timing,2);
+        pending_unified_timing=-1;
+    }
 }
 
 void TemporalUpscaler::FinishUnifiedFrame() {
@@ -2011,7 +2029,7 @@ vk::ImageView TemporalUpscaler::UnifiedPresentView(vk::Format format) {
     return Mirror(vk::Image(ui_image), ui_views, format, mapping);
 }
 
-void TemporalUpscaler::RunScaled(bool hdr) {
+void TemporalUpscaler::RunScaled(bool hdr, bool include_composite) {
     if (auto* profiler = GpuProfiler::Get()) {
         const char* label = Gow3Settings::Get().upscaler == Gow3Settings::UpscalerTaa
             ? "upscaler RunScaled (TAA)" : "upscaler RunScaled (FSR)";
@@ -2138,10 +2156,8 @@ void TemporalUpscaler::RunScaled(bool hdr) {
                 all, {}, general, compute, write);
         // PC XeSS uses stencil bits 0x50 for characters. Here adapt that
         // identification to an FSR reactive mask, not a fabricated velocity.
-        const bool stencil = native_motion && depth_format==vk::Format::eD32SfloatS8Uint &&
-            (depth.usage_flags & vk::ImageUsageFlagBits::eSampled) &&
-            bool(instance.GetPhysicalDevice().getFormatProperties(depth_format).optimalTilingFeatures &
-                vk::FormatFeatureFlagBits::eSampledImage);
+        const bool stencil = stencil_mask_supported && native_motion && depth_format==vk::Format::eD32SfloatS8Uint &&
+            bool(depth.usage_flags & vk::ImageUsageFlagBits::eSampled);
         const auto stencil_view=stencil?CachedView(depth,depth_format,vk::ImageAspectFlagBits::eStencil):vk::ImageView{};
         if(stencil) ++stencil_frames;
         const std::array<vk::ImageView, 7> views{*unified_views[slot], *motion_view,
@@ -2380,7 +2396,8 @@ void TemporalUpscaler::RunScaled(bool hdr) {
             rw, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eColorAttachmentOutput,
             color_access);
 
-    MarkUnifiedTiming(cmdbuf, timing_slot, 2);
+    if (include_composite) pending_unified_timing=timing_slot;
+    else MarkUnifiedTiming(cmdbuf, timing_slot, 2);
     done_this_frame = true; // the UI is not jittered
     if (ok) {
         ui_phase = true;

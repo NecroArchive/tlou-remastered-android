@@ -164,7 +164,7 @@ private:
     u64 view_uses = 0;
 
     void Run();
-    void RunScaled(bool hdr = false);
+    void RunScaled(bool hdr = false, bool include_composite = false);
     void RunUiOnly(VideoCore::ImageId color, VideoCore::ImageId depth);
     void EnsureUiResources(u32 width, u32 height, vk::Format color, vk::Format depth);
     void PrepareUiDepth(VideoCore::ImageId depth);
@@ -250,6 +250,9 @@ private:
     bool scaled_session = false;
     bool unified_fsr = false;
     bool compute_composite_seen = false;
+    bool packed_display_supported = false, stencil_mask_supported = false;
+    int pending_unified_timing = -1;
+    void FinishCompositeTiming();
     u32 compute_composites = 0, compute_hud_passes = 0, native_hdr_frames = 0, stencil_frames = 0;
     void FinishUnifiedFrame();
     bool depth_prepass = false;

@@ -291,6 +291,8 @@ final class PortSettings {
               .append("; fsr3-preset=").append(prefs(context).getString("fsr3_preset","quality"))
               .append("; output=").append(env.get("GOW3_OUTPUT_RES"))
               .append("; temporal-fsr=").append(env.getOrDefault("GOW3_UPSCALER","off"));
+        if("fsr3".equals(env.get("GOW3_UPSCALER"))) result.append("; fsr-integration=PC-tonemap-pre-HUD-or-native-HDR; motion-blur-renderer=")
+              .append(env.getOrDefault("GOW3_NO_MOTION_BLUR","0"));
         result.append("; frames-in-flight=").append(env.getOrDefault("GOW3_FRAMES_IN_FLIGHT","0"));
         result.append("; geometry-sync=full");
         result.append("; async-global-protect=").append(env.containsKey("GOW3_ASYNC_READBACK")?"on":"off");

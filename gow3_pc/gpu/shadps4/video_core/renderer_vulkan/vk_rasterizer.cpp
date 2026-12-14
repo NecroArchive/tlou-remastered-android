@@ -5076,7 +5076,7 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
     if (graphics && upscaler->Enabled()) {
         const auto& key = static_cast<const GraphicsPipeline*>(pipeline)->GetGraphicsKey();
         scene_material = std::popcount(key.mrt_mask & 0xff) >= 5;
-        if (!scene_material && db_desc.first) {
+        if (!scene_material && upscaler->UnifiedFsr() && db_desc.first) {
             for (u32 cb=0; cb<std::bit_width(key.mrt_mask) && cb<cb_descs.size(); ++cb) {
                 if (const auto id=cb_descs[cb].first) {
                     const auto& image=texture_cache.GetImage(id);

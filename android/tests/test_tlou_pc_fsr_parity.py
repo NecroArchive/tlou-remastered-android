@@ -11,7 +11,7 @@ class PcFsrParity(unittest.TestCase):
         r=(V/'vk_rasterizer.cpp').read_text()
         self.assertIn('scene_material && !Gow3Toggle::Disabled(Gow3Toggle::SceneMipBias)',r)
         self.assertIn('upscaler->RenderSizeTarget(image.info.size.width,image.info.size.height)',r)
-        self.assertIn('!scene_material && db_desc.first',r)
+        self.assertIn('!scene_material && upscaler->UnifiedFsr() && db_desc.first',r)
     def test_motion_blur_separate(self):
         j=(J/'PortSettings.java').read_text()
         self.assertIn('if(fsr3(p)) options.put("motion_blur",false)',j)
@@ -28,4 +28,55 @@ class PcFsrParity(unittest.TestCase):
                 self.assertGreaterEqual(w+jitter+.5,w)
         r=(V/'vk_rasterizer.cpp').read_text()
         self.assertIn('viewport.x-=.5f*sx; viewport.width+=sx',r)
+    def test_packed_display_round_trip(self):
+        def decode(v):return v/12.92 if v<=.04045 else ((v+.055)/1.055)**2.4
+        def encode(v):return 12.92*v if v<=.0031308 else 1.055*v**(1/2.4)-.055
+        import struct
+        # Simulate packed RGB10A2 -> FP16 linear -> packed RGB10A2.
+        for code in range(1024):
+            linear=struct.unpack("e",struct.pack("e",decode(code/1023)))[0]
+            self.assertEqual(round(encode(linear)*1023),code)
+        import random
+        rng=random.Random(42)
+        for _ in range(4096):
+            r,g,b=[rng.randrange(1024) for _ in range(3)]
+            packed=b|(g<<10)|(r<<20)|(3<<30)
+            self.assertEqual((packed>>20)&1023,r)
+            self.assertEqual((packed>>10)&1023,g)
+            self.assertEqual(packed&1023,b)
+        s=(V.parent/'host_shaders/tlou_fsr_display.comp').read_text()
+        self.assertIn('rgb10_a2',s)
+        self.assertIn('linearToSrgb(imageLoad(sourceImage,p).rgb)',s)
+        self.assertIn('vec4(c.bgr,1.0)',s)
+    def test_pre_hud_hook(self):
+        r=(V/'vk_rasterizer.cpp').read_text()
+        c=(V/'vk_temporal_upscaler.cpp').read_text()
+        hook=r.index('cs.pgm_hash==0x15d34dcb')
+        self.assertLess(r.rindex('ResetBindings(true);',0,hook),hook)
+        self.assertIn('FrameCapture::IsDisplayBuffer(sharp.Address())',r)
+        self.assertIn('compute_composite_seen=true',c)
+        self.assertIn('it->second.valid=false',c)
+        self.assertIn('RunScaled(false,true)',c)
+        self.assertIn('FinishCompositeTiming()',c)
+        self.assertIn('!db_desc.first && state.num_color_attachments==1',r)
+    def test_hdr_and_mask(self):
+        r=(V/'vk_rasterizer.cpp').read_text()
+        c=(V/'vk_temporal_upscaler.cpp').read_text()
+        h=(V/'vk_temporal_upscaler.h').read_text()
+        j=(J/'PortSettings.java').read_text()
+        s=(V.parent/'host_shaders/tlou_motion.comp').read_text()
+        self.assertIn('cs.pgm_hash==0x8bfb95d1',r)
+        self.assertIn('RunScaled(true,true)',c)
+        self.assertIn('EnsureResources(w, h, tw, th, hdr)',c)
+        self.assertIn('render_width==target_width && render_height==target_height',h)
+        self.assertIn('!NativeHdr() && Active() && depth && supported',c)
+        self.assertIn('nativeAa',j)
+        self.assertIn('layout(binding=6) uniform utexture2D nativeStencil',s)
+        self.assertIn('bits & 0x50u',s)
+        self.assertIn('stencil?7u:6u',c)
+        for i in range(101):
+            m=i/100
+            masked=max(m,.15+.65*m)
+            self.assertGreaterEqual(masked,m)
+            self.assertLessEqual(masked,1.)
 if __name__=='__main__': unittest.main()

@@ -33,37 +33,45 @@ vec3 srgbToLinear(vec3 c) {
 }
 float luma(vec3 c) { return sqrt(max(dot(c,vec3(0.2126,0.7152,0.0722)),0.0)); }
 #ifdef TLOU_STENCIL
-// Fit small object motion independently of the reactive mask. A bilinear
-// history sample can be inside the jitter envelope on a moving silhouette.
-// Use both images symmetrically so the lower resolution grid does not bias
-// matching toward the current pixel. All lanes, including partial tiles,
-// participate before the native path's bounds check.
-shared vec2 pairLuma[64];
+// Estimate motion from the whole 8x8 patch including its silhouette.
+// The one-pixel halo is read-only. Only marked centers contribute to
+// the fit or receive a correction, even at a depth discontinuity.
+shared vec2 pairLuma[100];
 shared vec4 normalEq[64];
 shared vec2 rhs[64];
 shared vec2 correction;
-shared uint hasObject;
-vec2 smallMotion(int lane, ivec2 q, vec3 rgb, bool marked, vec2 prediction) {
-    if(lane==0) hasObject=0u;
+shared uint firstObject;
+shared ivec2 patchOffset;
+vec2 smallMotion(int lane, ivec2 origin, ivec2 size, bool marked, vec2 prediction) {
+    if(lane==0) firstObject=64u;
     barrier();
-    if(marked) atomicOr(hasObject,1u);
+    if(marked) atomicMin(firstObject,uint(lane));
     barrier();
-    if(hasObject==0u) return vec2(0);
-    pairLuma[lane]=marked ? vec2(luma(rgb),luma(texelFetch(previousFrame,q,0).rgb)) : vec2(-1);
+    if(firstObject==64u) return vec2(0);
+    // Every lane must address the same patch, including unmarked halo loaders.
+    if(uint(lane)==firstObject) patchOffset=ivec2(round(prediction+jitterDelta));
+    barrier();
+    ivec2 offset=patchOffset;
+    for(int i=lane;i<100;i+=64) {
+        ivec2 q=origin+ivec2(i%10,i/10)-1;
+        pairLuma[i]=vec2(luma(texelFetch(displayFrame,clamp(q,ivec2(0),size-1),0).rgb),
+                         luma(texelFetch(previousFrame,clamp(q+offset,ivec2(0),size-1),0).rgb));
+    }
     barrier();
     vec4 terms=vec4(0);
     vec2 target=vec2(0);
-    int x=lane%8, y=lane/8;
-    if(marked && x>0 && x<7 && y>0 && y<7) {
-        vec2 a=pairLuma[lane-1], b=pairLuma[lane+1];
-        vec2 c=pairLuma[lane-8], d=pairLuma[lane+8];
-        if(min(min(a.x,b.x),min(c.x,d.x))>=0.0) {
-            vec2 g=vec2(dot(b-a,vec2(0.25)),dot(d-c,vec2(0.25)));
-            vec2 avg=pairLuma[lane]*0.5+(a+b+c+d)*0.125;
-            float r=avg.x-avg.y-dot(g,prediction+jitterDelta);
-            terms=vec4(g.x*g.x,g.x*g.y,g.y*g.y,r*r);
-            target=g*r;
-        }
+    if(marked) {
+        int j=11+lane%8+10*(lane/8);
+        vec2 a=pairLuma[j-1], b=pairLuma[j+1];
+        vec2 c=pairLuma[j-10], d=pairLuma[j+10];
+        vec2 tl=pairLuma[j-11], tr=pairLuma[j-9];
+        vec2 bl=pairLuma[j+9], br=pairLuma[j+11];
+        vec2 g=vec2(dot(2*(b-a)+tr+br-tl-bl,vec2(0.0625)),
+                    dot(2*(d-c)+bl+br-tl-tr,vec2(0.0625)));
+        vec2 avg=(pairLuma[j]*4+2*(a+b+c+d)+tl+tr+bl+br)*0.0625;
+        float r=avg.x-avg.y-dot(g,prediction+jitterDelta-vec2(offset));
+        terms=vec4(g.x*g.x,g.x*g.y,g.y*g.y,r*r);
+        target=g*r;
     }
     normalEq[lane]=terms;
     rhs[lane]=target;
@@ -86,8 +94,8 @@ vec2 smallMotion(int lane, ivec2 q, vec3 rgb, bool marked, vec2 prediction) {
             ((t.x+reg)*(t.z+reg)-t.y*t.y);
         // Keep camera motion for weak gradients, incoherent changes and
         // large displacements handled by the discrete search below.
-        if(energy>0.0001 && dot(delta,delta)<0.81 &&
-           dot(delta,rhs[0])>0.63*t.w && dot(delta,delta)>0.0064)
+        if(energy>0.0001 && dot(delta,delta)<2.25 &&
+           dot(delta,rhs[0])>0.24*t.w && dot(delta,delta)>0.0064)
             correction=delta;
     }
     barrier();
@@ -182,7 +190,7 @@ void main() {
 #ifdef TLOU_STENCIL
             bool marked=valid && (bits & 0x50u)!=0u && reprojected &&
                         (flags & 6u)==0u && all(equal(src,size));
-            vec2 fine=smallMotion(lane,q,c.rgb,marked,motionPx);
+            vec2 fine=smallMotion(lane,origin,size,marked,motionPx);
             if(marked && mismatch<=0.12) motionPx+=fine;
             // Stencil marks possible object motion, not permanent reactivity.
             // Stable surfaces need the full jitter sequence for reconstruction.

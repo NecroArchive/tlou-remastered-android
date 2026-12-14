@@ -1,0 +1,65 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// 15d34dcb after HDR reconstruction. Match the guest's RGB10 packing.
+// A two-pixel halo lets the entire workgroup reuse the same 5x5 neighborhoods.
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+layout(local_size_x=8,local_size_y=8) in;
+layout(binding=1) uniform texture2D sourceImage;
+layout(binding=2) uniform writeonly image2D outputImage;
+shared vec4 patchData[144];
+vec4 readPixel(int i) { return patchData[i]; }
+vec2 gradient(int i) {
+    return vec2(readPixel(i+1).w-readPixel(i-1).w,
+                readPixel(i+12).w-readPixel(i-12).w);
+}
+vec3 along(int i, int major, int minor, float slope, int distancePx) {
+    float s=slope*float(distancePx);
+    int k=i+major*distancePx+minor*int(floor(s));
+    return mix(readPixel(k).rgb,readPixel(k+minor).rgb,fract(s));
+}
+void main() {
+    ivec2 size=textureSize(sourceImage,0);
+    ivec2 base=ivec2(gl_WorkGroupID.xy)*8;
+    for(int i=int(gl_LocalInvocationIndex);i<144;i+=64) {
+        ivec2 q=base+ivec2(i%12,i/12)-2;
+        vec3 rgb=texelFetch(sourceImage,clamp(q,ivec2(0),size-1),0).rgb;
+        patchData[i]=vec4(rgb,dot(rgb,vec3(0.25,0.625,0.125)));
+    }
+    barrier();
+    ivec2 p=ivec2(gl_GlobalInvocationID.xy);
+    if(any(greaterThanEqual(p,size))) return;
+    int i=26+int(gl_LocalInvocationID.x+12*gl_LocalInvocationID.y);
+    vec4 center=readPixel(i);
+    vec3 c=center.rgb;
+    // Structure tensor distinguishes a continuous edge from corners or grain.
+    vec3 tensor=vec3(0);
+    for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++) {
+        vec2 g=gradient(i+x+y*12);
+        tensor+=g.xxy*g.xyy;
+    }
+    float trace=tensor.x+tensor.z;
+    vec2 axis=vec2(tensor.x-tensor.z,2.0*tensor.y);
+    float anisotropy=length(axis);
+    float coherence=anisotropy/(trace+0.00001);
+    float contrast=sqrt(trace/9.0)/max(0.06,center.w);
+    float edge=smoothstep(0.25,0.70,coherence)*smoothstep(0.045,0.20,contrast);
+    vec3 a=readPixel(i-1).rgb,b=readPixel(i+1).rgb;
+    vec3 d=readPixel(i-12).rgb,e=readPixel(i+12).rgb;
+    vec3 avg=(a+b+d+e)*0.25;
+    vec3 lo=min(c,min(min(a,b),min(d,e))),hi=max(c,max(max(a,b),max(d,e)));
+    // Sharpen weak detail across the edge, limit overshoot in saturated colors.
+    vec3 result=c;
+    if(edge>0.0) {
+        bool vertical=axis.x>0.0;
+        int major=vertical?12:1, minor=vertical?1:12;
+        float slope=clamp(-axis.y/(anisotropy+abs(axis.x)+1e-8),-0.999,0.999);
+        vec3 nearPair=along(i,major,minor,slope,1)+along(i,major,minor,slope,-1);
+        vec3 farPair=along(i,major,minor,slope,2)+along(i,major,minor,slope,-2);
+        result=mix(c,c*0.28+nearPair*0.23+farPair*0.13,edge);
+    }
+    float detail=smoothstep(0.035,0.16,contrast);
+    float ridge=1.0-smoothstep(0.1,0.8,dot(gradient(i),gradient(i))*9.0/(trace+0.00001));
+    vec3 margin=ridge*min((hi-lo)*0.16,vec3(0.012))*coherence;
+    result=clamp(result+(result-avg)*detail*(0.24+(0.28+0.26*ridge)*coherence),max(lo-margin,vec3(0)),hi+margin);
+    imageStore(outputImage,p,vec4(result.bgr,0));
+}

@@ -46,6 +46,7 @@
 #include "video_core/renderer_vulkan/tlou_ring_stage_lookup.h"
 #include "video_core/renderer_vulkan/tlou_adpf.h"
 #include "video_core/renderer_vulkan/tlou_fsr_fxaa.h"
+#include "video_core/host_shaders/tlou_edges_comp.h"
 #include "video_core/renderer_vulkan/tlou_readback_hot_stats.h"
 #include "video_core/renderer_vulkan/tlou_srt_batch_plan.h"
 #include "video_core/renderer_vulkan/tlou_cpu_phase_sample.h"
@@ -3723,6 +3724,7 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
         }
     }
     cpu_sample.Phase(2);
+    fsr_edge_constants = false;
     if (!BindResources(pipeline)) {
         return;
     }
@@ -3755,7 +3757,40 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
         std::span<const vk::DescriptorImageInfo>{image_infos.data(), image_infos.size()});
     const u64 serial_after_bind = scheduler.RecordSerial();
 
-    const vk::Pipeline handle = pipeline->Handle();
+    // Use the verified guest layout directly. Keep its barriers, packed
+    // destination, dispatch and HUD ordering. Unknown variants retain FXAA.
+    vk::Pipeline handle = pipeline->Handle();
+    if (fsr_edge_constants && cs.pgm_hash == 0x15d34dcb &&
+        upscaler->HostSceneFsr() && upscaler->ReconstructedHdr() &&
+        cs.buffers.size()==1 && cs.images.size()==2 && cs.samplers.size()==1 &&
+        !cs.images[0].is_written && cs.images[1].is_written &&
+        cs.images[0].NumBindings(cs)==1 && cs.images[1].NumBindings(cs)==1) {
+        const auto input = cs.images[0].GetSharp(cs);
+        const auto output = cs.images[1].GetSharp(cs);
+        const auto extent = upscaler->HdrOutputSize();
+        if (input.Valid() && output.Valid() && input.Address()!=output.Address() &&
+            FrameCapture::IsDisplayBuffer(output.Address()) &&
+            u32(input.width)+1==extent.width && u32(input.height)+1==extent.height &&
+            u32(output.width)+1==extent.width && u32(output.height)+1==extent.height &&
+            cs_program.dim_x==(extent.width+7)/8 && cs_program.dim_y==(extent.height+7)/8 &&
+            cs_program.dim_z==1) {
+            if (!fsr_edges_attempted) {
+                fsr_edges_attempted = true;
+                const auto device = instance.GetDevice();
+                const auto module = CompileSPV(TLOU_EDGES_COMP, device);
+                auto [result, edges] = device.createComputePipelineUnique(
+                    vk::PipelineCache{}, vk::ComputePipelineCreateInfo{
+                        .stage = {.stage = vk::ShaderStageFlagBits::eCompute,
+                                  .module = module, .pName = "main"},
+                        .layout = pipeline->GetLayout()});
+                device.destroyShaderModule(module);
+                if (result==vk::Result::eSuccess) fsr_edges_pipeline=std::move(edges);
+                std::printf("TLOU FSR directional resolve: %ux%u active=%d\n",
+                    extent.width,extent.height,int(bool(fsr_edges_pipeline)));
+            }
+            if (fsr_edges_pipeline) handle=*fsr_edges_pipeline;
+        }
+    }
     const u32 dim_x = cs_program.dim_x, dim_y = cs_program.dim_y, dim_z = cs_program.dim_z;
     const bool split64 = TlouComputeSplit::Use(cs.pgm_hash,
         {cs_program.num_thread_x.full, cs_program.num_thread_y.full, cs_program.num_thread_z.full},
@@ -6162,13 +6197,14 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
             const auto output = upscaler->HdrOutputSize();
             tuned_edges = valid && TlouFsrFxaa::TuneEdges(params, output.width, output.height);
             if (tuned_edges) {
+                fsr_edge_constants = true;
                 auto& stream = buffer_cache.GetStreamBuffer();
                 const auto offset = stream.Copy(params.data(), sizeof(params), alignment);
                 buffer_infos.emplace_back(stream.Handle(), offset, sizeof(params));
                 push_data.AddOffset(binding.buffer, 0);
                 static u64 edge_passes = 0;
                 if (++edge_passes % 300 == 1)
-                    std::printf("TLOU FSR post: FXAA edges subpixel=0.25 count=%llu after HDR\n",
+                    std::printf("TLOU FSR post: verified edge constants count=%llu after HDR\n",
                                 static_cast<unsigned long long>(edge_passes));
             }
         }

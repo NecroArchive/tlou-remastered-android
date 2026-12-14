@@ -48,3 +48,18 @@ int main() {
         self.assertLess(hdr.index('if (!ui_phase)'), hdr.index('DiscardForFullOverwrite'))
         self.assertIn('if (direct_hdr_output)', hdr)
         self.assertIn('cmd.copyImage(', hdr)
+
+    def test_directional_filter_halo_and_flat_color(self):
+        # Include all four corner lanes and both signs of the diagonal.
+        import math
+        self.assertAlmostEqual(.28 + 2*.23 + 2*.13, 1.)
+        for center in (0, 7):
+            for slope in (-.999, -.5, 0, .5, .999):
+                for step in (-2, -1, 1, 2):
+                    i = 2 + center + math.floor(slope * step)
+                    self.assertGreaterEqual(i, 0)
+                    self.assertLess(i + 1, 12)
+        shader = (V.parent / 'host_shaders/tlou_edges.comp').read_text()
+        self.assertIn('shared vec4 patchData[144]', shader)
+        self.assertIn('vec4(result.bgr,0)', shader)
+        self.assertLess(shader.index('barrier();'), shader.index('return;'))

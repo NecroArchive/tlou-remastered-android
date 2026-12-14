@@ -145,7 +145,7 @@ void SceneTargets::NativeAccess(VideoCore::Image& image, vk::AccessFlags2 access
         auto& entry = *it->second;
         const bool z_only = depth_only_read && image.info.props.is_depth &&
                             access == vk::AccessFlagBits2::eShaderRead;
-        if (entry.state.NeedsResolve(z_only)) Copy(entry, image, true);
+        if (entry.state.NeedsResolve(z_only)) Copy(entry, image, true, z_only);
         else if (entry.state.dirty) ++depth_reuse;
         if (access & writes) entry.state.NativeWrite();
     }
@@ -172,7 +172,7 @@ void SceneTargets::ReportCopies() {
     depth_reuse=0;
     copy_fill=copy_resolve=copy_depth=copy_pixels=clear_discard=0;
 }
-void SceneTargets::Copy(Entry& e, VideoCore::Image& original, bool to_native) {
+void SceneTargets::Copy(Entry& e, VideoCore::Image& original, bool to_native, bool depth_only) {
     if(to_native) ++copy_resolve; else ++copy_fill;
     if(original.info.props.is_depth) ++copy_depth;
     copy_pixels+=to_native?u64(std::max(1u,original.info.size.width>>e.level))*
@@ -228,9 +228,14 @@ void SceneTargets::Copy(Entry& e, VideoCore::Image& original, bool to_native) {
                               s32(std::max(1u, original.info.size.height >> e.level)), 1};
     const vk::Offset3D reduced{s32(e.image.image_ci.extent.width),
                                s32(e.image.image_ci.extent.height), 1};
+    // Depth consumers do not need a full-resolution stencil blit. Keep
+    // that aspect dirty for a later stencil consumer or native write.
+    const bool separate = to_native && bool(original.aspect_mask & vk::ImageAspectFlagBits::eStencil);
     for (auto aspect : {vk::ImageAspectFlagBits::eColor, vk::ImageAspectFlagBits::eDepth,
                         vk::ImageAspectFlagBits::eStencil}) {
         if (!(original.aspect_mask & aspect)) continue;
+        if (separate && depth_only && aspect==vk::ImageAspectFlagBits::eStencil) continue;
+        if (separate && e.state.stencil_only && aspect==vk::ImageAspectFlagBits::eDepth) continue;
         const vk::ImageBlit region{
             .srcSubresource = {aspect, to_native ? 0u : e.level, 0, 1},
             .srcOffsets = std::array{vk::Offset3D{}, to_native ? reduced : native},
@@ -244,7 +249,8 @@ void SceneTargets::Copy(Entry& e, VideoCore::Image& original, bool to_native) {
                           vk::ImageLayout::eTransferDstOptimal, region, vk::Filter::eNearest);
         });
     }
-    if (to_native) e.state.Resolved(); else e.state.CopiedToProxy();
+    if (to_native) e.state.Resolved(separate && depth_only);
+    else e.state.CopiedToProxy();
     copying = false;
 }
 void SceneTargets::Resample(vk::Image src, vk::Image dst, const VideoCore::Image& original,

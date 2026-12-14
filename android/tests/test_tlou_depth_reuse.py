@@ -30,6 +30,9 @@ void check(Coherence c, bool z, bool mask, int remaining) {
     next.ProxyWrite();
     check(next, true, true, remaining-1);
     next = c;
+    if (next.NeedsResolve(true)) next.Resolved(true);
+    check(next, false, mask, remaining-1);
+    next = c;
     if (next.NeedsResolve(true)) next.Resolved();
     check(next, false, !z && mask, remaining-1);
     next = c;

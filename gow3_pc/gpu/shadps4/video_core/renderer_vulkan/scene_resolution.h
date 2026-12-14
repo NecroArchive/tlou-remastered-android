@@ -48,7 +48,7 @@ struct Coherence {
         return dirty && !(depth_only_read && stencil_only);
     }
     void CopiedToProxy() { valid = true; dirty = stencil_only = false; }
-    void Resolved() { dirty = stencil_only = false; }
+    void Resolved(bool depth_only = false) { dirty = stencil_only = depth_only; }
     void NativeWrite() { valid = dirty = stencil_only = false; }
 };
 } // namespace Vulkan::SceneResolution

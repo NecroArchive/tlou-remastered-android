@@ -679,6 +679,9 @@ private:
     bool needs_barrier{};
     /// gow3 (GOW3_SKIP_COMPUTE_REBIND): the compute pipeline the last DispatchRecord bound and
     /// the scheduler's RecordSerial() right after its dispatch.
+    vk::UniquePipeline fsr_edges_pipeline;
+    bool fsr_edges_attempted = false;
+    bool fsr_edge_constants = false;
     vk::Pipeline bound_compute_pipeline{};
     u64 bound_compute_serial = ~u64{0};
     // gow3: two-stage draw pipeline (stage B state; the thread is the last member so it

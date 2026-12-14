@@ -87,7 +87,7 @@ private:
     }
     Entry& Get(VideoCore::ImageId, u32 level = 0, bool full_clear=false);
     vk::ImageView View(Entry&, const VideoCore::Image&, const VideoCore::ImageViewInfo&);
-    void Copy(Entry&, VideoCore::Image&, bool to_native);
+    void Copy(Entry&, VideoCore::Image&, bool to_native, bool depth_only=false);
     // Depth/stencil formats without blit support (D32S8 on RADV) are resampled by a
     // fullscreen draw writing gl_FragDepth and, with stencil export, the stencil value.
     vk::FormatFeatureFlags Features(vk::Format) const;

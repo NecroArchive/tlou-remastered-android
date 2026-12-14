@@ -1983,6 +1983,76 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
         return !env || env[0] != '0';
     }();
     std::vector<u32> remainder;
+    const auto update_context_extent = [this](const PM4Header* header) {
+        const auto* set_data = reinterpret_cast<const PM4CmdSetData*>(header);
+        const auto reg_addr = Regs::ContextRegWordOffset + set_data->reg_offset;
+        const auto* payload = reinterpret_cast<const u32*>(header + 2);
+
+        // In the case of HW, render target memory has alignment as color block operates on
+        // tiles. There is no information of actual resource extents stored in CB context
+        // regs, so any deduction of it from slices/pitch will lead to a larger surface
+        // created. The same applies to the depth targets. Fortunately, the guest always
+        // sends a trailing NOP packet right after the context regs setup, so we can use the
+        // heuristic below and extract the hint to determine actual resource dims.
+
+        switch (reg_addr) {
+        case ContextRegs::CbColor0Base:
+        case ContextRegs::CbColor1Base:
+        case ContextRegs::CbColor2Base:
+        case ContextRegs::CbColor3Base:
+        case ContextRegs::CbColor4Base:
+        case ContextRegs::CbColor5Base:
+        case ContextRegs::CbColor6Base:
+        case ContextRegs::CbColor7Base: {
+            const auto col_buf_id = (reg_addr - ContextRegs::CbColor0Base) /
+                                    (ContextRegs::CbColor1Base - ContextRegs::CbColor0Base);
+            ASSERT(col_buf_id < NUM_COLOR_BUFFERS);
+
+            const auto nop_offset = header->type3.count;
+            if (nop_offset == 0x0e || nop_offset == 0x0d || nop_offset == 0x0b) {
+                ASSERT_MSG(payload[nop_offset] == 0xc0001000,
+                           "NOP hint is missing in CB setup sequence");
+                last_cb_extent[col_buf_id].raw = payload[nop_offset + 1];
+            } else {
+                last_cb_extent[col_buf_id].raw = 0;
+            }
+            break;
+        }
+        case ContextRegs::CbColor0Cmask:
+        case ContextRegs::CbColor1Cmask:
+        case ContextRegs::CbColor2Cmask:
+        case ContextRegs::CbColor3Cmask:
+        case ContextRegs::CbColor4Cmask:
+        case ContextRegs::CbColor5Cmask:
+        case ContextRegs::CbColor6Cmask:
+        case ContextRegs::CbColor7Cmask: {
+            const auto col_buf_id =
+                (reg_addr - ContextRegs::CbColor0Cmask) /
+                (ContextRegs::CbColor1Cmask - ContextRegs::CbColor0Cmask);
+            ASSERT(col_buf_id < NUM_COLOR_BUFFERS);
+
+            const auto nop_offset = header->type3.count;
+            if (nop_offset == 0x04) {
+                ASSERT_MSG(payload[nop_offset] == 0xc0001000,
+                           "NOP hint is missing in CB setup sequence");
+                last_cb_extent[col_buf_id].raw = payload[nop_offset + 1];
+            }
+            break;
+        }
+        case ContextRegs::DbZInfo: {
+            if (header->type3.count == 8) {
+                ASSERT_MSG(payload[20] == 0xc0001000,
+                           "NOP hint is missing in DB setup sequence");
+                last_db_extent.raw = payload[21];
+            } else {
+                last_db_extent.raw = 0;
+            }
+            break;
+        }
+        default:
+            break;
+        }
+    };
     while (!dcb.empty()) {
         ProcessCommands();
 
@@ -2071,15 +2141,15 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
 #ifdef __ANDROID__
             // Report the actual graphics packet mix alongside the shader counters.
             // Single command-thread writer, no per-packet clock.
-            static u32 packets = 0, sets = 0, draws = 0;
+            static u32 packets = 0, sets = 0, draws = 0, fast_sets = 0;
             sets += opcode == PM4ItOpcode::SetShReg || opcode == PM4ItOpcode::SetConfigReg ||
                     opcode == PM4ItOpcode::SetUconfigReg || opcode == PM4ItOpcode::SetContextReg;
             draws += opcode == PM4ItOpcode::DrawIndex2 || opcode == PM4ItOpcode::DrawIndexAuto ||
                      opcode == PM4ItOpcode::DrawIndexOffset2;
             if (++packets == (1u << 22)) {
-                std::printf("TLOU graphics PM4: packets=%u sets=%u direct-draws=%u\n",
-                            packets, sets, draws);
-                packets = sets = draws = 0;
+                std::printf("TLOU graphics PM4: packets=%u sets=%u direct-draws=%u fast-dirty=%u dirty=%d checksum=%d\n",
+                            packets, sets, draws, fast_sets, dirty_blocks != nullptr, track_checksum);
+                packets = sets = draws = fast_sets = 0;
             }
 #endif
             // These three pipelined opcodes only copy registers. Bypass the
@@ -2098,6 +2168,31 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     base + offset <= Regs::NumRegs - (count - 1)) {
                     auto* dst = &regs.reg_array[base + offset];
                     Detail::CopyRegisterWords(dst, dcb.data() + 2, count - 1);
+                    dcb = NextPacket(dcb, count + 1);
+                    continue;
+                }
+            }
+            // All four SET opcodes are pipelined. Preserve Stage B dirty
+            // tracking, context extent hints and the preparation checksum path.
+            if (dirty_blocks && !track_checksum &&
+                (opcode == PM4ItOpcode::SetShReg || opcode == PM4ItOpcode::SetConfigReg ||
+                 opcode == PM4ItOpcode::SetContextReg || opcode == PM4ItOpcode::SetUconfigReg) &&
+                count >= 2 && count < dcb.size()) {
+                const u32 offset = reinterpret_cast<const PM4CmdSetData*>(header)->reg_offset.Value();
+                const u32 base = opcode == PM4ItOpcode::SetContextReg ? Regs::ContextRegWordOffset :
+                    opcode == PM4ItOpcode::SetShReg ? Regs::ShRegWordOffset :
+                    (opcode == PM4ItOpcode::SetConfigReg ? Regs::ConfigRegWordOffset :
+                                                           Regs::UconfigRegWordOffset);
+                if ((opcode != PM4ItOpcode::SetShReg || offset < 0x200 ||
+                     offset > 0x200 + sizeof(ComputeProgram) / 4) &&
+                    base + offset <= Regs::NumRegs - (count - 1)) {
+                    auto* dst = &regs.reg_array[base + offset];
+                    Detail::CopyRegisterWords(dst, dcb.data() + 2, count - 1);
+#ifdef __ANDROID__
+                    ++fast_sets;
+#endif
+                    dirty_blocks->Mark(base + offset, count - 1);
+                    if (opcode == PM4ItOpcode::SetContextReg) update_context_extent(header);
                     dcb = NextPacket(dcb, count + 1);
                     continue;
                 }
@@ -2170,77 +2265,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
             case PM4ItOpcode::SetConfigReg: {
                 break; // registers: ApplyGraphicsRegisterPacket
             }
-            case PM4ItOpcode::SetContextReg: {
-                const auto* set_data = reinterpret_cast<const PM4CmdSetData*>(header);
-                const auto reg_addr = Regs::ContextRegWordOffset + set_data->reg_offset;
-                const auto* payload = reinterpret_cast<const u32*>(header + 2);
-
-                // In the case of HW, render target memory has alignment as color block operates on
-                // tiles. There is no information of actual resource extents stored in CB context
-                // regs, so any deduction of it from slices/pitch will lead to a larger surface
-                // created. The same applies to the depth targets. Fortunately, the guest always
-                // sends a trailing NOP packet right after the context regs setup, so we can use the
-                // heuristic below and extract the hint to determine actual resource dims.
-
-                switch (reg_addr) {
-                case ContextRegs::CbColor0Base:
-                case ContextRegs::CbColor1Base:
-                case ContextRegs::CbColor2Base:
-                case ContextRegs::CbColor3Base:
-                case ContextRegs::CbColor4Base:
-                case ContextRegs::CbColor5Base:
-                case ContextRegs::CbColor6Base:
-                case ContextRegs::CbColor7Base: {
-                    const auto col_buf_id = (reg_addr - ContextRegs::CbColor0Base) /
-                                            (ContextRegs::CbColor1Base - ContextRegs::CbColor0Base);
-                    ASSERT(col_buf_id < NUM_COLOR_BUFFERS);
-
-                    const auto nop_offset = header->type3.count;
-                    if (nop_offset == 0x0e || nop_offset == 0x0d || nop_offset == 0x0b) {
-                        ASSERT_MSG(payload[nop_offset] == 0xc0001000,
-                                   "NOP hint is missing in CB setup sequence");
-                        last_cb_extent[col_buf_id].raw = payload[nop_offset + 1];
-                    } else {
-                        last_cb_extent[col_buf_id].raw = 0;
-                    }
-                    break;
-                }
-                case ContextRegs::CbColor0Cmask:
-                case ContextRegs::CbColor1Cmask:
-                case ContextRegs::CbColor2Cmask:
-                case ContextRegs::CbColor3Cmask:
-                case ContextRegs::CbColor4Cmask:
-                case ContextRegs::CbColor5Cmask:
-                case ContextRegs::CbColor6Cmask:
-                case ContextRegs::CbColor7Cmask: {
-                    const auto col_buf_id =
-                        (reg_addr - ContextRegs::CbColor0Cmask) /
-                        (ContextRegs::CbColor1Cmask - ContextRegs::CbColor0Cmask);
-                    ASSERT(col_buf_id < NUM_COLOR_BUFFERS);
-
-                    const auto nop_offset = header->type3.count;
-                    if (nop_offset == 0x04) {
-                        ASSERT_MSG(payload[nop_offset] == 0xc0001000,
-                                   "NOP hint is missing in CB setup sequence");
-                        last_cb_extent[col_buf_id].raw = payload[nop_offset + 1];
-                    }
-                    break;
-                }
-                case ContextRegs::DbZInfo: {
-                    if (header->type3.count == 8) {
-                        ASSERT_MSG(payload[20] == 0xc0001000,
-                                   "NOP hint is missing in DB setup sequence");
-                        last_db_extent.raw = payload[21];
-                    } else {
-                        last_db_extent.raw = 0;
-                    }
-                    break;
-                }
-                default:
-                    break;
-                }
+            case PM4ItOpcode::SetContextReg:
+                update_context_extent(header);
                 break;
-            }
             case PM4ItOpcode::SetShReg: {
                 const auto* set_data = reinterpret_cast<const PM4CmdSetData*>(header);
                 const auto set_size = (count - 1) * sizeof(u32);

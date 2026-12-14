@@ -62,6 +62,15 @@
 namespace Vulkan {
 
 namespace {
+// Release sampling uses only the bounded per-role sampler. Leave the
+// detailed bind probes, drain tracking and shader scanner opt-in.
+bool BoundedCpuSamples() {
+#ifdef __ANDROID__
+    return true;
+#else
+    return false;
+#endif
+}
 bool CpuPhaseSamplingEnabled() {
     static const bool on=[] {
         if(const char* env=std::getenv("TLOU_CPU_PHASE_SAMPLES"))return env[0]=='1';
@@ -85,7 +94,7 @@ void ReportCpuPhases(const char* role,const std::array<const char*,N>& names,
     std::printf("%s (thread CPU only; sampled, excludes waits)\n",line.c_str());
     std::fflush(stdout);
 }
-using ResourceCpuSample=Detail::CpuPhaseSampler<6>::Sample;
+using ResourceCpuSample=Detail::CpuPhaseSampler<8>::Sample;
 using ResourceCpuScope=Detail::CpuSampleBinding<ResourceCpuSample>;
 void ResourceCpuPhase(unsigned phase) {
     ResourceCpuScope::Phase(phase);
@@ -1439,7 +1448,22 @@ bool Rasterizer::DrawPipeWanted() {
     }
     // Stage B spins while draws flow. Measured ahead with 16 threads (+19%) and with 4 cores /
     // 8 threads (taskset, Steam Deck-like: +18%).
-    return Gow3Threads::Available() >= 8;
+    const unsigned available = Gow3Threads::Available();
+#ifdef __ANDROID__
+    // On a 750 the Android launch mask can be just CPUs 2..7. They are
+    // all performance cores. Stage B consumes ordered packets, independent
+    // of speculative draw preparation (which stays off).
+    cpu_set_t fast{};
+    const bool compact = available >= 6 && available < 8 &&
+        tlou_aot_cortex_render_enabled() &&
+        !std::getenv("GOW3_GC_LOW_RAM_EARLY") && !std::getenv("TLOU_A6XX_EOP_COMPACT") &&
+        tlou_cpu_parse_mask(std::getenv("TLOU_FAST_CPU_SET"), &fast) &&
+        CPU_COUNT(&fast) >= 6;
+    std::printf("TLOU draw pipe: available=%u compact-cortex=%d enabled=%d\n",
+                available, compact, available >= 8 || compact);
+    if (compact) return true;
+#endif
+    return available >= 8;
 }
 
 bool Rasterizer::UseDrawPipe() const {
@@ -1473,7 +1497,7 @@ void Rasterizer::DrainDrawPipe(u32 reason, u32 line, const char* function) {
 #endif
         draw_pipe->Drain(reason);
 #ifdef __ANDROID__
-        if (CpuPhaseSamplingEnabled() && draw_pipe->drains != before_waits) {
+        if (draw_pipe->drains != before_waits && (BoundedCpuSamples() || CpuPhaseSamplingEnabled())) {
             // Capture the actual serialization source with no clock reads,
             // heap allocations, mutexes or strings on the hot path.
             for (auto& site : pipe_drain_sites) {
@@ -2164,7 +2188,7 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
     // 4-5us per dispatched compute packet in TLOU gameplay. Attribute the
     // cost to register delta, constant-ring capture, packet encoding and
     // final bookkeeping without timing every dispatch.
-    static thread_local Detail::CpuPhaseSampler<5> cpu_sampler{CpuPhaseSamplingEnabled()};
+    static thread_local Detail::CpuPhaseSampler<5> cpu_sampler{BoundedCpuSamples() || CpuPhaseSamplingEnabled()};
     auto cpu_sample = cpu_sampler.Begin([](const auto& stats, u64 wall_ns) {
         constexpr std::array<const char*, 5> names{
             "reg-delta", "ring-collect", "packet-encode", "commit", "bookkeeping"};
@@ -2520,7 +2544,7 @@ void Rasterizer::PrintPipeStats() {
     // The normal Android phase logger samples CPU time; this cheap count
     // explains whether the prune gate actually skips whole vector walks
     // during gameplay (rather than trusting only a synthetic benchmark).
-    if (CpuPhaseSamplingEnabled() && (draw_pipe->packets & 32767) == 0) {
+    if ((draw_pipe->packets & 32767) == 0 && (BoundedCpuSamples() || CpuPhaseSamplingEnabled())) {
         static auto last_prune_report = std::chrono::steady_clock::now();
         if (const auto now = std::chrono::steady_clock::now();
             now - last_prune_report >= std::chrono::seconds(5)) {
@@ -2540,6 +2564,13 @@ void Rasterizer::PrintPipeStats() {
             // Sync contention is distinct from command-packet CPU work:
             // report actual producer waits / long parking once per 5 sec.
             const auto sync = draw_pipe->TakeSyncStats();
+            if (constant_ring && !CpuPhaseSamplingEnabled()) constant_ring->PrintRecycleStats();
+            static thread_local u64 last_packets = 0;
+            const u64 packets = draw_pipe->packets;
+            std::printf("TLOU draw packets: count=%llu total=%llu\n",
+                        (unsigned long long)(packets >= last_packets ? packets - last_packets : packets),
+                        (unsigned long long)packets);
+            last_packets = packets;
 #ifdef __ANDROID__
             auto by_site = pipe_drain_sites;
             std::sort(by_site.begin(), by_site.end(),
@@ -2645,7 +2676,7 @@ bool Rasterizer::FilterDrawPasses() const {
 
 void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* prepared) {
     RENDERER_TRACE;
-    static thread_local Detail::CpuPhaseSampler<3> cpu_sampler{CpuPhaseSamplingEnabled()};
+    static thread_local Detail::CpuPhaseSampler<3> cpu_sampler{BoundedCpuSamples() || CpuPhaseSamplingEnabled()};
     auto cpu_sample=cpu_sampler.Begin([](const auto& stats,u64 wall_ns) {
         constexpr std::array<const char*,3> names{"entry","pipeline","submit-draw"};
         ReportCpuPhases<3>("command-draw",names,stats,wall_ns);
@@ -2794,11 +2825,11 @@ static bool JitterFullScreenPass(u64 hash) {
 
 void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw* used_prepared,
                             bool is_indexed, u32 index_offset) {
-    static thread_local Detail::CpuPhaseSampler<6> cpu_sampler{CpuPhaseSamplingEnabled()};
+    static thread_local Detail::CpuPhaseSampler<8> cpu_sampler{BoundedCpuSamples() || CpuPhaseSamplingEnabled()};
     auto cpu_sample=cpu_sampler.Begin([](const auto& stats,u64 wall_ns) {
-        constexpr std::array<const char*,6> names{
-            "entry","render-state","resource-setup","buffers","textures","draw-commands"};
-        ReportCpuPhases<6>("draw-record",names,stats,wall_ns);
+        constexpr std::array<const char*,8> names{
+            "entry","render-state","resource-setup","buffers","textures","draw-commands","descriptors","obtain"};
+        ReportCpuPhases<8>("draw-record",names,stats,wall_ns);
     });
     ResourceCpuScope resource_cpu_scope{cpu_sample};
     const auto* fragment=pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
@@ -3116,10 +3147,12 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             });
         }
     }
+    cpu_sample.Phase(6);
     pipeline->BindResources(
         set_writes, push_data,
         std::span<const vk::DescriptorBufferInfo>{buffer_infos.data(), buffer_infos.size()},
         std::span<const vk::DescriptorImageInfo>{image_infos.data(), image_infos.size()});
+    cpu_sample.Phase(5);
     // gow3: jitter geometry drawn with the scene depth, not full-screen passes (a shifted
     // full-screen quad leaves an edge column unwritten).
     draw_jitter = {};
@@ -3536,7 +3569,7 @@ void Rasterizer::NoteTracedDispatch(u64 hash, u32 x, u32 y, u32 z) {
 
 void Rasterizer::DispatchDirect() {
     RENDERER_TRACE;
-    static thread_local Detail::CpuPhaseSampler<3> cpu_sampler{CpuPhaseSamplingEnabled()};
+    static thread_local Detail::CpuPhaseSampler<3> cpu_sampler{BoundedCpuSamples() || CpuPhaseSamplingEnabled()};
     auto cpu_sample=cpu_sampler.Begin([](const auto& stats,u64 wall_ns) {
         constexpr std::array<const char*,3> names{"entry","pipeline","submit-dispatch"};
         ReportCpuPhases<3>("command-dispatch",names,stats,wall_ns);
@@ -3561,11 +3594,11 @@ void Rasterizer::DispatchDirect() {
 }
 
 void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
-    static thread_local Detail::CpuPhaseSampler<6> cpu_sampler{CpuPhaseSamplingEnabled()};
+    static thread_local Detail::CpuPhaseSampler<8> cpu_sampler{BoundedCpuSamples() || CpuPhaseSamplingEnabled()};
     auto cpu_sample=cpu_sampler.Begin([](const auto& stats,u64 wall_ns) {
-        constexpr std::array<const char*,6> names{
-            "entry-hle",nullptr,"resource-setup","buffers","textures","dispatch-commands"};
-        ReportCpuPhases<6>("dispatch-record",names,stats,wall_ns);
+        constexpr std::array<const char*,8> names{
+            "entry-hle",nullptr,"resource-setup","buffers","textures","dispatch-commands","descriptors","obtain"};
+        ReportCpuPhases<8>("dispatch-record",names,stats,wall_ns);
     });
     ResourceCpuScope resource_cpu_scope{cpu_sample};
     if (BarrierStatsEnabled()) {
@@ -3694,10 +3727,12 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
         return !(env && env[0] == '0');
     }();
     const u64 serial_before_bind = scheduler.RecordSerial();
+    cpu_sample.Phase(6);
     pipeline->BindResources(
         set_writes, push_data,
         std::span<const vk::DescriptorBufferInfo>{buffer_infos.data(), buffer_infos.size()},
         std::span<const vk::DescriptorImageInfo>{image_infos.data(), image_infos.size()});
+    cpu_sample.Phase(5);
     const u64 serial_after_bind = scheduler.RecordSerial();
 
     const vk::Pipeline handle = pipeline->Handle();
@@ -4545,6 +4580,11 @@ void Rasterizer::SyncSrtTables(const Shader::Info& info) {
         PipelineCache::capturing_for_gpu_thread) {
         return;
     }
+    static thread_local Detail::CpuPhaseSampler<2> srt_sampler{BoundedCpuSamples() || CpuPhaseSamplingEnabled()};
+    auto sample = srt_sampler.Begin([](const auto& stats, u64 elapsed) {
+        constexpr std::array<const char*,2> names{"plan", "sync"};
+        ReportCpuPhases<2>("srt", names, stats, elapsed);
+    });
     const auto& plan = SrtPlanFor(info);
     if (plan.nodes.empty()) {
         return;
@@ -4613,6 +4653,7 @@ void Rasterizer::SyncSrtTables(const Shader::Info& info) {
         pending_srt_bytes = 0;
     };
 
+    sample.Phase(1);
     for (size_t i = 0; i < plan.nodes.size(); ++i) {
         const auto& node = plan.nodes[i];
         if (node.dynamic) {
@@ -6287,9 +6328,11 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                             ? u64(vsharp.num_records - 1) * vsharp.stride + desc.access_extent
                             : 0;
                 }
+                ResourceCpuPhase(7);
                 const u64 obtain_start = sample_bind ? Detail::ThreadCpuSampleClock::CpuNs() : 0;
                 const auto [buffer, offset] = buffer_cache.ObtainBuffer(
                     vsharp.base_address, size, desc.is_written, desc.is_formatted);
+                ResourceCpuPhase(3);
                 if (sample_bind) {
                     ++hot.obtains;
                     hot.obtain_ns += Detail::ThreadCpuSampleClock::CpuNs() - obtain_start;

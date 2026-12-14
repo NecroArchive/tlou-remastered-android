@@ -436,7 +436,7 @@ void Scheduler::KickRecording(bool force) {
         // Publish an outstanding copy at a safe draw boundary before the
         // guest fence. Do not create extra chunks if the recorder is busy.
         static const bool early_copy = tlou_aot_cortex_render_enabled();
-        if (record_chunk->Size() < 16 * 1024 ||
+        if (record_chunk->Size() < 8 * 1024 ||
             host_copies_done.load(std::memory_order_acquire) >= host_copies_issued ||
             recorder_outstanding.load(std::memory_order_acquire) ||
             !early_copy)

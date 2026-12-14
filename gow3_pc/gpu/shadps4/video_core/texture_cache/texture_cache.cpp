@@ -1849,6 +1849,25 @@ void TextureCache::GarbageCollectImages() {
             }
         }
         reading_above_trigger = total_used_memory >= trigger_gc_memory;
+#ifdef __ANDROID__
+        // Count ordinary collections too. The pressure log misses clean
+        // evictions between the 70% trigger and the 85% pressure mark.
+        static thread_local auto report = std::chrono::steady_clock::now();
+        static thread_local u64 reads = 0, triggered = 0, pressure = 0;
+        ++reads;
+        triggered += reading_above_trigger;
+        pressure += total_used_memory >= pressure_gc_memory;
+        const auto now = std::chrono::steady_clock::now();
+        if (now - report >= std::chrono::seconds(5)) {
+            std::printf("TLOU texture GC: used=%llu trigger=%llu pressure=%llu critical=%llu MiB reads=%llu triggered=%llu pressured=%llu evictions-since-pressure-report=%llu\n",
+                (unsigned long long)(total_used_memory >> 20), (unsigned long long)(trigger_gc_memory >> 20),
+                (unsigned long long)(pressure_gc_memory >> 20), (unsigned long long)(critical_gc_memory >> 20),
+                (unsigned long long)reads, (unsigned long long)triggered, (unsigned long long)pressure,
+                (unsigned long long)gc_evictions);
+            reads = triggered = pressure = 0;
+            report = now;
+        }
+#endif
         if (cache_readings) {
             next_reading = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
         }

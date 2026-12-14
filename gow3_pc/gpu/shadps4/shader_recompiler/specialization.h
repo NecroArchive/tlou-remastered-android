@@ -187,10 +187,12 @@ struct StageSpecialization {
             !vs_attribs.empty() || runtime_info != current_runtime) {
             return false;
         }
+        // One stable snapshot per comparison. Fetch each descriptor anew.
+        const auto* flat = current.FlatUserData().data();
         bool current_has_binding = false;
         for (u32 i = 0; i < current.buffers.size(); ++i) {
             const auto& desc = current.buffers[i];
-            const auto sharp = desc.GetSharp(current);
+            const auto sharp = desc.GetSharp(current, flat);
             if (!sharp) {
                 continue; // exactly as ForEachSharp's empty specialization
             }
@@ -239,11 +241,13 @@ struct StageSpecialization {
             current.samplers.size() != samplers.size()) {
             return false;
         }
+        // One stable snapshot per comparison. Fetch each descriptor anew.
+        const auto* flat = current.FlatUserData().data();
         std::bitset<MaxStageResources> fresh_bits{};
         u32 binding = 0;
         for (u32 i = 0; i < current.buffers.size(); ++i, ++binding) {
             const auto& desc = current.buffers[i];
-            const auto sharp = desc.GetSharp(current);
+            const auto sharp = desc.GetSharp(current, flat);
             if (!sharp) continue;
             fresh_bits.set(binding);
             BufferSpecialization fresh{};
@@ -267,7 +271,7 @@ struct StageSpecialization {
             // Dynamic mip expansion uses another fresh guest fetch and must
             // retain full specialization (and its original refresh timing).
             if (desc.mip_fallback_mode == MipStorageFallbackMode::DynamicIndex) return false;
-            const auto sharp = desc.GetSharp(current);
+            const auto sharp = desc.GetSharpFromFlat(flat);
             if (!sharp) continue;
             fresh_bits.set(binding);
             ImageSpecialization fresh{};
@@ -301,7 +305,7 @@ struct StageSpecialization {
         if (fresh_bits.none()) return true;
         if (start != current_start) return false;
         for (u32 i = 0; i < current.samplers.size(); ++i) {
-            const auto sharp = current.samplers[i].GetSharp(current);
+            const auto sharp = current.samplers[i].GetSharpFromFlat(flat);
             SamplerSpecialization fresh{};
             if (sharp) {
                 fresh.force_unnormalized = sharp.force_unnormalized;

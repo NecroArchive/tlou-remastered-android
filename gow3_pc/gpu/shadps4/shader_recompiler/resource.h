@@ -205,8 +205,11 @@ struct ImageResource {
     SharpFetchPostOp post_op{};
 
     constexpr AmdGpu::Image GetSharp(const auto& info) const noexcept {
+        return GetSharpFromFlat(info.FlatUserData().data());
+    }
+    constexpr AmdGpu::Image GetSharpFromFlat(const u32* flat) const noexcept {
         AmdGpu::Image image{};
-        if (!Fetch(info.FlatUserData().data(), &image)) {
+        if (!Fetch(flat, &image)) {
             return AmdGpu::Image::Null(is_depth);
         }
         if (post_op == SharpFetchPostOp::ConvertCubeTo2DArray) {
@@ -260,10 +263,13 @@ struct SamplerResource {
     bool is_depth{};
 
     constexpr AmdGpu::Sampler GetSharp(const auto& info) const noexcept {
+        return GetSharpFromFlat(info.FlatUserData().data());
+    }
+    constexpr AmdGpu::Sampler GetSharpFromFlat(const u32* flat) const noexcept {
         AmdGpu::Sampler sampler{};
-        sharp_fetch.Fetch(info.FlatUserData().data(), &sampler);
+        sharp_fetch.Fetch(flat, &sampler);
         if (post_op == SharpFetchPostOp::DisableAnisoIfSingleLod) {
-            const u32 tsharp_dw3 = info.FlatUserData()[post_op_tsharp_dw3_off];
+            const u32 tsharp_dw3 = flat[post_op_tsharp_dw3_off];
             if (((tsharp_dw3 >> 12) & 0xff) == 0) {
                 sampler.max_aniso.Assign(AmdGpu::AnisoRatio::One);
             }

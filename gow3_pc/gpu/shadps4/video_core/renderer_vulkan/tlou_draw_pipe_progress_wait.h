@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <limits>
 #include <utility>
+#include <condition_variable>
+#include <mutex>
 
 namespace Vulkan::Detail {
 
@@ -61,6 +63,10 @@ struct PipeTargetSignal {
     static constexpr std::uint64_t NoTarget = std::numeric_limits<std::uint64_t>::max();
     std::atomic<std::uint64_t> target{NoTarget};
     std::atomic<std::uint64_t> epoch{0};
+    // Only used after adaptive spinning. Waiting on the actual completion
+    // predicate makes notification timing independent of the 64-bit epoch.
+    std::mutex mutex;
+    std::condition_variable reached;
 };
 
 inline void PublishPipeTargetProgress(std::atomic<std::uint64_t>& completed,
@@ -68,8 +74,14 @@ inline void PublishPipeTargetProgress(std::atomic<std::uint64_t>& completed,
                                       std::uint64_t position) noexcept {
     completed.store(position, std::memory_order_seq_cst);
     if (signal.target.load(std::memory_order_seq_cst) <= position) {
-        signal.epoch.fetch_add(1, std::memory_order_seq_cst);
-        signal.epoch.notify_one();
+        // Claim each threshold once. If the producer already cleared or
+        // replaced it, re-check under the lock before touching the new one.
+        std::lock_guard lock{signal.mutex};
+        if (signal.target.load(std::memory_order_seq_cst) <= position) {
+            signal.target.store(PipeTargetSignal::NoTarget, std::memory_order_seq_cst);
+            signal.epoch.fetch_add(1, std::memory_order_relaxed);
+            signal.reached.notify_one();
+        }
     }
 }
 
@@ -86,13 +98,16 @@ inline void WaitForPipeTargetProgress(std::atomic<std::uint64_t>& completed,
             pause();
             continue;
         }
-        // Observe the epoch BEFORE announcing the target.
-        const std::uint64_t seen = signal.epoch.load(std::memory_order_seq_cst);
+        // Single producer. A timeout only rechecks progress. It never
+        // permits reuse of in-flight bytes or execution beyond a fence.
+        std::unique_lock lock{signal.mutex};
         signal.target.store(target, std::memory_order_seq_cst);
         if (completed.load(std::memory_order_seq_cst) < target) {
             ++parks;
             const auto start = std::chrono::steady_clock::now();
-            signal.epoch.wait(seen, std::memory_order_seq_cst);
+            while (completed.load(std::memory_order_acquire) < target) {
+                signal.reached.wait_for(lock, std::chrono::milliseconds(1));
+            }
             parked_ns += static_cast<std::uint64_t>(
                 std::chrono::duration_cast<std::chrono::nanoseconds>(
                     std::chrono::steady_clock::now() - start).count());

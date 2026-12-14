@@ -983,11 +983,7 @@ bool Runtime::IsBufferAccessed(const VideoCore::Buffer* handle, u64 offset, u64 
         .range_start = offset,
         .range_end = offset + size - 1,
     };
-    bool has_access = barrier_tracker.FindRange(range, Access::Write);
-    if (check_read_access && !has_access) {
-        has_access |= barrier_tracker.FindRange(range, Access::Read);
-    }
-    return has_access;
+    return barrier_tracker.HasHazard(range, check_read_access);
 }
 
 void Runtime::AccessBuffer(const VideoCore::Buffer* handle, u64 offset, u64 size,

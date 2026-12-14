@@ -247,7 +247,14 @@ void Liverpool::ProcessCommands() {
         // With multithreaded rendering only while the draw recording thread is idle: it owns the
         // readbacks while it runs (and lands them itself, per draw).
         if (cache.HasDeferredSignals() && (++packets & 63) == 0 && rasterizer->DrawPipeIdle()) {
+#ifdef __ANDROID__
+            // This is only the recurring 64-packet probe. Consume completed
+            // work immediately but share the timeline poll budget across
+            // packet and draw probes. Idle and fault polls remain forced.
+            cache.PollPacketReadbacks();
+#else
             cache.PollReadbacksNow();
+#endif
         }
     }
     // Process incoming commands with high priority
@@ -927,7 +934,7 @@ static void SubmitDeferredReadbacks(Vulkan::Rasterizer& rasterizer, bool compute
     if (batch) {
         struct State {
             AmdGpu::Detail::EopBatchPolicy policy;
-            u64 eop{}, releases{}, flushes{}, grouped{}, count_flushes{}, age_flushes{};
+            u64 eop{}, releases{}, flushes{}, grouped{}, count_flushes{}, age_flushes{}, watched{};
             std::chrono::steady_clock::time_point report{};
         };
         static thread_local State state;
@@ -938,20 +945,23 @@ static void SubmitDeferredReadbacks(Vulkan::Rasterizer& rasterizer, bool compute
         if(compute)++state.releases;else ++state.eop;
         const auto limit=state.policy.ObserveLimit(tick,now_ns);
         using Limit=AmdGpu::Detail::EopBatchPolicy::Limit;
-        if(limit!=Limit::None) {
+        const bool expedite = limit == Limit::None &&
+                              rasterizer.GetBufferCache().TakeWatchFlush(tick);
+        if(limit!=Limit::None || expedite) {
             ++state.flushes;
-            if(limit==Limit::Count)++state.count_flushes;else ++state.age_flushes;
+            if (expedite) ++state.watched;
+            else if(limit==Limit::Count)++state.count_flushes;else ++state.age_flushes;
             rasterizer.Flush();
         } else {
             ++state.grouped;
         }
         if(state.report.time_since_epoch().count()==0)state.report=now;
         if(now-state.report>=std::chrono::seconds(5)) {
-            std::printf("TLOU EOP batching (5 s): graphics=%llu compute=%llu deferred-immediate-flush=%llu cap-flush=%llu count=%llu age=%llu\n",
+            std::printf("TLOU EOP batching (5 s): graphics=%llu compute=%llu deferred-immediate-flush=%llu cap-flush=%llu count=%llu age=%llu watched=%llu\n",
                 (unsigned long long)state.eop,(unsigned long long)state.releases,
                 (unsigned long long)state.grouped,(unsigned long long)state.flushes,
-                (unsigned long long)state.count_flushes,(unsigned long long)state.age_flushes);
-            state.eop=state.releases=state.grouped=state.flushes=state.count_flushes=state.age_flushes=0;
+                (unsigned long long)state.count_flushes,(unsigned long long)state.age_flushes,(unsigned long long)state.watched);
+            state.eop=state.releases=state.grouped=state.flushes=state.count_flushes=state.age_flushes=state.watched=0;
             state.report=now;
         }
         return;

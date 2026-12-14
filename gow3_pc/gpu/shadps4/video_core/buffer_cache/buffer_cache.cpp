@@ -26,7 +26,6 @@
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/amdgpu/pm4_cmds.h"
 #include "video_core/buffer_cache/buffer.h"
-#include "video_core/buffer_cache/tlou_wait_policy.h"
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/buffer_cache/tlou_stream_copy_context.h"
 #include "video_core/buffer_cache/tlou_clean_buffer_upload.h"
@@ -816,7 +815,7 @@ void BufferCache::SmallGuestCopy(const Gow3Copy::Item& item) {
             const char* flag = std::getenv("TLOU_AOT_CORTEX_RENDER");
             return flag && flag[0] == '1' && !flag[1];
         }();
-        if (cortex && item.size <= 4096) {
+        if (cortex && item.size <= Detail::InlineUploadBudget::Limit) {
             static thread_local Detail::InlineUploadBudget budget;
             if (budget.Admit(scheduler.GuestWriteEpoch(), item.size,
                              scheduler.GuestCopiesComplete() && Gow3Copy::Idle())) {
@@ -2029,7 +2028,8 @@ u64 BufferCache::CopyMappedReadbackPieces(std::span<const DownloadPiece> pending
                     [this, completed_only](u64 tick) {
                         // completed_only was proved above using the monotonic
                         // cached completion tick. Never submit or query here.
-                        if (!completed_only) scheduler.Wait(tick);
+                        if (!completed_only && !scheduler.GetWorkSemaphore()->IsFree(tick))
+                            scheduler.Wait(tick);
                     })) return false;
                 // Strict late guard for speculative SRT pieces. The CPU can write
                 // while the thread waits for the GPU; only an actually requested
@@ -3372,6 +3372,16 @@ bool BufferCache::DownloadRangesAsync(std::span<const std::pair<VAddr, u64>> ran
         }
     }
     readback.tick = scheduler.CurrentTick();
+#ifdef __ANDROID__
+    // Only watched EOP results, never scans of bulk streaming windows.
+    if (yield_to_cpu && !never_protect) {
+        for (const auto& [address, bytes] : readback.watched) {
+            if (bytes > 65536) continue;
+            for (u64 offset = 0; offset < bytes; offset += 4096)
+                watch_feedback.Queued(address + offset, readback.tick);
+        }
+    }
+#endif
     NoteReadbackQueued(scheduler, readback.tick);
     readback.yield_to_cpu = yield_to_cpu;
     readback.buffer = download.buffer;

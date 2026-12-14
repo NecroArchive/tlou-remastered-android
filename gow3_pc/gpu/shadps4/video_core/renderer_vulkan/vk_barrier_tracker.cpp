@@ -25,6 +25,12 @@ bool BarrierTracker::FindRange(const AddressRange& range, Access access_type) co
     return node_index;
 }
 
+bool BarrierTracker::HasHazard(const AddressRange& range, bool writing) const {
+    const u32 read_root = ComputeRootIndex(range, Access::Read);
+    return FindNode(range, read_root + HashTableSize) ||
+           (writing && FindNode(range, read_root));
+}
+
 void BarrierTracker::InsertRange(const AddressRange& range, Access access_type) {
     u32 root_index = ComputeRootIndex(range, access_type);
     // gow3 17 Oct 2026: a range starting at most merge_gap bytes after an existing one extends it
@@ -37,32 +43,10 @@ void BarrierTracker::InsertRange(const AddressRange& range, Access access_type) 
         const char* env = std::getenv("GOW3_TRACKER_MERGE_GAP");
         return env ? u64(std::strtoull(env, nullptr, 10)) : u64(64);
     }();
-    if (merge_gap && range.range_start > 0 && (root_mask_valid & (1ULL << (root_index - 1)))) {
-        const AddressRange left = {
-            .resource = range.resource,
-            .range_start = range.range_start - std::min<u64>(merge_gap, range.range_start),
-            .range_end = range.range_start - 1,
-        };
-        if (const u32 neighbour = FindNode(left, root_index)) {
-            auto& node = nodes[neighbour];
-            if (node.address_range.range_end < range.range_start) {
-                if (node.address_range.range_end >= range.range_end) {
-                    return;
-                }
-                const AddressRange between = {
-                    .resource = range.resource,
-                    .range_start = node.address_range.range_end + 1,
-                    .range_end = range.range_end,
-                };
-                if (!FindNode(between, root_index)) {
-                    node.address_range.range_end = range.range_end;
-                    return;
-                }
-            }
-        }
-    }
-    // If we can just insert the node with no conflicts, we don't have to do anything.
-    u32 node_index = InsertNode(range, root_index);
+    // The predecessor and the first range touched by the left gap are
+    // both available on the ordinary insertion descent. Avoid two extra
+    // tree walks for each sequential buffer access.
+    u32 node_index = InsertNode(range, root_index, merge_gap);
 
     if (!node_index) [[likely]] {
         return;
@@ -169,15 +153,19 @@ u32 BarrierTracker::FindNode(const AddressRange& range, u32 root_index) const {
     u32 node_index = root_index;
     while (node_index) {
         auto& node = nodes[node_index];
-        if (node.address_range.Overlaps(range)) {
-            return node_index;
+        const auto& current = node.address_range;
+        if (current.resource != range.resource) [[unlikely]] {
+            node_index = node.Child(current.resource < range.resource);
+            continue;
         }
-        node_index = node.Child(node.address_range < range);
+        const bool right = current.range_end < range.range_start;
+        if (!right && current.range_start <= range.range_end) return node_index;
+        node_index = node.Child(right);
     }
     return 0;
 }
 
-u32 BarrierTracker::InsertNode(const AddressRange& range, u32 root_index) {
+u32 BarrierTracker::InsertNode(const AddressRange& range, u32 root_index, u64 gap) {
     // Check if the given root is valid at all
     const u64 root_bit = 1ULL << (root_index - 1);
 
@@ -193,17 +181,33 @@ u32 BarrierTracker::InsertNode(const AddressRange& range, u32 root_index) {
     // Traverse tree and abort if we find any range overlapping the one we're trying to insert.
     u32 parent_index = root_index;
     u32 child_index = 0;
+    u32 predecessor = 0, candidate = 0;
+    const u64 lower = range.range_start - std::min(gap, range.range_start);
 
     while (true) {
         auto& parent = nodes[parent_index];
-        if (parent.address_range.Overlaps(range)) {
-            return parent_index;
+        const auto& current = parent.address_range;
+        if (current.resource != range.resource) [[unlikely]] {
+            child_index = current.resource < range.resource;
+        } else {
+            child_index = current.range_end < range.range_start;
+            if (!child_index && current.range_start <= range.range_end) return parent_index;
+            if (child_index) {
+                predecessor = parent_index;
+                if (!candidate && current.range_end >= lower) candidate = parent_index;
+            }
         }
-        child_index = parent.address_range < range;
-        if (!parent.Child(child_index)) {
-            break;
-        }
-        parent_index = parent.Child(child_index);
+        const u32 next = parent.Child(child_index);
+        if (!next) break;
+        parent_index = next;
+    }
+
+    // No overlap was found. If the original first left hit was not
+    // the immediate predecessor, the old "between" lookup would have
+    // found another range, so retain the separate insertion in that case.
+    if (candidate && candidate == predecessor) {
+        nodes[candidate].address_range.range_end = range.range_end;
+        return 0;
     }
 
     // Create and insert new node into the tree

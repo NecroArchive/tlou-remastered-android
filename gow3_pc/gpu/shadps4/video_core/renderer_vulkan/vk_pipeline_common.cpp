@@ -125,6 +125,23 @@ void Pipeline::BindResources(DescriptorWrites& set_writes, const Shader::PushDat
         IsCompute() ? vk::PipelineBindPoint::eCompute : vk::PipelineBindPoint::eGraphics;
     const auto stage_flags = IsCompute() ? vk::ShaderStageFlagBits::eCompute : AllGraphicsStageBits;
     const vk::PipelineLayout layout = *pipeline_layout;
+    if (uses_push_descriptors && !set_writes.empty() && buffer_descriptor_template && source_images.empty() &&
+        Detail::MatchesBufferDescriptorTemplate(
+            std::span<const vk::WriteDescriptorSet>{set_writes}, source_buffers,
+            buffer_descriptor_count, vk::DescriptorType::eStorageBuffer)) {
+        // The compact per-dispatch snapshot replaces the per-write copies
+        // and pointer fixups, plus the driver's repeated write decoding.
+        // Data and closure must stay in the same recording chunk.
+        scheduler.ReserveRecordData(source_buffers.size_bytes() +
+                                    alignof(vk::DescriptorBufferInfo) + sizeof(push_data) + 128);
+        const auto buffers = scheduler.RecordData(source_buffers);
+        const vk::DescriptorUpdateTemplate update = *buffer_descriptor_template;
+        scheduler.Record([update, layout, buffers, stage_flags, push_data](vk::CommandBuffer cmdbuf) {
+            cmdbuf.pushConstants(layout, stage_flags, 0u, sizeof(push_data), &push_data);
+            Detail::PushBufferDescriptorTemplate(cmdbuf, update, layout, buffers);
+        });
+        return;
+    }
     scheduler.Record([layout, stage_flags, push_data](vk::CommandBuffer cmdbuf) {
         cmdbuf.pushConstants(layout, stage_flags, 0u, sizeof(push_data), &push_data);
     });
@@ -135,22 +152,6 @@ void Pipeline::BindResources(DescriptorWrites& set_writes, const Shader::PushDat
     }
 
     if (uses_push_descriptors) {
-        if (buffer_descriptor_template && source_images.empty() &&
-            Detail::MatchesBufferDescriptorTemplate(
-                std::span<const vk::WriteDescriptorSet>{set_writes}, source_buffers,
-                buffer_descriptor_count, vk::DescriptorType::eStorageBuffer)) {
-            // The compact per-dispatch snapshot replaces the per-write copies
-            // and pointer fixups, plus the driver's repeated write decoding.
-            // Data and closure must stay in the same recording chunk.
-            scheduler.ReserveRecordData(source_buffers.size_bytes() +
-                                        alignof(vk::DescriptorBufferInfo) + 64);
-            const auto buffers = scheduler.RecordData(source_buffers);
-            const vk::DescriptorUpdateTemplate update = *buffer_descriptor_template;
-            scheduler.Record([update, layout, buffers](vk::CommandBuffer cmdbuf) {
-                Detail::PushBufferDescriptorTemplate(cmdbuf, update, layout, buffers);
-            });
-            return;
-        }
         if (!scheduler.IsRecordingDeferred()) {
             scheduler.Record([&](vk::CommandBuffer cmdbuf) {
                 cmdbuf.pushDescriptorSetKHR(bind_point, layout, 0, set_writes);

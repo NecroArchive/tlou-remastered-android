@@ -33,12 +33,30 @@ int main() {
     assert(!CanWaitOnGuest(true,4,3,false));
     assert(!CanWaitOnGuest(true,2,3,true));
     assert(CanWaitOnGuest(true,2,3,false));
+    WatchFeedback feedback;
+    feedback.Queued(0x1000, 10);
+    assert(!feedback.Take(10));
+    feedback.Blocked(0x1000);
+    feedback.Queued(0x11000, 11); // same slot, different page
+    assert(!feedback.Take(11));
+    feedback.Queued(0x1000, 12);
+    assert(feedback.Take(12) && !feedback.Take(12));
+    feedback.Queued(0x1000, 20);
+    assert(!feedback.Take(20));
+    feedback.Blocked(0x2000);
+    feedback.Queued(0x2000, 13);
+    assert(!feedback.Take(13) && !feedback.Take(21));
+    feedback.Blocked(0x2000);
+    feedback.Queued(0x2000, 22);
+    assert(feedback.Take(22));
     InlineUploadBudget budget;
     assert(!budget.Admit(1,4096,false));
-    assert(!budget.Admit(1,4097,true));
+    assert(!budget.Admit(1,16385,true));
     assert(!budget.Admit(1,0,true));
     assert(budget.Admit(1,4096,true));
     assert(budget.Admit(1,4096,true));
+    assert(budget.Admit(1,16384,true));
+    assert(budget.Admit(1,8192,true));
     assert(!budget.Admit(1,1,true));
     assert(budget.Admit(2,1,true));
 

@@ -100,6 +100,9 @@ public:
     /// Checks whether there is a pending access of a given type
     bool FindRange(const AddressRange& range, Access access_type) const;
 
+    /// A write conflicts with both classes, a read only with prior writes.
+    bool HasHazard(const AddressRange& range, bool writing) const;
+
     /// Inserts address range for a given access type
     void InsertRange(const AddressRange& range, Access access_type);
 
@@ -120,7 +123,7 @@ private:
     u32 AllocateNode();
     void FreeNode(u32 node);
     u32 FindNode(const AddressRange& range, u32 root_index) const;
-    u32 InsertNode(const AddressRange& range, u32 root_index);
+    u32 InsertNode(const AddressRange& range, u32 root_index, u64 gap = 0);
     void RemoveNode(u32 node_index, u32 root_index);
     void RebalancePostInsert(u32 node_index, u32 root_index);
     void RotateLeft(u32 node_index, u32 root_index);

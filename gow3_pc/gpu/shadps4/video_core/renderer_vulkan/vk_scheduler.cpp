@@ -432,7 +432,18 @@ void Scheduler::KickRecording(bool force) {
     direct_mode = false;
     // Batches of tens of KiB keep the queue handoff cheap relative to the work it carries.
     if (!force && full_chunks.empty() && record_chunk->Size() < 32 * 1024) {
+#ifdef __ANDROID__
+        // Publish an outstanding copy at a safe draw boundary before the
+        // guest fence. Do not create extra chunks if the recorder is busy.
+        static const bool early_copy = tlou_aot_cortex_render_enabled();
+        if (record_chunk->Size() < 8192 ||
+            host_copies_done.load(std::memory_order_acquire) >= host_copies_issued ||
+            recorder_outstanding.load(std::memory_order_acquire) ||
+            !early_copy)
+            return;
+#else
         return;
+#endif
     }
     if (full_chunks.empty() && record_chunk->Empty()) {
         return;
@@ -516,9 +527,12 @@ void Scheduler::RecorderThread(std::stop_token stoken) {
         std::unique_ptr<RecordChunk> chunk;
         {
             std::unique_lock lk{recorder_mutex};
-            recorder_sleeping = true;
-            recorder_cv.wait(lk, stoken, [this] { return !recorder_queue.empty(); });
-            recorder_sleeping = false;
+            // Avoid registering a stop callback for an already queued chunk.
+            if (recorder_queue.empty()) {
+                recorder_sleeping = true;
+                recorder_cv.wait(lk, stoken, [this] { return !recorder_queue.empty(); });
+                recorder_sleeping = false;
+            }
             if (recorder_queue.empty()) {
                 return; // stop requested
             }

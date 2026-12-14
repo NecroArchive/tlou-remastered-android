@@ -926,7 +926,7 @@ public:
     /// gow3 20 Oct 2026: advances on every Record() and CommandBuffer() call and with every new
     /// command buffer. Two equal values: nothing was recorded in between, in the same command
     /// buffer (Rasterizer::DispatchRecord skips a compute pipeline bind that changes nothing).
-    /// Only meaningful while commands are recorded on the calling thread (!IsRecordingThreaded).
+    /// Compare on the single producer only. Deferred chunks execute in producer FIFO order.
     [[nodiscard]] u64 RecordSerial() const noexcept {
         return record_serial;
     }

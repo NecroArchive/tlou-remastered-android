@@ -3342,13 +3342,13 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
 
     const auto [buffer, base] =
         buffer_cache.ObtainBuffer(indirect.args, stride * max_count, false);
-    needs_barrier |= runtime.IsBufferAccessed(buffer, base, stride * max_count);
+    needs_barrier = needs_barrier || runtime.IsBufferAccessed(buffer, base, stride * max_count);
 
     const VideoCore::Buffer* count_buffer;
     u64 count_offset;
     if (count_address != 0) {
         std::tie(count_buffer, count_offset) = buffer_cache.ObtainBuffer(count_address, 4, false);
-        needs_barrier |= runtime.IsBufferAccessed(count_buffer, count_offset, 4);
+        needs_barrier = needs_barrier || runtime.IsBufferAccessed(count_buffer, count_offset, 4);
     }
 
     if (needs_barrier) {
@@ -3683,8 +3683,8 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     // bound again when the previous dispatch bound the same one and nothing but this dispatch's
     // push constants and descriptors was recorded since, in the same command buffer (the
     // scheduler's record serial: every Record() and CommandBuffer() call, and every new command
-    // buffer, advance it; any other compute bind goes through one of them). Only while Vulkan
-    // commands are recorded on this thread (no recording thread, no draw pipeline). A game may
+    // buffer, advance it; any other compute bind goes through one of them). Only with one
+    // command producer (no draw pipeline). A game may
     // dispatch ~1,275 times a frame, mostly the same few shaders back to back; on the
     // laptop (Ryzen 7840HS, 47 FPS, the GPU command thread CPU-bound) the driver's
     // vkCmdBindPipeline was 2.4% of that thread and vkCmdDispatch 4.3% (together 0.6% on the
@@ -3729,10 +3729,13 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     }
     PeekBoneBindings();
     const bool full_barrier = FullBarriersEnabled();
+    // Recording is FIFO even across chunk boundaries. The serial is
+    // advanced on the producing thread for every direct buffer access,
+    // command and buffer rotation. Never share this cache across draw stages.
     const bool bound = skip_rebind && handle == bound_compute_pipeline &&
                        serial_before_bind == bound_compute_serial &&
                        scheduler.RecordSerial() == serial_after_bind &&
-                       !scheduler.IsRecordingThreaded() && !UseDrawPipe();
+                       !UseDrawPipe();
     scheduler.Record([=](vk::CommandBuffer cmdbuf) {
         if (full_barrier) {
             RecordFullBarrier(cmdbuf);
@@ -3798,7 +3801,7 @@ void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr a
     }
 
     const auto [buffer, base] = buffer_cache.ObtainBuffer(address + offset, size, false);
-    needs_barrier |= runtime.IsBufferAccessed(buffer, base, size);
+    needs_barrier = needs_barrier || runtime.IsBufferAccessed(buffer, base, size);
 
     if (needs_barrier) {
         runtime.FlushBarriers();
@@ -4103,7 +4106,7 @@ void Rasterizer::SyncDmaMemory(const Shader::Info* stage) {
         // copies overwrite them (ResetBindings). Without this the hair's shadow cascade data
         // was read mid-upload now and then (hair lit for a frame).
         for (const auto* arena : dma_read_arenas) {
-            needs_barrier |= runtime.IsBufferAccessed(arena, 0, arena->SizeBytes());
+            needs_barrier = needs_barrier || runtime.IsBufferAccessed(arena, 0, arena->SizeBytes());
         }
         windows = static_cast<u32>(bases.size());
     }
@@ -5452,7 +5455,7 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* pipeline,
         const u64 size = memory->ClampRangeSize(range.base_address, range.GetSize());
         std::tie(range.buffer, range.offset) =
             buffer_cache.ObtainBuffer(range.base_address, size, false);
-        needs_barrier |= runtime.IsBufferAccessed(range.buffer, range.offset, size);
+        needs_barrier = needs_barrier || runtime.IsBufferAccessed(range.buffer, range.offset, size);
     }
 
     // Bind vertex buffers
@@ -5510,7 +5513,7 @@ void Rasterizer::ResolveIndexBuffer(u32 index_offset) {
     const u32 index_buffer_size = regs.num_indices * index_size;
     const auto [buffer, offset] =
         buffer_cache.ObtainBuffer(index_address, index_buffer_size, false);
-    needs_barrier |= runtime.IsBufferAccessed(buffer, offset, index_buffer_size);
+    needs_barrier = needs_barrier || runtime.IsBufferAccessed(buffer, offset, index_buffer_size);
     index_bind = {buffer->Handle(), offset, index_type};
 }
 
@@ -6050,7 +6053,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
             if (desc.buffer_type == Shader::BufferType::GdsBuffer) {
                 const auto* gds_buf = buffer_cache.GetGdsBuffer();
                 buffer_infos.emplace_back(gds_buf->Handle(), 0, gds_buf->SizeBytes());
-                needs_barrier |= runtime.IsBufferAccessed(gds_buf, 0, gds_buf->SizeBytes());
+                needs_barrier = needs_barrier || runtime.IsBufferAccessed(gds_buf, 0, gds_buf->SizeBytes());
             } else if (desc.buffer_type == Shader::BufferType::Flatbuf) {
                 auto& vk_buffer = buffer_cache.GetStreamBuffer();
                 const u32 ubo_size = stage.FlatUserData().size() * sizeof(u32);
@@ -6551,9 +6554,14 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                 }
                 {
                     const u64 hazard_start = sample_bind ? Detail::ThreadCpuSampleClock::CpuNs() : 0;
-                    const bool hazard = runtime.IsBufferAccessed(buffer, bound_buffers.back().offset,
-                                                                 bound_buffers.back().size,
-                                                                 desc.is_written);
+                    // IsBufferAccessed is a read-only tree query. After the
+                    // first dependency the whole dispatch already flushes.
+                    // Keep registration of every range in ResetBindings and
+                    // preserve per-slot diagnostics when explicitly enabled.
+                    static const bool trace_hazards = BarrierStatsEnabled();
+                    const bool hazard = (!needs_barrier || trace_hazards) &&
+                        runtime.IsBufferAccessed(buffer, bound_buffers.back().offset,
+                                                 bound_buffers.back().size, desc.is_written);
                     if (sample_bind) hot.hazard_ns += Detail::ThreadCpuSampleClock::CpuNs() - hazard_start;
                     needs_barrier |= hazard;
                     if (reads_new_cloth && !desc.is_written) {
@@ -6562,7 +6570,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                     }
                     // gow3 diagnostics (GOW3_BARRIER_STATS=1): which binding of which shader
                     // reports a hazard (first 40, then 5 s counts by shader/slot).
-                    if (hazard && BarrierStatsEnabled()) {
+                    if (hazard && trace_hazards) {
                         static u32 logged = 0;
                         static std::map<std::tuple<u64, u32, bool, bool>, u32> counts;
                         static auto last = std::chrono::steady_clock::now();
@@ -8156,7 +8164,14 @@ void Rasterizer::LandWatchedReadback(VAddr addr, bool assume_locks) {
         for (int round = 0; round < 4; ++round) {
             u64 tick = 0;
             bool submitted = false;
-            liverpool->SendCommand<true>([this, page, &tick, &submitted] {
+            // The renderer may have already landed all watches during
+            // the guest wait. Recheck before another synchronous queue hop.
+            if (waited_here && !page_manager.IsReadWatched(page)) {
+                ++waited;
+                report();
+                return;
+            }
+            liverpool->SendFaultCommand([this, page, &tick, &submitted] {
                 buffer_cache.PollReadbacksNow();
                 tick = buffer_cache.WatchingTick(page);
                 submitted = tick != 0 && tick < scheduler.CurrentTick();
@@ -8172,6 +8187,9 @@ void Rasterizer::LandWatchedReadback(VAddr addr, bool assume_locks) {
             if (!submitted) {
                 break;
             }
+#ifdef __ANDROID__
+            if (!semaphore->IsFree(tick)) buffer_cache.NoteBlockedWatch(page);
+#endif
             const auto start = std::chrono::steady_clock::now();
             semaphore->Wait(tick);
             wait_us += std::chrono::duration_cast<std::chrono::microseconds>(

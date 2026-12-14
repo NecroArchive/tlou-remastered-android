@@ -32,6 +32,7 @@
 #include "video_core/buffer_cache/gpu_range_cache_index.h"
 #include "video_core/buffer_cache/tlou_resident_hit_cache.h"
 #include "video_core/buffer_cache/tlou_readback_watch_gate.h"
+#include "video_core/buffer_cache/tlou_wait_policy.h"
 #include "video_core/renderer_vulkan/vk_semaphore.h"
 
 namespace AmdGpu {
@@ -999,8 +1000,17 @@ public:
     /// The newest pending readback is in the command buffer still being recorded: fences waiting
     /// for it would wait forever if the guest waits for them before submitting more work.
     [[nodiscard]] bool HasUnsubmittedReadback() const;
-    /// Lands finished readbacks now (the GPU thread polls while idle when fences wait on them).
+    void NoteBlockedWatch(VAddr page) { watch_feedback.Blocked(page); }
+    bool TakeWatchFlush(u64 tick) { return watch_feedback.Take(tick); }
+    /// Lands completed readbacks during faults and idle fence polls.
     void PollReadbacksNow();
+    void PollPacketReadbacks() {
+        if (pending_readbacks.empty()) return;
+        // Give this probe a chance to call RefreshPoll even when there
+        // are no draw calls. Its time limit guarantees continued progress.
+        readback_polls = 15;
+        CompleteReadbacks(false);
+    }
 
 private:
     static size_t LabelSlot(VAddr address) {
@@ -1027,6 +1037,7 @@ private:
     /// protection. New pieces (ring memory reused for other data) are protected, so a CPU read
     /// waits for them instead of seeing unrelated old bytes.
     std::unordered_map<VAddr, std::pair<u64, std::chrono::steady_clock::time_point>> landed_pieces;
+    Detail::WatchFeedback watch_feedback;
     u32 readback_polls = 0;
     // Stage-B draw/dispatch can poll >550k times / 5s; only a new GPU
     // submission tick can turn an enqueued readback into a submitted one.

@@ -6015,6 +6015,8 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
     };
     static thread_local BindCpuStats hot{};
     const bool enabled_bind_profiling = CpuPhaseSamplingEnabled();
+    static const bool writer_stats = VideoCore::WriterStatsEnabled();
+    static const bool readback_stats = VideoCore::ReadbackStatsEnabled();
     const bool sample_bind = enabled_bind_profiling && ((++hot.calls & 8191u) == 0u);
     const bool sample_light = enabled_bind_profiling && ((hot.calls & 8191u) == 4096u);
     const u64 light_start = sample_light ? Detail::ThreadCpuSampleClock::CpuNs() : 0;
@@ -6545,9 +6547,11 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                     Gow3WatchRange::Note("storage", stage.pgm_hash, binding.buffer,
                                          vsharp.base_address, size);
                     const u64 writer_start = sample_bind ? Detail::ThreadCpuSampleClock::CpuNs() : 0;
-                    VideoCore::NoteGpuWriter(vsharp.base_address, size, stage.pgm_hash);
-                    VideoCore::NoteRecentGpuWrite(vsharp.base_address, size,
-                                                  (u64(stage.pgm_hash) << 8) | (binding.buffer & 0xff));
+                    if (writer_stats) {
+                        VideoCore::NoteGpuWriter(vsharp.base_address, size, stage.pgm_hash);
+                        VideoCore::NoteRecentGpuWrite(vsharp.base_address, size,
+                                                      (u64(stage.pgm_hash) << 8) | (binding.buffer & 0xff));
+                    }
                     if (sample_bind) hot.writer_ns += Detail::ThreadCpuSampleClock::CpuNs() - writer_start;
                     if (VideoCore::BufferCache::ShareUnfinishedWrites() &&
                         (TlouResultShader(stage.pgm_hash) || physics_shape_fallback || automatic_result)) {
@@ -6646,8 +6650,10 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                         stage.pgm_hash != readback_skip) {
                         if (size <= 4096) {
                             small_gpu_writes.emplace_back(vsharp.base_address, size);
-                            VideoCore::NoteReadbackKind(vsharp.base_address, size,
-                                                        VideoCore::ReadbackSmallWrite);
+                            if (readback_stats) {
+                                VideoCore::NoteReadbackKind(vsharp.base_address, size,
+                                                            VideoCore::ReadbackSmallWrite);
+                            }
                         } else if (buffer_cache.IsCpuWriteHot(vsharp.base_address, size)) {
                             // Only the hot 1 MiB windows of a large write.
                             const VAddr end = vsharp.base_address + size;
@@ -6657,8 +6663,10 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                                     const VAddr lo = std::max(window, VAddr(vsharp.base_address));
                                     const VAddr hi = std::min<VAddr>(window + VAddr{1_MB}, end);
                                     small_gpu_writes.emplace_back(lo, hi - lo);
-                                    VideoCore::NoteReadbackKind(lo, hi - lo,
-                                                                VideoCore::ReadbackHotWindow);
+                                    if (readback_stats) {
+                                        VideoCore::NoteReadbackKind(lo, hi - lo,
+                                                                    VideoCore::ReadbackHotWindow);
+                                    }
                                 }
                             }
                         }

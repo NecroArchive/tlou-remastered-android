@@ -107,9 +107,8 @@ void TextureCache::RetireReadbacks() {
     has_pending_readbacks.store(pending_readbacks.Bytes() != 0, std::memory_order_release);
 }
 
-bool TextureCache::ResolveReadbacks(VAddr address, u64 size, bool assume_locks,
-                                    ReadbackSource source) {
-    if (!deferred_readbacks || !has_pending_readbacks.load(std::memory_order_acquire)) return false;
+bool TextureCache::ResolvePendingReadbacks(VAddr address, u64 size, bool assume_locks,
+                                           ReadbackSource source) {
     {
         std::scoped_lock lock{readback_mutex};
         // Stale mode, byte rule: God of War III writes every frame to the page that holds a
@@ -635,14 +634,7 @@ size_t TextureCache::DebugInvalidateAll() {
     return count;
 }
 
-void TextureCache::InvalidateMemoryFromGPU(VAddr address, size_t max_size) {
-    // Partial buffer writes still need the image's untouched bytes in guest memory.
-    ResolveReadbacks(address, max_size, true, ReadbackSource::GpuPartialWrite);
-    // Resolve the entire write first. Only images starting at the first byte
-    // can be dirtied below, so the rest of the page walk is redundant.
-    const auto key = BaseHash(address);
-    if (!max_size || !(registered_bases[key >> 6].load(std::memory_order_acquire) &
-                       (u64{1} << (key & 63)))) return;
+void TextureCache::InvalidateRegisteredBase(VAddr address) {
     std::scoped_lock lock{mutex};
     ForEachImageInRegion(address, 1, [&](ImageId image_id, Image& image) {
         // Only consider images that match base address.

@@ -4,6 +4,7 @@
 #pragma once
 
 #include "common/types.h"
+#include "gow3_toggles.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/renderer_vulkan/vk_barrier_tracker.h"
 #include "video_core/renderer_vulkan/vk_staging_buffer_pool.h"
@@ -101,7 +102,14 @@ public:
                       vk::PipelineStageFlags2 src_stage, vk::AccessFlags2 src_access);
 
     bool IsBufferAccessed(const VideoCore::Buffer* handle, u64 offset, u64 size,
-                          bool check_read_access = false);
+                          bool check_read_access = false) {
+        const AddressRange range = {
+            .resource = reinterpret_cast<u64>(handle),
+            .range_start = offset,
+            .range_end = offset + size - 1,
+        };
+        return barrier_tracker.HasHazard(range, check_read_access);
+    }
 
     void FlushBarriers();
     /// gow3: ranges the barrier tracker holds since the last barrier.
@@ -147,5 +155,61 @@ private:
     std::array<AccessMemo, 512> access_memo{};
     u32 access_epoch = 1;
 };
+
+inline void Runtime::AccessBuffer(const VideoCore::Buffer* handle, u64 offset, u64 size,
+                           vk::PipelineStageFlags2 src_stage, vk::AccessFlags2 src_access) {
+    AddressRange range = {
+        .resource = reinterpret_cast<u64>(handle),
+        .range_start = offset,
+        .range_end = offset + size - 1,
+    };
+
+    constexpr static vk::AccessFlags2 READ_MASK =
+        vk::AccessFlagBits2::eIndexRead | vk::AccessFlagBits2::eVertexAttributeRead |
+        vk::AccessFlagBits2::eUniformRead | vk::AccessFlagBits2::eShaderRead |
+        vk::AccessFlagBits2::eColorAttachmentRead |
+        vk::AccessFlagBits2::eDepthStencilAttachmentRead | vk::AccessFlagBits2::eTransferRead |
+        vk::AccessFlagBits2::eMemoryRead;
+
+    constexpr static vk::AccessFlags2 WRITE_MASK =
+        vk::AccessFlagBits2::eShaderWrite | vk::AccessFlagBits2::eColorAttachmentWrite |
+        vk::AccessFlagBits2::eDepthStencilAttachmentWrite | vk::AccessFlagBits2::eTransferWrite |
+        vk::AccessFlagBits2::eMemoryWrite | vk::AccessFlagBits2::eTransformFeedbackWriteEXT;
+
+    // gow3: reads are tracked at 4 KiB granularity. Constant data comes from ring allocations
+    // at a new offset every draw; rounded, they land in ranges already present and the
+    // insert returns early instead of growing the tree until the next barrier flush.
+    // Wider read ranges only add barriers, never drop one.
+    if (!(src_access & WRITE_MASK) && !Gow3Toggle::Disabled(Gow3Toggle::CoarseReadTracking)) {
+        range.range_start &= ~u64{0xFFF};
+        range.range_end |= 0xFFF;
+    }
+    const auto insert = [&](Access access) {
+        if (Gow3Toggle::Disabled(Gow3Toggle::AccessMemo)) {
+            barrier_tracker.InsertRange(range, access);
+            return;
+        }
+        u64 hash = range.resource ^ range.range_start * 0x9E3779B97F4A7C15ull ^
+                   range.range_end << 13 ^ u64(access) << 61;
+        hash = (hash ^ hash >> 31) * 0xFF51AFD7ED558CCDull;
+        auto& memo = access_memo[(hash ^ hash >> 29) % access_memo.size()];
+        if (memo.epoch == access_epoch && memo.resource == range.resource &&
+            memo.start == range.range_start && memo.end == range.range_end &&
+            memo.access == u32(access)) {
+            return;
+        }
+        barrier_tracker.InsertRange(range, access);
+        memo = {range.resource, range.range_start, range.range_end, access_epoch, u32(access)};
+    };
+    if (src_access & WRITE_MASK) {
+        insert(Access::Write);
+    }
+    if (src_access & READ_MASK) {
+        insert(Access::Read);
+    }
+
+    memory_barrier.srcStageMask |= src_stage;
+    memory_barrier.srcAccessMask |= src_access & WRITE_MASK;
+}
 
 } // namespace Vulkan

@@ -235,7 +235,9 @@ if(ANDROID)
     # by gow3-probe and libgow3cpu.so. Android's NDK applies --no-undefined
     # by default; defer these symbols until the final executable's -rdynamic
     # and audit checks, instead of shipping empty stubs that would break boot.
-    target_link_options(gow3gpu PRIVATE -Wl,--unresolved-symbols=ignore-all)
+    # Bind intra-renderer calls directly. Keep data, runtime imports and
+    # the externally exported entry points dynamically visible.
+    target_link_options(gow3gpu PRIVATE -Wl,--unresolved-symbols=ignore-all -Wl,-Bsymbolic-functions)
     target_link_options(gow3gpu PRIVATE -Wl,--exclude-libs,libavcodec.a:libavformat.a:libavutil.a:libswscale.a:libswresample.a)
 endif()
 if (WIN32)

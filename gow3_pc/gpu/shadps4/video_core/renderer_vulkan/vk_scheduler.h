@@ -720,8 +720,7 @@ public:
     void Execute(vk::CommandBuffer cmdbuf) {
         for (CommandBase* command = first; command;) {
             CommandBase* const next = command->next;
-            command->Execute(cmdbuf);
-            command->~CommandBase();
+            command->run(command, cmdbuf);
             command = next;
         }
         first = last = nullptr;
@@ -730,6 +729,7 @@ public:
         last_inline_batch = nullptr;
 #endif
         used = 0;
+        omitted_descriptor_bytes = 0;
         host_copy_items = 0;
         host_copy_groups = 0;
     }
@@ -739,6 +739,16 @@ public:
 
     [[nodiscard]] bool Empty() const noexcept {
         return first == nullptr;
+    }
+
+    // Mixed templates omit the write array but still require driver work.
+    // Count it only for handoff decisions, never for storage or alignment.
+    void NotePackedWrites(size_t count) noexcept {
+        omitted_descriptor_bytes += count * sizeof(vk::WriteDescriptorSet);
+    }
+
+    [[nodiscard]] size_t PublicationSize() const noexcept {
+        return used + omitted_descriptor_bytes;
     }
 
     [[nodiscard]] size_t Size() const noexcept {
@@ -757,15 +767,26 @@ private:
     }
 
     struct CommandBase {
-        virtual ~CommandBase() = default;
-        virtual void Execute(vk::CommandBuffer cmdbuf) = 0;
+        // One indirect call runs the concrete command and ends its lifetime.
+        // Read next before invoking this function, including for owning closures.
+        using Run = void (*)(CommandBase*, vk::CommandBuffer);
+        explicit CommandBase(Run fn) : run(fn) {}
+        template <typename Command>
+        static void Invoke(CommandBase* base, vk::CommandBuffer cmdbuf) {
+            auto* command = static_cast<Command*>(base);
+            command->Execute(cmdbuf);
+            command->~Command();
+        }
+        Run run;
         CommandBase* next{};
     };
     template <typename Func>
     struct TypedCommand final : CommandBase {
-        explicit TypedCommand(Func&& func_) : func{std::move(func_)} {}
-        explicit TypedCommand(const Func& func_) : func{func_} {}
-        void Execute(vk::CommandBuffer cmdbuf) override {
+        explicit TypedCommand(Func&& func_)
+            : CommandBase(&Invoke<TypedCommand>), func{std::move(func_)} {}
+        explicit TypedCommand(const Func& func_)
+            : CommandBase(&Invoke<TypedCommand>), func{func_} {}
+        void Execute(vk::CommandBuffer cmdbuf) {
             func(cmdbuf);
         }
         Func func;
@@ -774,16 +795,17 @@ private:
     struct HostCopyBatchCommand final : CommandBase {
         explicit HostCopyBatchCommand(std::atomic<u64>& done, Gow3Copy::Item* first,
                                       u64 sequence)
-            : batch{done, first, sequence} {}
-        void Execute(vk::CommandBuffer) override { batch.Execute(); }
+            : CommandBase(&Invoke<HostCopyBatchCommand>), batch{done, first, sequence} {}
+        void Execute(vk::CommandBuffer) { batch.Execute(); }
         Detail::HostCopyBatch batch;
     };
 
 #ifdef __ANDROID__
     struct InlineWordsCommand final : CommandBase {
         InlineWordsCommand(vk::Buffer buffer_, u64 offset_, const u32* words_, size_t count_)
-            : buffer(buffer_), offset(offset_), words(words_), count(count_) {}
-        void Execute(vk::CommandBuffer cmdbuf) override {
+            : CommandBase(&Invoke<InlineWordsCommand>), buffer(buffer_), offset(offset_),
+              words(words_), count(count_) {}
+        void Execute(vk::CommandBuffer cmdbuf) {
             cmdbuf.updateBuffer(buffer, offset, count * sizeof(u32), words);
         }
         vk::Buffer buffer;
@@ -795,6 +817,7 @@ private:
 #endif
     alignas(64) std::byte storage[Capacity];
     size_t used = 0;
+    size_t omitted_descriptor_bytes = 0;
     CommandBase* first{};
     CommandBase* last{};
     HostCopyBatchCommand* last_host_batch{};
@@ -1007,6 +1030,7 @@ public:
         auto* data = static_cast<std::byte*>(record_chunk->Allocate(bytes, alignof(B)));
         ASSERT(data);
         copy(data);
+        record_chunk->NotePackedWrites(buffers.size() + images.size());
         Record([data, emit](vk::CommandBuffer cmd) { emit(cmd, static_cast<const void*>(data)); });
     }
 

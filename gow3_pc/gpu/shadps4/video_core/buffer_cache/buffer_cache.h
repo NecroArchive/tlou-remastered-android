@@ -85,6 +85,7 @@ using SnapshotBytes = std::vector<u8, UninitAllocator<u8>>;
 
 /// gow3 diagnostics (GOW3_FAULT_STATS=1 GOW3_READ_SOURCES=1): records which shader wrote GPU data into each 1 MiB
 /// window, listed with the windows the CPU reads GPU data from.
+bool WriterStatsEnabled();
 void NoteGpuWriter(VAddr address, u64 size, u64 shader_hash);
 /// gow3 diagnostics (GOW3_FAULT_STATS=1): a GPU write, for naming the writer of the GPU bytes a
 /// CPU write waits beside. `writer`: (shader hash << 8) | binding slot, or one of these.
@@ -902,12 +903,21 @@ private:
     /// results, shared pages) that pass, run for every written binding, was ~4% of the draw
     /// recording thread.
     std::map<u64, u32> pending_readback_windows;
+    // Same owner as pending_readback_windows. A bit is set iff the map
+    // has at least one reader for the corresponding 1 MiB window.
+    static constexpr u64 IndexedWindows = 1ull << 20;
+    std::vector<u64> active_readbacks = std::vector<u64>(IndexedWindows / 64);
     void IndexReadbackWindows(const PendingReadback& readback, bool add);
     [[nodiscard]] bool TouchesPendingReadback(VAddr address, u64 size) const {
         if (pending_readback_windows.empty() || size == 0) {
             return false;
         }
-        const auto it = pending_readback_windows.lower_bound(address >> 20);
+        const u64 first = address >> 20;
+        const u64 last = (address + size - 1) >> 20;
+        if (first == last && first < IndexedWindows) {
+            return (active_readbacks[first >> 6] >> (first & 63)) & 1u;
+        }
+        const auto it = pending_readback_windows.lower_bound(first);
         return it != pending_readback_windows.end() && it->first <= ((address + size - 1) >> 20);
     }
     /// gow3 20 Oct 2026 (GOW3_READBACK_POOL): snapshot buffers of landed readbacks, reused by

@@ -125,7 +125,14 @@ public:
     size_t DebugInvalidateAll();
 
     /// Marks an image as dirty if it exists at the provided address.
-    void InvalidateMemoryFromGPU(VAddr address, size_t max_size);
+    void InvalidateMemoryFromGPU(VAddr address, size_t max_size) {
+        ResolveReadbacks(address, max_size, true, ReadbackSource::GpuPartialWrite);
+        const auto key = BaseHash(address);
+        if (max_size && (registered_bases[key >> 6].load(std::memory_order_acquire) &
+                         (u64{1} << (key & 63)))) {
+            InvalidateRegisteredBase(address);
+        }
+    }
 
     /// Evicts any images that overlap the unmapped range.
     void UnmapMemory(VAddr cpu_addr, size_t size);
@@ -142,7 +149,10 @@ public:
     /// rasterizer reads them back with the next end-of-pipe fence.
     std::vector<std::pair<VAddr, u64>> TakeTinyReadbacks();
     bool ResolveReadbacks(VAddr address, u64 size, bool assume_locks = true,
-                          ReadbackSource source = ReadbackSource::Unknown);
+                          ReadbackSource source = ReadbackSource::Unknown) {
+        if (!deferred_readbacks || !has_pending_readbacks.load(std::memory_order_acquire)) return false;
+        return ResolvePendingReadbacks(address, size, assume_locks, source);
+    }
     void CancelReadbacks(VAddr address, u64 size);
 
     /// Retrieves the image handle of the image with the provided attributes.
@@ -611,6 +621,8 @@ private:
     void RetireReadbacks();
     // Monotonic, including retired images. A collision merely falls back to
     // the locked lookup. Only valid for queries requiring exact base equality.
+    void InvalidateRegisteredBase(VAddr address);
+    bool ResolvePendingReadbacks(VAddr address, u64 size, bool assume_locks, ReadbackSource source);
     static constexpr u32 BaseHash(VAddr address) {
         return u32((address * 0x9e3779b97f4a7c15ULL) >> 48);
     }

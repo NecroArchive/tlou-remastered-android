@@ -256,6 +256,10 @@ static bool RecentWritesEnabled() {
     return on;
 }
 
+bool WriterStatsEnabled() {
+    return RecentWritesEnabled() || FaultStatsEnabled();
+}
+
 void NoteRecentGpuWrite(VAddr address, u64 size, u64 writer) {
     if (!RecentWritesEnabled() || size == 0) {
         return;
@@ -3457,9 +3461,14 @@ void BufferCache::IndexReadbackWindows(const PendingReadback& readback, bool add
     windows.erase(first, last);
     for (const u64 window : windows) {
         if (add) {
-            ++pending_readback_windows[window];
+            if (++pending_readback_windows[window] == 1 && window < IndexedWindows) {
+                active_readbacks[window >> 6] |= 1ull << (window & 63);
+            }
         } else if (const auto it = pending_readback_windows.find(window);
                    it != pending_readback_windows.end() && --it->second == 0) {
+            if (window < IndexedWindows) {
+                active_readbacks[window >> 6] &= ~(1ull << (window & 63));
+            }
             pending_readback_windows.erase(it);
         }
     }

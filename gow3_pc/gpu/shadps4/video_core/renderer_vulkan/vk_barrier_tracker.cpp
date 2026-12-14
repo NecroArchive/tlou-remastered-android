@@ -25,12 +25,6 @@ bool BarrierTracker::FindRange(const AddressRange& range, Access access_type) co
     return node_index;
 }
 
-bool BarrierTracker::HasHazard(const AddressRange& range, bool writing) const {
-    const u32 read_root = ComputeRootIndex(range, Access::Read);
-    return FindNode(range, read_root + HashTableSize) ||
-           (writing && FindNode(range, read_root));
-}
-
 void BarrierTracker::InsertRange(const AddressRange& range, Access access_type) {
     u32 root_index = ComputeRootIndex(range, access_type);
     // gow3 17 Oct 2026: a range starting at most merge_gap bytes after an existing one extends it
@@ -103,66 +97,33 @@ void BarrierTracker::InsertRange(const AddressRange& range, Access access_type) 
 
 void BarrierTracker::Clear() {
     root_mask_valid = 0;
-    while (root_mask_subtree) {
-        // Free subtrees if any, but keep the root node intact
-        const u32 root_index = std::countr_zero(root_mask_subtree) + 1;
-        auto& root = nodes[root_index];
-        if (root.header) {
-            FreeNode(root.Child(0));
-            FreeNode(root.Child(1));
-            root.header = 0;
-        }
-        root_mask_subtree &= root_mask_subtree - 1;
-    }
+    // No node is reachable with a cleared validity mask. InsertNode
+    // initializes a reused root before exposing its first child.
+    next_node = 1 + 2 * HashTableSize;
+    free.clear();
 }
 
 u32 BarrierTracker::AllocateNode() {
     if (!free.empty()) {
-        const u32 node_index = free.back();
+        const u32 index = free.back();
         free.pop_back();
-
-        // Free any subtree that the node might still have
-        auto& node = nodes[node_index];
-        FreeNode(node.Child(0));
-        FreeNode(node.Child(1));
-
-        node.header = 0;
-        return node_index;
-    } else {
-        // Allocate entirely new node in the array
-        const u32 node_index = nodes.size();
-        nodes.emplace_back();
-        return node_index;
+        // RemoveNode detached this leaf and zeroed its header.
+        return index;
     }
+    const u32 index = next_node;
+    if (index == nodes.size()) {
+        nodes.emplace_back();
+    } else {
+        nodes[index].header = 0;
+    }
+    ++next_node;
+    return index;
 }
 
 void BarrierTracker::FreeNode(u32 node) {
     if (node) {
         free.push_back(node);
     }
-}
-
-u32 BarrierTracker::FindNode(const AddressRange& range, u32 root_index) const {
-    // Check if the given root is valid at all
-    const u64 root_bit = 1ULL << (root_index - 1);
-    if (!(root_mask_valid & root_bit)) {
-        return false;
-    }
-
-    // Traverse search tree normally
-    u32 node_index = root_index;
-    while (node_index) {
-        auto& node = nodes[node_index];
-        const auto& current = node.address_range;
-        if (current.resource != range.resource) [[unlikely]] {
-            node_index = node.Child(current.resource < range.resource);
-            continue;
-        }
-        const bool right = current.range_end < range.range_start;
-        if (!right && current.range_start <= range.range_end) return node_index;
-        node_index = node.Child(right);
-    }
-    return 0;
 }
 
 u32 BarrierTracker::InsertNode(const AddressRange& range, u32 root_index, u64 gap) {
@@ -176,6 +137,19 @@ u32 BarrierTracker::InsertNode(const AddressRange& range, u32 root_index, u64 ga
         node.header = 0;
         node.address_range = range;
         return 0;
+    }
+
+    // A one-node tree cannot have a competing predecessor. Apply the
+    // same asymmetric gap rule as the general insertion below.
+    auto& root = nodes[root_index];
+    if (!root.header && root.address_range.resource == range.resource) {
+        auto& current = root.address_range;
+        if (range.range_end >= current.range_start &&
+            (range.range_start <= current.range_end || range.range_start - current.range_end <= gap)) {
+            current.range_start = std::min(current.range_start, range.range_start);
+            current.range_end = std::max(current.range_end, range.range_end);
+            return 0;
+        }
     }
 
     // Traverse tree and abort if we find any range overlapping the one we're trying to insert.
@@ -227,7 +201,6 @@ u32 BarrierTracker::InsertNode(const AddressRange& range, u32 root_index, u64 ga
         RebalancePostInsert(node_index, root_index);
     }
 
-    root_mask_subtree |= root_bit;
     return 0;
 }
 
@@ -301,7 +274,6 @@ void BarrierTracker::RemoveNode(u32 node_index, u32 root_index) {
     } else {
         // Removing root with no children, mark tree as invalid
         const u64 root_bit = 1ULL << (root_index - 1u);
-        root_mask_subtree &= ~root_bit;
         root_mask_valid &= ~root_bit;
     }
 }

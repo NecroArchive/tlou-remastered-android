@@ -116,7 +116,7 @@ public:
 
     /// gow3: ranges held (nodes in use).
     size_t Size() const {
-        return nodes.size() - free.size();
+        return next_node - free.size();
     }
 
 private:
@@ -137,9 +137,40 @@ private:
 
 private:
     u64 root_mask_valid{};
-    u64 root_mask_subtree{};
+    // Nodes below this cursor belong to the current barrier interval.
+    // Indices 1..64 are permanent roots, index zero is the sentinel.
+    u32 next_node{1};
     std::vector<BarrierTreeNode> nodes;
     std::vector<u32> free;
 };
+
+inline bool BarrierTracker::HasHazard(const AddressRange& range, bool writing) const {
+    const u32 read_root = ComputeRootIndex(range, Access::Read);
+    return FindNode(range, read_root + HashTableSize) ||
+           (writing && FindNode(range, read_root));
+}
+
+inline u32 BarrierTracker::FindNode(const AddressRange& range, u32 root_index) const {
+    // Check if the given root is valid at all
+    const u64 root_bit = 1ULL << (root_index - 1);
+    if (!(root_mask_valid & root_bit)) {
+        return false;
+    }
+
+    // Traverse search tree normally
+    u32 node_index = root_index;
+    while (node_index) {
+        auto& node = nodes[node_index];
+        const auto& current = node.address_range;
+        if (current.resource != range.resource) [[unlikely]] {
+            node_index = node.Child(current.resource < range.resource);
+            continue;
+        }
+        const bool right = current.range_end < range.range_start;
+        if (!right && current.range_start <= range.range_end) return node_index;
+        node_index = node.Child(right);
+    }
+    return 0;
+}
 
 } // namespace Vulkan

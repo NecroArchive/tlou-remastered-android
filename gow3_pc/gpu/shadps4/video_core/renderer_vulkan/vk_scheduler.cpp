@@ -431,12 +431,12 @@ void Scheduler::KickRecording(bool force) {
     // Callers kick where nobody holds the raw command buffer: deferral resumes.
     direct_mode = false;
     // Batches of tens of KiB keep the queue handoff cheap relative to the work it carries.
-    if (!force && full_chunks.empty() && record_chunk->Size() < 32 * 1024) {
+    if (!force && full_chunks.empty() && record_chunk->PublicationSize() < 32 * 1024) {
 #ifdef __ANDROID__
         // Publish an outstanding copy at a safe draw boundary before the
         // guest fence. Do not create extra chunks if the recorder is busy.
         static const bool early_copy = tlou_aot_cortex_render_enabled();
-        if (record_chunk->Size() < 8 * 1024 ||
+        if (record_chunk->PublicationSize() < 8 * 1024 ||
             host_copies_done.load(std::memory_order_acquire) >= host_copies_issued ||
             recorder_outstanding.load(std::memory_order_acquire) ||
             !early_copy)
@@ -1069,10 +1069,8 @@ void Scheduler::PriorityPendingOpsThread(std::stop_token stoken) {
         PendingOp op;
         {
             std::unique_lock lk(priority_pending_ops_mutex);
-            if (priority_pending_ops.empty()) {
-                priority_pending_ops_cv.wait(lk, stoken,
-                                             [this] { return !priority_pending_ops.empty(); });
-            }
+            priority_pending_ops_cv.wait(lk, stoken,
+                                         [this] { return !priority_pending_ops.empty(); });
             if (stoken.stop_requested()) {
                 break;
             }

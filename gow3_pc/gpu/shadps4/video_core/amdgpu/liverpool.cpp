@@ -440,12 +440,10 @@ void Liverpool::ProcessLoop(std::stop_token stoken) {
                     rasterizer->Flush();
                 }
                 rasterizer->GetBufferCache().PollReadbacksNow();
-                bool newly_armed = false;
                 if (wake) {
                     auto& scheduler = rasterizer->GetRuntime().GetScheduler();
                     const u64 tick = rasterizer->GetBufferCache().OldestPendingReadbackTick();
                     if (tick != 0 && tick != wake_armed_tick && tick < scheduler.CurrentTick()) {
-                        newly_armed = true;
                         wake_armed_tick = tick;
                         scheduler.DeferPriorityOperationAt(tick, [wake] {
                             std::scoped_lock guard{wake->mutex};
@@ -460,11 +458,7 @@ void Liverpool::ProcessLoop(std::stop_token stoken) {
                 lk.lock();
                 if (rasterizer->GetBufferCache().HasDeferredSignals()) {
                     if (wake) {
-                        // One early retry covers callback scheduling latency.
-                        // Keep the old backoff for long GPU work and never signal
-                        // guest completion without a real readback poll.
-                        const auto delay = std::chrono::microseconds{newly_armed ? 250 : 1000};
-                        const bool notified = submit_cv.wait_for(lk, delay,
+                        const bool notified = submit_cv.wait_for(lk, std::chrono::milliseconds{1},
                                                                 [this, &wake] {
                             return wake->signaled || num_commands || num_submits || submit_done;
                         });

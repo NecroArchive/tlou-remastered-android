@@ -43,7 +43,8 @@ public:
         vk::ImageLayout layout;
         vk::ImageUsageFlags usage;
     };
-    Target Attachment(VideoCore::ImageId, const VideoCore::ImageViewInfo&, bool full_clear=false);
+    Target Attachment(VideoCore::ImageId, const VideoCore::ImageViewInfo&, bool full_clear=false,
+                      bool read_only_depth=false);
     void ReportCopies();
     Target Read(VideoCore::ImageId, const VideoCore::ImageViewInfo&,
                 vk::PipelineStageFlags2 = vk::PipelineStageFlagBits2::eComputeShader,

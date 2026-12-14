@@ -142,7 +142,9 @@ final class PortSettings {
         if(temporal) env.put("GOW3_JITTER_PS","a1f94b7c");
         else env.remove("GOW3_JITTER_PS");
         env.put("GOW3_UPSCALER","off");
+        final boolean captureFsr = "1".equals(env.get("TLOU_FSR_NATIVE_TRACE"));
         env.remove("TLOU_FSR_NATIVE_TRACE");
+        env.remove("GOW3_FSR_SHARPNESS");
         env.remove("TLOU_FSR_BYPASS_BLUR");
         env.remove("GOW3_CAPTURE_PASSES");
         env.put("GOW3_OUTPUT_RES",temporal && "720".equals(output(p))?"1280x720":"1920x1080");
@@ -157,9 +159,14 @@ final class PortSettings {
                 resolution.equals("540")?"960x540":resolution.equals("360")?"640x360":"1920x1080";
             if(temporal) {
                 env.put("GOW3_UPSCALER","fsr3");
-                env.put("TLOU_FSR_NATIVE_TRACE","1");
+                // Avoid dumping shaders and 512-pass graphs during normal gameplay.
+                if(captureFsr) {
+                    env.put("TLOU_FSR_NATIVE_TRACE","1");
+                    env.put("GOW3_CAPTURE_PASSES","512");
+                }
                 env.put("TLOU_FSR_BYPASS_BLUR","1");
-                env.put("GOW3_CAPTURE_PASSES","512");
+                // Use the existing integrated RCAS pass only on reduced raster.
+                if(!renderSize.equals(actualSize)) env.put("GOW3_FSR_SHARPNESS","0.5");
                 env.put("GOW3_RENDER_RES",renderSize);
                 env.put("GOW3_SCENE_SIZE",actualSize);
                 if(!renderSize.equals(actualSize)) env.put("TLOU_HOST_SCENE_MODE","native-hud-fsr");

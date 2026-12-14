@@ -459,7 +459,8 @@ vk::ImageView SceneTargets::View(Entry& e, const VideoCore::Image& original,
     return result;
 }
 SceneTargets::Target SceneTargets::Attachment(VideoCore::ImageId id,
-                                               const VideoCore::ImageViewInfo& info, bool full_clear) {
+                                               const VideoCore::ImageViewInfo& info, bool full_clear,
+                                               bool read_only_depth) {
     auto& original = *lookup(id, 0);
     auto& e = Get(id, info.range.base.level,full_clear);
     const bool depth = original.info.props.is_depth;
@@ -473,7 +474,9 @@ SceneTargets::Target SceneTargets::Attachment(VideoCore::ImageId id,
             depth ? vk::AccessFlagBits2::eDepthStencilAttachmentRead | vk::AccessFlagBits2::eDepthStencilAttachmentWrite
                   : vk::AccessFlagBits2::eColorAttachmentRead | vk::AccessFlagBits2::eColorAttachmentWrite);
     }
-    e.state.ProxyWrite();
+    // A depth test without clears, depth writes or stencil cannot dirty
+    // a previously resolved surface. Preserve any already pending write.
+    if (!depth || !read_only_depth || full_clear) e.state.ProxyWrite();
     auto attachment_info = info;
     attachment_info.is_storage = true; // include stencil in attachment views
     return {e.image, View(e, original, attachment_info), e.layout, e.image.image_ci.usage};

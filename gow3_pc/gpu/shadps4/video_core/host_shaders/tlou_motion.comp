@@ -116,22 +116,16 @@ void main() {
                             luma(texelFetch(displayFrame,min(p+ivec2(0,1),size-1),0).rgb));
                         float base=patchError(current,center), bestCost=base, second=base;
                         ivec2 bestOffset=ivec2(0);
-                        for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++) {
-                            if(x==0 && y==0) continue;
-                            ivec2 offset=ivec2(x,y)*2;
-                            float e=patchError(current,center+offset)+0.006;
-                            if(e<bestCost){second=bestCost;bestCost=e;bestOffset=offset;}
-                            else second=min(second,e);
-                        }
-                        // The coarse search sees only even displacements. Include
-                        // adjacent odd pixels before deciding that history is usable.
-                        ivec2 coarse=bestOffset;
-                        for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++) {
-                            if(x==0 && y==0) continue;
-                            ivec2 offset=coarse+ivec2(x,y);
-                            float e=patchError(current,center+offset)+0.006;
-                            if(e<bestCost){second=bestCost;bestCost=e;bestOffset=offset;}
-                            else second=min(second,e);
+                        // Search both distances around the projected pixel. An
+                        // unrelated coarse match must not hide one-pixel motion.
+                        for(int radius=1;radius<=2;radius++) {
+                            for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++) {
+                                if(x==0 && y==0) continue;
+                                ivec2 offset=ivec2(x,y)*radius;
+                                float e=patchError(current,center+offset)+0.006;
+                                if(e<bestCost){second=bestCost;bestCost=e;bestOffset=offset;}
+                                else second=min(second,e);
+                            }
                         }
                         if(base-bestCost>0.025 && second-bestCost>0.008 && bestCost<base*0.7) {
                             motionPx=vec2(center+bestOffset-p)-jitterDelta;

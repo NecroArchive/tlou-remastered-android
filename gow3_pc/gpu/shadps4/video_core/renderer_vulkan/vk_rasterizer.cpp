@@ -7795,7 +7795,9 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
             const bool full_clear=attachment.has_depth && attachment.depth_clear &&
                 (!has_stencil || (attachment.has_stencil && attachment.stencil_clear));
             const auto target = scene_targets->Attachment(image_id, desc.view_info,
-                upscaler->HostSceneFsr() && full_clear);
+                upscaler->HostSceneFsr() && full_clear,
+                upscaler->HostSceneFsr() && !is_depth_clear && !is_stencil_clear &&
+                    !regs.depth_control.depth_write_enable && !regs.depth_control.stencil_enable);
             attachment.image_view = target.view;
             attachment.image_layout = target.layout;
         }

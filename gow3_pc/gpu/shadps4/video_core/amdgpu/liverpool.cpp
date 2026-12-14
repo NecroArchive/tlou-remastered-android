@@ -40,6 +40,7 @@
 #include "gow3_write_log.h"
 #include "video_core/amdgpu/pm4_cmds.h"
 #include "video_core/amdgpu/pm4_packet_checksum.h"
+#include "video_core/amdgpu/tlou_41_register_copy.h"
 #include "video_core/renderdoc.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "video_core/renderer_vulkan/tlou_compute_drain_policy.h"
@@ -238,7 +239,7 @@ void Liverpool::ScanPackets(u32 queue, std::span<const u32> words, int depth) {
     }
 }
 
-void Liverpool::ProcessCommands() {
+inline void Liverpool::ProcessCommands() {
     // gow3: fences deferred until their ray-cast readbacks land are written as soon as those land
     // (checked every 64 packets: the semaphore query is a kernel call), not only per submission.
     if (rasterizer) {
@@ -246,7 +247,7 @@ void Liverpool::ProcessCommands() {
         auto& cache = rasterizer->GetBufferCache();
         // With multithreaded rendering only while the draw recording thread is idle: it owns the
         // readbacks while it runs (and lands them itself, per draw).
-        if (cache.HasDeferredSignals() && (++packets & 63) == 0 && rasterizer->DrawPipeIdle()) {
+        if ((++packets & 63) == 0 && cache.HasDeferredSignals() && rasterizer->DrawPipeIdle()) {
 #ifdef __ANDROID__
             // This is only the recurring 64-packet probe. Consume completed
             // work immediately but share the timeline poll budget across
@@ -257,6 +258,12 @@ void Liverpool::ProcessCommands() {
 #endif
         }
     }
+    if (num_commands.load(std::memory_order_acquire)) [[unlikely]] {
+        RunQueuedCommands();
+    }
+}
+
+void Liverpool::RunQueuedCommands() {
     // Process incoming commands with high priority
     while (num_commands) {
         Common::UniqueFunction<void> callback{};
@@ -934,7 +941,7 @@ static void SubmitDeferredReadbacks(Vulkan::Rasterizer& rasterizer, bool compute
     if (batch) {
         struct State {
             AmdGpu::Detail::EopBatchPolicy policy;
-            u64 eop{}, releases{}, flushes{}, grouped{}, count_flushes{}, age_flushes{}, watched{};
+            u64 eop{}, releases{}, flushes{}, grouped{}, count_flushes{}, age_flushes{};
             std::chrono::steady_clock::time_point report{};
         };
         static thread_local State state;
@@ -945,23 +952,20 @@ static void SubmitDeferredReadbacks(Vulkan::Rasterizer& rasterizer, bool compute
         if(compute)++state.releases;else ++state.eop;
         const auto limit=state.policy.ObserveLimit(tick,now_ns);
         using Limit=AmdGpu::Detail::EopBatchPolicy::Limit;
-        const bool expedite = limit == Limit::None &&
-                              rasterizer.GetBufferCache().TakeWatchFlush(tick);
-        if(limit!=Limit::None || expedite) {
+        if(limit!=Limit::None) {
             ++state.flushes;
-            if (expedite) ++state.watched;
-            else if(limit==Limit::Count)++state.count_flushes;else ++state.age_flushes;
+            if(limit==Limit::Count)++state.count_flushes;else ++state.age_flushes;
             rasterizer.Flush();
         } else {
             ++state.grouped;
         }
         if(state.report.time_since_epoch().count()==0)state.report=now;
         if(now-state.report>=std::chrono::seconds(5)) {
-            std::printf("TLOU EOP batching (5 s): graphics=%llu compute=%llu deferred-immediate-flush=%llu cap-flush=%llu count=%llu age=%llu watched=%llu\n",
+            std::printf("TLOU EOP batching (5 s): graphics=%llu compute=%llu deferred-immediate-flush=%llu cap-flush=%llu count=%llu age=%llu\n",
                 (unsigned long long)state.eop,(unsigned long long)state.releases,
                 (unsigned long long)state.grouped,(unsigned long long)state.flushes,
-                (unsigned long long)state.count_flushes,(unsigned long long)state.age_flushes,(unsigned long long)state.watched);
-            state.eop=state.releases=state.grouped=state.flushes=state.count_flushes=state.age_flushes=state.watched=0;
+                (unsigned long long)state.count_flushes,(unsigned long long)state.age_flushes);
+            state.eop=state.releases=state.grouped=state.flushes=state.count_flushes=state.age_flushes=0;
             state.report=now;
         }
         return;
@@ -1663,7 +1667,7 @@ u64 Liverpool::HashRegisterPacket(u64 checksum, const u32* words, u32 count) {
 }
 
 void Liverpool::ApplyGraphicsRegisterPacket(Regs& regs, const PM4Header* header, u64& checksum,
-                                             RegDirty* dirty) {
+                                             RegDirty* dirty, bool track_checksum) {
     const u32 count = header->type3.NumWords();
     const auto* payload = reinterpret_cast<const u32*>(header + 2);
     const auto mark = [&](u32 word, u32 words) {
@@ -1780,7 +1784,9 @@ void Liverpool::ApplyGraphicsRegisterPacket(Regs& regs, const PM4Header* header,
     default:
         return;
     }
-    checksum = HashRegisterPacket(checksum, reinterpret_cast<const u32*>(header), count + 1);
+    if (track_checksum) {
+        checksum = HashRegisterPacket(checksum, reinterpret_cast<const u32*>(header), count + 1);
+    }
 }
 
 // gow3: GOW3_DCB_STATS=1 — structure of graphics command buffers (read-only scan, printed every
@@ -1931,9 +1937,13 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
             std::this_thread::sleep_for(std::chrono::nanoseconds{std::min<s64>(until - now, 200000)});
         }
     }
+    // Worker count and pipe lifetime are fixed at renderer construction.
+    // Nested IBs must still contribute to enabled workers' running identity.
+    const bool track_checksum = rasterizer && rasterizer->GetDrawPreparation().Enabled();
+    auto* dirty_blocks = rasterizer && rasterizer->HasDrawPipe() ? &pipe_dirty : nullptr;
     // Top-level buffers enqueued for the draw preparation workers (nested IBs are not).
     Vulkan::DrawPreparation* draw_prep =
-        seq != NoSeq && rasterizer ? &rasterizer->GetDrawPreparation() : nullptr;
+        seq != NoSeq && track_checksum ? &rasterizer->GetDrawPreparation() : nullptr;
     if (draw_prep) {
         draw_prep->BeginSubmission(seq, regs, gfx_reg_checksum);
     }
@@ -2058,7 +2068,41 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
             const u32 count = header->type3.NumWords();
             const PM4ItOpcode opcode = header->type3.opcode;
             g_gfx_opcode.store(static_cast<u32>(opcode), std::memory_order_relaxed);
-            ApplyGraphicsRegisterPacket(regs, header, gfx_reg_checksum, &pipe_dirty);
+#ifdef __ANDROID__
+            // Report the actual graphics packet mix alongside the shader counters.
+            // Single command-thread writer, no per-packet clock.
+            static u32 packets = 0, sets = 0, draws = 0;
+            sets += opcode == PM4ItOpcode::SetShReg || opcode == PM4ItOpcode::SetConfigReg ||
+                    opcode == PM4ItOpcode::SetUconfigReg || opcode == PM4ItOpcode::SetContextReg;
+            draws += opcode == PM4ItOpcode::DrawIndex2 || opcode == PM4ItOpcode::DrawIndexAuto ||
+                     opcode == PM4ItOpcode::DrawIndexOffset2;
+            if (++packets == (1u << 22)) {
+                std::printf("TLOU graphics PM4: packets=%u sets=%u direct-draws=%u\n",
+                            packets, sets, draws);
+                packets = sets = draws = 0;
+            }
+#endif
+            // These three pipelined opcodes only copy registers. Bypass the
+            // second dispatch when no worker consumes checksums or dirty bits.
+            // Context writes still need extent hints and CS writes belong to
+            // the queue, so both go through the normal decoder.
+            if (!track_checksum && !dirty_blocks &&
+                (opcode == PM4ItOpcode::SetShReg || opcode == PM4ItOpcode::SetConfigReg ||
+                 opcode == PM4ItOpcode::SetUconfigReg) && count >= 2 && count < dcb.size()) {
+                const u32 offset = reinterpret_cast<const PM4CmdSetData*>(header)->reg_offset.Value();
+                const u32 base = opcode == PM4ItOpcode::SetShReg ? Regs::ShRegWordOffset :
+                    (opcode == PM4ItOpcode::SetConfigReg ? Regs::ConfigRegWordOffset :
+                                                           Regs::UconfigRegWordOffset);
+                if ((opcode != PM4ItOpcode::SetShReg || offset < 0x200 ||
+                     offset > 0x200 + sizeof(ComputeProgram) / 4) &&
+                    base + offset <= Regs::NumRegs - (count - 1)) {
+                    auto* dst = &regs.reg_array[base + offset];
+                    Detail::CopyRegisterWords(dst, dcb.data() + 2, count - 1);
+                    dcb = NextPacket(dcb, count + 1);
+                    continue;
+                }
+            }
+            ApplyGraphicsRegisterPacket(regs, header, gfx_reg_checksum, dirty_blocks, track_checksum);
             // DmaData to 0x3022C does nothing here (skipped below): no need to wait.
             if (rasterizer && !PipelinedOpcode(opcode) &&
                 !(opcode == PM4ItOpcode::DmaData &&
@@ -2206,7 +2250,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     ASSERT(set_size <= sizeof(ComputeProgram));
                     auto* addr = reinterpret_cast<u32*>(&mapped_queues[GfxQueueId].cs_state) +
                                  (set_data->reg_offset - 0x200);
-                    std::memcpy(addr, header + 2, set_size);
+                    Detail::CopyRegisterWords(addr, reinterpret_cast<const u32*>(header + 2), set_size / 4);
                 } // other SH registers: ApplyGraphicsRegisterPacket
                 break;
             }
@@ -3087,15 +3131,17 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                 ASSERT(set_size <= sizeof(ComputeProgram));
                 auto* addr = reinterpret_cast<u32*>(&mapped_queues[vqid + 1].cs_state) +
                              (set_data->reg_offset - 0x200);
-                std::memcpy(addr, header + 2, set_size);
+                Detail::CopyRegisterWords(addr, reinterpret_cast<const u32*>(header + 2), set_size / 4);
             } else {
                 std::memcpy(&regs.reg_array[Regs::ShRegWordOffset + set_data->reg_offset],
                             header + 2, set_size);
                 // gow3: interleaves with the graphics stream at an unpredictable point, so
                 // draw-preparation workers cannot reproduce it: make their checksums differ.
-                gfx_reg_checksum = HashRegisterPacket(gfx_reg_checksum ^ 0xA5C0A5C0A5C0ull,
-                                                      reinterpret_cast<const u32*>(header),
-                                                      header->type3.NumWords() + 1);
+                if (rasterizer && rasterizer->GetDrawPreparation().Enabled()) {
+                    gfx_reg_checksum = HashRegisterPacket(gfx_reg_checksum ^ 0xA5C0A5C0A5C0ull,
+                                                          reinterpret_cast<const u32*>(header),
+                                                          header->type3.NumWords() + 1);
+                }
             }
             break;
         }

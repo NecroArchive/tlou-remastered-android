@@ -5526,22 +5526,42 @@ void Rasterizer::ResetBindings(bool is_compute) {
     // binds each output array through views at +0/+12/+20, ~1,500 dispatches a frame. Compute
     // only: sorting every draw's bindings cost draw-heavy scenes 3-4%.
     if (is_compute && bound_buffers.size() > 1) {
-        std::sort(bound_buffers.begin(), bound_buffers.end(), [](const BoundBuffer& a, const BoundBuffer& b) {
+        const auto less = [](const BoundBuffer& a, const BoundBuffer& b) {
             return std::tie(a.buffer, a.is_written, a.offset) < std::tie(b.buffer, b.is_written, b.offset);
-        });
-        size_t out = 0;
+        };
+        // Compact the common short, already grouped views without sorting
+        // them individually. The remaining groups still use the original order.
+        size_t count = 1;
+        bool sorted = true;
         for (size_t i = 1; i < bound_buffers.size(); ++i) {
-            auto& last = bound_buffers[out];
+            auto& prev = bound_buffers[count - 1];
             const auto& next = bound_buffers[i];
-            if (next.buffer == last.buffer && next.is_written == last.is_written &&
-                next.offset <= last.offset + last.size) {
-                const u64 end = std::max<u64>(last.offset + last.size, next.offset + next.size);
-                last.size = static_cast<u32>(end - last.offset);
-            } else {
-                bound_buffers[++out] = next;
+            if (next.buffer == prev.buffer && next.is_written == prev.is_written &&
+                next.offset >= prev.offset && next.offset <= prev.offset + prev.size) {
+                prev.size = static_cast<u32>(std::max<u64>(prev.size, next.offset - prev.offset + next.size));
+                continue;
             }
+            sorted &= !less(next, prev);
+            if (count != i) bound_buffers[count] = next;
+            ++count;
         }
-        bound_buffers.resize(out + 1);
+        bound_buffers.resize(count);
+        if (!sorted) {
+            std::sort(bound_buffers.begin(), bound_buffers.end(), less);
+            size_t out = 0;
+            for (size_t i = 1; i < bound_buffers.size(); ++i) {
+                auto& last = bound_buffers[out];
+                const auto& next = bound_buffers[i];
+                if (next.buffer == last.buffer && next.is_written == last.is_written &&
+                    next.offset <= last.offset + last.size) {
+                    const u64 end = std::max<u64>(last.offset + last.size, next.offset + next.size);
+                    last.size = static_cast<u32>(end - last.offset);
+                } else {
+                    bound_buffers[++out] = next;
+                }
+            }
+            bound_buffers.resize(out + 1);
+        }
     }
     for (const auto [buffer, offset, size, is_written] : bound_buffers) {
         const auto dst_stage = is_compute ? vk::PipelineStageFlagBits2::eComputeShader
@@ -8187,9 +8207,6 @@ void Rasterizer::LandWatchedReadback(VAddr addr, bool assume_locks) {
             if (!submitted) {
                 break;
             }
-#ifdef __ANDROID__
-            if (!semaphore->IsFree(tick)) buffer_cache.NoteBlockedWatch(page);
-#endif
             const auto start = std::chrono::steady_clock::now();
             semaphore->Wait(tick);
             wait_us += std::chrono::duration_cast<std::chrono::microseconds>(

@@ -99,6 +99,19 @@ public:
     /// Call 'func' for each CPU modified range and unmark those pages as CPU modified
     void ForEachUploadRange(VAddr query_cpu_range, u64 query_size, bool is_written, auto&& func,
                             auto&& on_upload) {
+        // One-region writes dominate storage bindings. Keep the same lock
+        // across upload and GPU dirtying, including the clean-page case.
+        const u64 local = query_cpu_range & TRACKER_HIGHER_PAGE_MASK;
+        if (is_written && query_size && query_size <= TRACKER_HIGHER_PAGE_SIZE - local) {
+            const auto index = query_cpu_range >> TRACKER_HIGHER_PAGE_BITS;
+            if (!top_tier[index]) CreateRegion(index);
+            auto* manager = top_tier[index];
+            std::scoped_lock guard{manager->lock};
+            manager->template ForEachModifiedRange<Type::CPU, true>(query_cpu_range, query_size, func);
+            on_upload();
+            manager->template ChangeRegionState<Type::GPU, true>(query_cpu_range, query_size);
+            return;
+        }
         IteratePages<true>(query_cpu_range, query_size,
                            [&func, is_written](RegionManager* manager, u64 offset, size_t size) {
                                // gow3: read-only bindings skip the region lock when no page

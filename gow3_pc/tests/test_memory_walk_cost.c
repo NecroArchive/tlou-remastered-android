@@ -64,7 +64,7 @@ static const CachedRegion *reference_cached_region(uintptr_t address) {
 }
 static void check_region_hint(uintptr_t address) {
     const CachedRegion *a=reference_cached_region(address),*b=cached_region(address);
-    // The new 256-slot hot cache legitimately finds regions evicted from the
+    // The new 1024-slot hot cache legitimately finds regions evicted from the
     // original 8-entry list. Old hits must still match exactly, while extra
     // hot hits must validate against the CURRENT VMA generation and table.
     if(a) {

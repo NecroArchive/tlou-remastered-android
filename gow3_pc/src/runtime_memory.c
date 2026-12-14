@@ -1219,7 +1219,19 @@ static void cache_region(size_t i, uintptr_t request_address) {
 /* Mapped length from address, up to size, across adjacent mappings. */
 uint64_t runtime_memory_clamp(uintptr_t address, uint64_t size) {
     const CachedRegion *c=(runtime_disabled_optimizations & 1) ? NULL : cached_region(address);
-    if (c && c->kind!=KIND_RESERVED && size<=c->end-address) return size;
+    /* A clamp starting inside a reservation stops at byte zero, even when
+     * the request would span multiple regions. No table walk is needed. */
+    const int hit=c && (c->kind==KIND_RESERVED || size<=c->end-address);
+#ifdef __ANDROID__
+    /* Count only on this thread. No shared writes, clocks or guest addresses. */
+    static __thread unsigned probes,slow;
+    slow+=!hit;
+    if (++probes==(1u<<20)) {
+        printf("TLOU VMA clamp: probes=%u locked=%u\n",probes,slow);
+        probes=slow=0;
+    }
+#endif
+    if (hit) return c->kind==KIND_RESERVED ? 0 : size;
     read_lock();
     size_t first=vma_index(address);
     if (first<vma_count && vmas[first].start<=address) cache_region(first,address);

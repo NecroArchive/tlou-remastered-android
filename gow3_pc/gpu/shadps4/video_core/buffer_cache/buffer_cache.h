@@ -1000,8 +1000,6 @@ public:
     /// The newest pending readback is in the command buffer still being recorded: fences waiting
     /// for it would wait forever if the guest waits for them before submitting more work.
     [[nodiscard]] bool HasUnsubmittedReadback() const;
-    void NoteBlockedWatch(VAddr page) { watch_feedback.Blocked(page); }
-    bool TakeWatchFlush(u64 tick) { return watch_feedback.Take(tick); }
     /// Lands completed readbacks during faults and idle fence polls.
     void PollReadbacksNow();
     void PollPacketReadbacks() {
@@ -1037,7 +1035,6 @@ private:
     /// protection. New pieces (ring memory reused for other data) are protected, so a CPU read
     /// waits for them instead of seeing unrelated old bytes.
     std::unordered_map<VAddr, std::pair<u64, std::chrono::steady_clock::time_point>> landed_pieces;
-    Detail::WatchFeedback watch_feedback;
     u32 readback_polls = 0;
     // Stage-B draw/dispatch can poll >550k times / 5s; only a new GPU
     // submission tick can turn an enqueued readback into a submitted one.

@@ -8,12 +8,14 @@
 #define TLOU_REGION_HOT_LOOKUP_H
 #include <stdint.h>
 #include <stddef.h>
-enum { TLOU_HOT_REGION_SLOTS = 256 };
+enum { TLOU_HOT_REGION_SLOTS = 1024 };
 static inline size_t tlou_hot_region_slot(uintptr_t address) {
-    /* Mix 4-KiB guest pages. Zero-collision regions remain hot even after
+    /* Mix 16-KiB guest pages. All four 4-KiB slices share one slot across
      * dozens of unrelated SRT descriptors between repeated bindings. */
-    return (size_t)(((uint64_t)(address >> 12) * UINT64_C(0x9e3779b97f4a7c15)) >>
-                    (64 - 8));
+    const uintptr_t page = address >> 14;
+    /* Adjacent pages use different buckets. Fold high address bits so
+     * aligned arenas do not all start at the same slot. */
+    return (page ^ (page >> 10) ^ (page >> 20)) & (TLOU_HOT_REGION_SLOTS - 1);
 }
 static inline int tlou_hot_region_contains(uint64_t seen_generation,
                                            uint64_t current_generation,

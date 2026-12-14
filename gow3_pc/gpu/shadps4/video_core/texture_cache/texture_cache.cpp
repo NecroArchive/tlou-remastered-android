@@ -638,8 +638,13 @@ size_t TextureCache::DebugInvalidateAll() {
 void TextureCache::InvalidateMemoryFromGPU(VAddr address, size_t max_size) {
     // Partial buffer writes still need the image's untouched bytes in guest memory.
     ResolveReadbacks(address, max_size, true, ReadbackSource::GpuPartialWrite);
+    // Resolve the entire write first. Only images starting at the first byte
+    // can be dirtied below, so the rest of the page walk is redundant.
+    const auto key = BaseHash(address);
+    if (!max_size || !(registered_bases[key >> 6].load(std::memory_order_acquire) &
+                       (u64{1} << (key & 63)))) return;
     std::scoped_lock lock{mutex};
-    ForEachImageInRegion(address, max_size, [&](ImageId image_id, Image& image) {
+    ForEachImageInRegion(address, 1, [&](ImageId image_id, Image& image) {
         // Only consider images that match base address.
         // TODO: Maybe also consider subresources
         if (image.info.guest_address != address) {
@@ -1609,6 +1614,8 @@ void TextureCache::RegisterImage(ImageId image_id) {
     Image& image = slot_images[image_id];
     ASSERT_MSG(False(image.flags & ImageFlagBits::Registered),
                "Trying to register an already registered image");
+    const auto key = BaseHash(image.info.guest_address);
+    registered_bases[key >> 6].fetch_or(u64{1} << (key & 63), std::memory_order_release);
     image.flags |= ImageFlagBits::Registered;
     ++registry_generation;
     total_used_memory += Common::AlignUp(image.MemoryBytes(), 1024);

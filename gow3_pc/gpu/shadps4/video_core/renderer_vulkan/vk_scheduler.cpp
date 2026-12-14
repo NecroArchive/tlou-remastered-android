@@ -436,7 +436,7 @@ void Scheduler::KickRecording(bool force) {
         // Publish an outstanding copy at a safe draw boundary before the
         // guest fence. Do not create extra chunks if the recorder is busy.
         static const bool early_copy = tlou_aot_cortex_render_enabled();
-        if (record_chunk->Size() < 8192 ||
+        if (record_chunk->Size() < 16 * 1024 ||
             host_copies_done.load(std::memory_order_acquire) >= host_copies_issued ||
             recorder_outstanding.load(std::memory_order_acquire) ||
             !early_copy)
@@ -515,13 +515,22 @@ void Scheduler::RecorderThread(std::stop_token stoken) {
         // hardware threads (Steam Deck: 8) the spin would take time from guest threads.
         static const auto spin_time = std::chrono::microseconds(
             Gow3Threads::Available() >= 12 ? 200 : 20);
-        const auto spin_until = std::chrono::steady_clock::now() + spin_time;
-        for (u32 spins = 1; queued_chunks.load(std::memory_order_acquire) == 0; ++spins) {
-            COMMON_CPU_RELAX();
-            // The clock is read every 256 pauses, not per iteration.
-            if (!(spins & 255) &&
-                (stoken.stop_requested() || std::chrono::steady_clock::now() >= spin_until)) {
-                break;
+        // Skip clock reads altogether when the producer already queued more work.
+        if (queued_chunks.load(std::memory_order_acquire) == 0) {
+#ifdef __ANDROID__
+            static const auto budget = tlou_aot_cortex_render_enabled()
+                ? std::chrono::microseconds(8) : spin_time;
+#else
+            const auto budget = spin_time;
+#endif
+            const auto spin_until = std::chrono::steady_clock::now() + budget;
+            for (u32 spins = 1; queued_chunks.load(std::memory_order_acquire) == 0; ++spins) {
+                COMMON_CPU_RELAX();
+                // The clock is read every 256 pauses, not per iteration.
+                if (!(spins & 255) &&
+                    (stoken.stop_requested() || std::chrono::steady_clock::now() >= spin_until)) {
+                    break;
+                }
             }
         }
         std::unique_ptr<RecordChunk> chunk;

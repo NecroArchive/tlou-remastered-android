@@ -607,6 +607,12 @@ private:
     std::chrono::steady_clock::time_point readback_report = std::chrono::steady_clock::now();
     ReadbackSourceStats readback_sources;
     void RetireReadbacks();
+    // Monotonic, including retired images. A collision merely falls back to
+    // the locked lookup. Only valid for queries requiring exact base equality.
+    static constexpr u32 BaseHash(VAddr address) {
+        return u32((address * 0x9e3779b97f4a7c15ULL) >> 48);
+    }
+    std::array<std::atomic<u64>, 1024> registered_bases{};
     PageTable page_table;
     std::mutex mutex;
     /// gow3: images with the same guest address (guarded by `mutex`). `backing` holds the

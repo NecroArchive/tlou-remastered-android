@@ -1943,7 +1943,7 @@ bool PipelineCache::RefreshComputeKey(bool allow_split64) {
     if (TlouComputeSplit::Enabled() && TlouComputeSplit::IsTarget(cs_params.hash)) {
         const std::array<u32, 3> local{cs_pgm.num_thread_x.full,
             cs_pgm.num_thread_y.full, cs_pgm.num_thread_z.full};
-        const auto max_x = instance.GetPhysicalDevice().getProperties().limits.maxComputeWorkGroupCount[0];
+        const auto max_x = instance.GetMaxComputeWorkGroupCountX();
         if (!allow_split64 ||
             !TlouComputeSplit::EligibleGeometry(cs_params.hash, local, cs_pgm.SharedMemSize(), false) ||
             !TlouComputeSplit::CanExpandX(cs_pgm.dim_x, max_x)) {
@@ -2072,7 +2072,7 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
             }
         }
     }
-    auto runtime_info = BuildRuntimeInfo(sel, hw_stage, sw_stage);
+    const auto& runtime_info = BuildRuntimeInfo(sel, hw_stage, sw_stage);
     if (sel.worker) {
         // gow3: draw-preparation worker: look up only, with the worker's own Info copy.
         auto& worker = *sel.worker;
@@ -2155,8 +2155,10 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
         }
         auto start = binding;
         const auto compile_start = std::chrono::steady_clock::now();
+        // Only compilation needs a mutable copy. Never mutate selection state.
+        auto compile_runtime = runtime_info;
         const auto module =
-            CompileModule(new_program->info, runtime_info, params.code, 0, binding);
+            CompileModule(new_program->info, compile_runtime, params.code, 0, binding);
         // gow3 diagnostics: a shader compiled on the GPU thread (compute shaders always are).
         if (const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
                                                                        compile_start)
@@ -2166,7 +2168,7 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
                         hw_stage == HwStage::Compute ? "a compute" : "a graphics",
                         static_cast<unsigned long long>(params.hash));
         }
-        auto spec = Shader::StageSpecialization(new_program->info, runtime_info, profile, start);
+        auto spec = Shader::StageSpecialization(new_program->info, compile_runtime, profile, start);
         const auto perm_hash = TlouComputeSplit::PermutationKey(params.hash, HashCombine(params.hash, 0));
 
         RegisterShaderMeta(new_program->info, spec.fetch_shader_data, spec, perm_hash, 0);
@@ -2414,6 +2416,7 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
     if (compute_memo_enabled && hw_stage == HwStage::Compute) ++memo_stats.full;
     auto spec = Shader::StageSpecialization(info, runtime_info, profile, binding);
 
+    std::optional<Shader::RuntimeInfo> compiled_runtime;
     size_t perm_idx = program->modules.size();
     u64 perm_hash = TlouComputeSplit::PermutationKey(params.hash, HashCombine(params.hash, perm_idx));
 
@@ -2438,7 +2441,8 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
             return {};
         }
         auto new_info = Shader::Info(hw_stage, sw_stage, params);
-        module = CompileModule(new_info, runtime_info, params.code, perm_idx, binding);
+        module = CompileModule(new_info, compiled_runtime.emplace(runtime_info),
+                               params.code, perm_idx, binding);
 
         RegisterShaderMeta(info, spec.fetch_shader_data, spec, perm_hash, perm_idx);
         std::unique_lock lk{programs_mutex};
@@ -2453,7 +2457,7 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
         ExactComputeMemoSafe(info)) {
         ++memo_stats.saved;
         program->compute_perm_memo.Remember(info.ProgramBase(), info.FlatUserData(),
-                                            runtime_info, perm_idx);
+                                            compiled_runtime ? *compiled_runtime : runtime_info, perm_idx);
     } else if (hw_stage == HwStage::Compute) {
         if (compute_memo_enabled) ++memo_stats.rejected;
         program->compute_perm_memo.Invalidate();

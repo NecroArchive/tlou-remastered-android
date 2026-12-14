@@ -3372,16 +3372,6 @@ bool BufferCache::DownloadRangesAsync(std::span<const std::pair<VAddr, u64>> ran
         }
     }
     readback.tick = scheduler.CurrentTick();
-#ifdef __ANDROID__
-    // Only watched EOP results, never scans of bulk streaming windows.
-    if (yield_to_cpu && !never_protect) {
-        for (const auto& [address, bytes] : readback.watched) {
-            if (bytes > 65536) continue;
-            for (u64 offset = 0; offset < bytes; offset += 4096)
-                watch_feedback.Queued(address + offset, readback.tick);
-        }
-    }
-#endif
     NoteReadbackQueued(scheduler, readback.tick);
     readback.yield_to_cpu = yield_to_cpu;
     readback.buffer = download.buffer;

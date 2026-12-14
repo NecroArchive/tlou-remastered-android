@@ -130,6 +130,26 @@ static std::pair<Measurement,Measurement> MedianPair(unsigned group,unsigned byt
     const auto less=[](const auto&a,const auto&b){return a.wall<b.wall;};
     std::sort(old.begin(),old.end(),less);std::sort(next.begin(),next.end(),less);return {old[3],next[3]};
 }
+static void VerifyPublicationSize() {
+    Vulkan::RecordChunk chunk;
+    unsigned executed = 0;
+    auto owned = std::make_shared<int>(42);
+    assert(chunk.Push([&executed, owned](int){ assert(*owned == 42); ++executed; }));
+    const auto used = chunk.Size();
+    assert(used > 0 && chunk.PublicationSize() == used);
+    chunk.NoteOmittedDescriptorBytes(224);
+    chunk.NoteOmittedDescriptorBytes(448);
+    assert(chunk.Size() == used && chunk.PublicationSize() == used + 672);
+    assert(owned.use_count() == 2);
+    chunk.Execute(0);
+    assert(executed == 1 && owned.use_count() == 1);
+    assert(chunk.Empty() && chunk.Size() == 0 && chunk.PublicationSize() == 0);
+    assert(chunk.Push([&executed](int){ ++executed; }));
+    assert(chunk.PublicationSize() == chunk.Size());
+    chunk.Execute(0);
+    assert(executed == 2);
+}
+
 static void VerifyHostCopyChunkCounters() {
     Context c(0);
     Vulkan::RecordChunk chunk;
@@ -148,6 +168,7 @@ static void VerifyHostCopyChunkCounters() {
 }
 
 int main(int argc,char**argv){
+    VerifyPublicationSize();
     VerifyHostCopyChunkCounters();
     cpu_set_t original;assert(!sched_getaffinity(0,sizeof(original),&original));std::vector<unsigned> cpus;
     for(unsigned i=0;i<CPU_SETSIZE;++i)if(CPU_ISSET(i,&original))cpus.push_back(i);

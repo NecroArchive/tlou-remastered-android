@@ -743,8 +743,8 @@ public:
 
     // Mixed templates omit the write array but still require driver work.
     // Count it only for handoff decisions, never for storage or alignment.
-    void NotePackedWrites(size_t count) noexcept {
-        omitted_descriptor_bytes += count * sizeof(vk::WriteDescriptorSet);
+    void NoteOmittedDescriptorBytes(size_t bytes) noexcept {
+        omitted_descriptor_bytes += bytes;
     }
 
     [[nodiscard]] size_t PublicationSize() const noexcept {
@@ -1030,7 +1030,8 @@ public:
         auto* data = static_cast<std::byte*>(record_chunk->Allocate(bytes, alignof(B)));
         ASSERT(data);
         copy(data);
-        record_chunk->NotePackedWrites(buffers.size() + images.size());
+        record_chunk->NoteOmittedDescriptorBytes((buffers.size() + images.size()) *
+                                                 sizeof(vk::WriteDescriptorSet));
         Record([data, emit](vk::CommandBuffer cmd) { emit(cmd, static_cast<const void*>(data)); });
     }
 

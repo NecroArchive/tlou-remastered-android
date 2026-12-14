@@ -59,6 +59,16 @@ class PcFsrParity(unittest.TestCase):
         self.assertIn('RunScaled(false,true)',c)
         self.assertIn('FinishCompositeTiming()',c)
         self.assertIn('!db_desc.first && state.num_color_attachments==1',r)
+    def test_linear_presentation_and_late_conversion(self):
+        c=(V/'vk_temporal_upscaler.cpp').read_text()
+        p=(V/'vk_presenter.cpp').read_text()
+        compute=c[c.index('void TemporalUpscaler::OnUnifiedCompute'):c.index('void TemporalUpscaler::EncodeUnifiedDisplay')]
+        self.assertIn('std::swap(output.image,ui_image)',compute)
+        self.assertNotIn('cmd.dispatch',compute)
+        self.assertIn('resolved=consume(displays)',c)
+        self.assertIn('consume(linear_displays)',c)
+        self.assertIn('EncodeUnifiedDisplay(source->second,packed)',c)
+        self.assertIn('UnifiedPresentView(display.image,view_info.format)',p)
     def test_hdr_and_mask(self):
         r=(V/'vk_rasterizer.cpp').read_text()
         c=(V/'vk_temporal_upscaler.cpp').read_text()

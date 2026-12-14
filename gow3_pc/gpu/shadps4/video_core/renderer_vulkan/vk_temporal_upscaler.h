@@ -133,7 +133,7 @@ public:
     void OnUnifiedCompute(VideoCore::ImageId frame);
     void OnUnifiedHdr(VideoCore::ImageId scene);
     bool NativeHdr() const { return unified_fsr && render_width==target_width && render_height==target_height; }
-    vk::ImageView UnifiedPresentView(vk::Format format);
+    vk::ImageView UnifiedPresentView(vk::Image image, vk::Format format);
     bool DisplayOverride(VAddr address, Display& display);
 
     /// gow3: a game drawn below the output size (velocity mode, GOW3_RENDER_RES smaller than
@@ -254,6 +254,7 @@ private:
     int pending_unified_timing = -1;
     void FinishCompositeTiming();
     u32 compute_composites = 0, compute_hud_passes = 0, native_hdr_frames = 0, stencil_frames = 0;
+    u32 linear_present_frames = 0, packed_late_frames = 0;
     void FinishUnifiedFrame();
     bool depth_prepass = false;
     // Low-rate, nonblocking GPU timestamps for the real Android temporal path.
@@ -306,8 +307,10 @@ private:
     };
     std::mutex display_mutex;
     std::unordered_map<VAddr, DisplayImage> displays;
+    std::unordered_map<VAddr, DisplayImage> linear_displays;
     /// The host buffer for a display buffer at ui_width x ui_height (display_mutex held).
-    DisplayImage& HostDisplay(VAddr address, vk::Format format);
+    DisplayImage& HostDisplay(VAddr address, vk::Format format, bool linear=false);
+    void EncodeUnifiedDisplay(DisplayImage& source, DisplayImage& display);
     /// Upscales source (the finished frame at the render size) into ui_image; draws into source
     /// go to ui_image after it.
     void UpscaleToUi(VideoCore::ImageId source);

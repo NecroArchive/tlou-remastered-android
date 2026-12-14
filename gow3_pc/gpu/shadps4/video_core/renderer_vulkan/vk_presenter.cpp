@@ -607,7 +607,7 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
             view_info.format = display.format;
         }
         if (linear_fsr_output) {
-            image_view = upscaler.UnifiedPresentView(view_info.format);
+            image_view = upscaler.UnifiedPresentView(display.image,view_info.format);
         } else {
             const vk::ImageViewUsageCreateInfo sample_usage{.usage=vk::ImageUsageFlagBits::eSampled};
             image_view = Check(device.createImageView({

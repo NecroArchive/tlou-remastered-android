@@ -1504,67 +1504,78 @@ void TemporalUpscaler::OnUnifiedCompute(VideoCore::ImageId frame) {
         FinishUnifiedFrame();
         return;
     }
-    if (!packed_display_supported) return;
-    // Once this boundary is observed, do not resolve the same frame again
-    // at VideoOut (the guest command stream may already be a frame ahead).
+    // Keep output in a per-VideoOut-buffer FP16 image. Log 24 shows no
+    // post-tonemap HUD draws in the captured scenes. Encode RGB10A2 only
+    // when a real late draw requires the packed attachment.
     compute_composite_seen=true;
     {
         std::scoped_lock lock{display_mutex};
         if(auto it=displays.find(address);it!=displays.end()) it->second.valid=false;
+        if(auto it=linear_displays.find(address);it!=linear_displays.end()) it->second.valid=false;
     }
     if (Active() && camera_motion.CurrentDepthReady()) {
         if (!unified_srgb) reset=true;
-        unified_srgb=true; // verified SDR tonemap compute 15d34dcb
+        unified_srgb=true;
         ldr_target=frame;
         RunScaled(false,true);
-        if (ui_phase && display_encode_pipeline) {
+        if (ui_phase) {
             std::scoped_lock lock{display_mutex};
-            auto& display=HostDisplay(address,c.pixel_format);
-            if(!display.storage_view)
-                display.storage_view=Check(instance.GetDevice().createImageViewUnique({
-                    .image=vk::Image(display.image),.viewType=vk::ImageViewType::e2D,
-                    .format=display.format,.subresourceRange={vk::ImageAspectFlagBits::eColor,0,1,0,1}}));
-            scheduler.EndRendering();
-            const auto cmd=scheduler.CommandBuffer();
-            const auto aspect=vk::ImageAspectFlagBits::eColor;
-            const auto all=vk::PipelineStageFlagBits2::eAllCommands;
-            const auto compute=vk::PipelineStageFlagBits2::eComputeShader;
-            const auto general=vk::ImageLayout::eGeneral;
-            const std::array barriers{
-                vk::ImageMemoryBarrier2{.srcStageMask=all,.srcAccessMask=vk::AccessFlagBits2::eMemoryWrite,
-                    .dstStageMask=compute,.dstAccessMask=vk::AccessFlagBits2::eShaderRead,
-                    .oldLayout=general,.newLayout=general,.image=vk::Image(ui_image),.subresourceRange={aspect,0,1,0,1}},
-                vk::ImageMemoryBarrier2{.srcStageMask=all,.srcAccessMask=vk::AccessFlagBits2::eMemoryRead|vk::AccessFlagBits2::eMemoryWrite,
-                    .dstStageMask=compute,.dstAccessMask=vk::AccessFlagBits2::eShaderWrite,
-                    .oldLayout=vk::ImageLayout::eUndefined,.newLayout=general,.image=vk::Image(display.image),.subresourceRange={aspect,0,1,0,1}}
-            };
-            cmd.pipelineBarrier2({.imageMemoryBarrierCount=u32(barriers.size()),.pImageMemoryBarriers=barriers.data()});
-            // Storage views need identity swizzles and storage usage. Use a
-            // dedicated FP16 view rather than the sampled presentation mirror.
-            if (!ui_storage_view) ui_storage_view=Check(instance.GetDevice().createImageViewUnique({
-                .image=vk::Image(ui_image),.viewType=vk::ImageViewType::e2D,
-                .format=ui_format,.subresourceRange={aspect,0,1,0,1}}));
-            const std::array<vk::DescriptorImageInfo,2> storage{{
-                {.imageView=*ui_storage_view,.imageLayout=general},
-                {.imageView=*display.storage_view,.imageLayout=general}}};
-            const std::array<vk::WriteDescriptorSet,2> writes{{
-                {.dstBinding=0,.descriptorCount=1,.descriptorType=vk::DescriptorType::eStorageImage,.pImageInfo=&storage[0]},
-                {.dstBinding=1,.descriptorCount=1,.descriptorType=vk::DescriptorType::eStorageImage,.pImageInfo=&storage[1]}}};
-            cmd.bindPipeline(vk::PipelineBindPoint::eCompute,*display_encode_pipeline);
-            cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute,*display_encode_layout,0,writes);
-            cmd.dispatch((ui_width+7)/8,(ui_height+7)/8,1);
-            const vk::ImageMemoryBarrier2 ready{
-                .srcStageMask=compute,.srcAccessMask=vk::AccessFlagBits2::eShaderWrite,
-                .dstStageMask=all,.dstAccessMask=vk::AccessFlagBits2::eMemoryRead|vk::AccessFlagBits2::eMemoryWrite,
-                .oldLayout=general,.newLayout=general,.image=vk::Image(display.image),
-                .subresourceRange={aspect,0,1,0,1}};
-            cmd.pipelineBarrier2({.imageMemoryBarrierCount=1,.pImageMemoryBarriers=&ready});
-            display.valid=true;
+            auto& output=HostDisplay(address,ui_format,true);
+            // Swap ownership, not pixels. Scratch and output have matching usage/extent.
+            std::swap(output.image,ui_image);
+            std::swap(output.views,ui_views);
+            std::swap(output.storage_view,ui_storage_view);
+            output.valid=true;
             ++compute_composites;
         }
     }
     FinishCompositeTiming();
     FinishUnifiedFrame();
+}
+
+void TemporalUpscaler::EncodeUnifiedDisplay(DisplayImage& source, DisplayImage& display) {
+    if(!display.storage_view)
+        display.storage_view=Check(instance.GetDevice().createImageViewUnique({
+            .image=vk::Image(display.image),.viewType=vk::ImageViewType::e2D,
+            .format=display.format,.subresourceRange={vk::ImageAspectFlagBits::eColor,0,1,0,1}}));
+    scheduler.EndRendering();
+    const auto cmd=scheduler.CommandBuffer();
+    const auto aspect=vk::ImageAspectFlagBits::eColor;
+    const auto all=vk::PipelineStageFlagBits2::eAllCommands;
+    const auto compute=vk::PipelineStageFlagBits2::eComputeShader;
+    const auto general=vk::ImageLayout::eGeneral;
+    const std::array barriers{
+        vk::ImageMemoryBarrier2{.srcStageMask=all,.srcAccessMask=vk::AccessFlagBits2::eMemoryWrite,
+            .dstStageMask=compute,.dstAccessMask=vk::AccessFlagBits2::eShaderRead,
+            .oldLayout=general,.newLayout=general,.image=vk::Image(source.image),.subresourceRange={aspect,0,1,0,1}},
+        vk::ImageMemoryBarrier2{.srcStageMask=all,.srcAccessMask=vk::AccessFlagBits2::eMemoryRead|vk::AccessFlagBits2::eMemoryWrite,
+            .dstStageMask=compute,.dstAccessMask=vk::AccessFlagBits2::eShaderWrite,
+            .oldLayout=vk::ImageLayout::eUndefined,.newLayout=general,.image=vk::Image(display.image),.subresourceRange={aspect,0,1,0,1}}
+    };
+    cmd.pipelineBarrier2({.imageMemoryBarrierCount=u32(barriers.size()),.pImageMemoryBarriers=barriers.data()});
+    // Storage views need identity swizzles and storage usage. Use a
+    // dedicated FP16 view rather than the sampled presentation mirror.
+    if (!source.storage_view) source.storage_view=Check(instance.GetDevice().createImageViewUnique({
+        .image=vk::Image(source.image),.viewType=vk::ImageViewType::e2D,
+        .format=source.format,.subresourceRange={aspect,0,1,0,1}}));
+    const std::array<vk::DescriptorImageInfo,2> storage{{
+        {.imageView=*source.storage_view,.imageLayout=general},
+        {.imageView=*display.storage_view,.imageLayout=general}}};
+    const std::array<vk::WriteDescriptorSet,2> writes{{
+        {.dstBinding=0,.descriptorCount=1,.descriptorType=vk::DescriptorType::eStorageImage,.pImageInfo=&storage[0]},
+        {.dstBinding=1,.descriptorCount=1,.descriptorType=vk::DescriptorType::eStorageImage,.pImageInfo=&storage[1]}}};
+    cmd.bindPipeline(vk::PipelineBindPoint::eCompute,*display_encode_pipeline);
+    cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute,*display_encode_layout,0,writes);
+    cmd.dispatch((source.width+7)/8,(source.height+7)/8,1);
+    const vk::ImageMemoryBarrier2 ready{
+        .srcStageMask=compute,.srcAccessMask=vk::AccessFlagBits2::eShaderWrite,
+        .dstStageMask=all,.dstAccessMask=vk::AccessFlagBits2::eMemoryRead|vk::AccessFlagBits2::eMemoryWrite,
+        .oldLayout=general,.newLayout=general,.image=vk::Image(display.image),
+        .subresourceRange={aspect,0,1,0,1}};
+    cmd.pipelineBarrier2({.imageMemoryBarrierCount=1,.pImageMemoryBarriers=&ready});
+    display.valid=true;
+    source.valid=false;
+    ++packed_late_frames;
 }
 
 // Native AA, like PC: reconstruct the actual RGBA16F source of 8bfb95d1,
@@ -1639,13 +1650,18 @@ bool TemporalUpscaler::ResolveUnifiedScene(VideoCore::ImageId frame, Display& di
     bool resolved=false;
     if (compute_composite_seen) {
         std::scoped_lock lock{display_mutex};
-        auto it=displays.find(c.guest_address);
-        if(it!=displays.end() && it->second.valid) {
-            if (sdr && srgb) {
-                display={vk::Image(it->second.image),it->second.format,it->second.width,it->second.height};
-                resolved=true;
-            }
+        auto consume=[&](auto& buffers) {
+            auto it=buffers.find(c.guest_address);
+            if (it==buffers.end() || !it->second.valid) return false;
             it->second.valid=false;
+            if (!sdr || !srgb) return false;
+            display={vk::Image(it->second.image),it->second.format,it->second.width,it->second.height};
+            return true;
+        };
+        resolved=consume(displays);
+        if (!resolved && consume(linear_displays)) {
+            resolved=true;
+            ++linear_present_frames;
         }
     } else {
         if (!NativeHdr() && Active() && depth && supported) {
@@ -1671,13 +1687,13 @@ bool TemporalUpscaler::ResolveUnifiedScene(VideoCore::ImageId frame, Display& di
     if (unified_frames == 1 || (resolved && unified_resolves == 1) || unified_frames % 300 == 0) {
         std::printf("TLOU FSR 3.1 VideoOut: dispatched=%u/%u active=%d depth=%d "
                     "display=%ux%u format=%u supported=%d render=%ux%u output=%ux%u phase=%u "
-                    "jitter=(%.3f,%.3f) history-resets=%u skip-depth=%u skip-format=%u linear-fp16=1 source-srgb=%d native-camera=%u optical-fallback=%u pre-hud=%u hud-passes=%u hdr-native=%u stencil-mask=%u\n",
+                    "jitter=(%.3f,%.3f) history-resets=%u skip-depth=%u skip-format=%u linear-fp16=1 source-srgb=%d native-camera=%u optical-fallback=%u tonemap-resolve=%u hud-passes=%u hdr-native=%u stencil-mask=%u linear-present=%u packed-late=%u\n",
                     unified_resolves, unified_frames, int(Active()), int(depth),
                     c.size.width, c.size.height, u32(c.pixel_format), int(supported), render_width,
                     render_height, target_width, target_height, jitter_index,
                     jitter[0], jitter[1], unified_history_resets, unified_skip_depth, unified_skip_format, int(unified_srgb),
                     native_motion_frames, optical_motion_frames,compute_composites,compute_hud_passes,
-                    native_hdr_frames,stencil_frames);
+                    native_hdr_frames,stencil_frames,linear_present_frames,packed_late_frames);
         std::fflush(stdout);
     }
     if (!compute_composite_seen) FinishUnifiedFrame();
@@ -2021,12 +2037,17 @@ void TemporalUpscaler::MarkUnifiedTiming(vk::CommandBuffer cmd, int slot, u32 ph
     if (phase == 2) unified_timer_ticks[slot] = scheduler.CurrentTick();
 }
 
-vk::ImageView TemporalUpscaler::UnifiedPresentView(vk::Format format) {
+vk::ImageView TemporalUpscaler::UnifiedPresentView(vk::Image image, vk::Format format) {
     // The same output image is sampled each frame on the draw scheduler.
     // Existing EnsureUiResources waits and clears ui_views before replacing it.
     vk::ComponentMapping mapping{};
     mapping.a = vk::ComponentSwizzle::eOne;
-    return Mirror(vk::Image(ui_image), ui_views, format, mapping);
+    std::scoped_lock lock{display_mutex};
+    for (auto& [address,buffer] : linear_displays) {
+        if (vk::Image(buffer.image)==image)
+            return Mirror(image,buffer.views,format,mapping);
+    }
+    return Mirror(image,ui_views,format,mapping);
 }
 
 void TemporalUpscaler::RunScaled(bool hdr, bool include_composite) {
@@ -2435,7 +2456,18 @@ bool TemporalUpscaler::RedirectColor(VideoCore::ImageId color,
         if (!compute_composite_seen) return false;
         const auto& image=texture_cache.GetImage(color);
         std::scoped_lock lock{display_mutex};
-        const auto it=displays.find(image.info.guest_address);
+        const auto address=image.info.guest_address;
+        auto source=linear_displays.find(address);
+        if (source!=linear_displays.end() && source->second.valid) {
+            if (!packed_display_supported || !display_encode_pipeline ||
+                image.info.pixel_format!=vk::Format::eA2B10G10R10UnormPack32) {
+                source->second.valid=false;
+                return false;
+            }
+            auto& packed=HostDisplay(address,image.info.pixel_format);
+            EncodeUnifiedDisplay(source->second,packed);
+        }
+        const auto it=displays.find(address);
         if(it==displays.end() || !it->second.valid || it->second.format!=image.info.pixel_format) return false;
         auto& display=it->second;
         target={Mirror(vk::Image(display.image),display.views,view_info.format,{}),
@@ -2482,14 +2514,15 @@ bool TemporalUpscaler::RedirectColor(VideoCore::ImageId color,
     return true;
 }
 
-TemporalUpscaler::DisplayImage& TemporalUpscaler::HostDisplay(VAddr address, vk::Format format) {
-    auto& display = displays[address];
+TemporalUpscaler::DisplayImage& TemporalUpscaler::HostDisplay(VAddr address, vk::Format format, bool linear) {
+    auto& display = (linear ? linear_displays : displays)[address];
     if (!display.image || display.format != format || display.width != ui_width ||
         display.height != ui_height) {
         const auto device = instance.GetDevice();
         scheduler.Finish();
         display.views.clear();
         display.storage_view.reset();
+        display.valid=false;
         std::printf("Display: host buffer %ux%u (live)\n", ui_width, ui_height);
         display.format = format;
         display.width = ui_width;

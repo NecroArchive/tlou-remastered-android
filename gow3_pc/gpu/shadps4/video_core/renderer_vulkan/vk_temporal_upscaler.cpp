@@ -1978,9 +1978,6 @@ void TemporalUpscaler::RunScaled() {
             (native_motion ? 8u : 0u), 0,
             {unified_previous_jitter[0]-jitter[0], unified_previous_jitter[1]-jitter[1]},
             {jitter[0],jitter[1],0.f,0.f},native_camera};
-        if (native_motion) ++native_motion_frames;
-        else ++optical_motion_frames;
-        last_native_motion = native_motion;
         unified_previous_jitter = jitter;
         if (reset) ++unified_history_resets;
         barrier(vk::Image(unified_history[slot]), aspect, vk::ImageLayout::eUndefined,
@@ -2194,6 +2191,11 @@ void TemporalUpscaler::RunScaled() {
         ok = true;
         reset = false;
         dispatched_last_frame = true;
+        if (unified_fsr) {
+            if (native_motion) ++native_motion_frames;
+            else ++optical_motion_frames;
+            last_native_motion = native_motion;
+        }
         if (!unified_fsr) ExtraSharpen(cmdbuf, vk::Image(ui_image), true, ow, oh);
         // GOW3_DUMP_TRIGGER: the inputs, the motion with and without the characters' own and
         // the scene stencil (motion vector checks).

@@ -70,6 +70,7 @@ public:
     bool OnFrameStart();
     bool UnifiedFsr() const { return unified_fsr; }
     void TrackUnifiedDepth(VideoCore::ImageId id, bool depth_only);
+    void BeginNativeMotion() { native_camera_valid = native_depth_valid = false; }
     void OnNativeMotionConstants(const TlouNativeCamera::Constants& values);
     void OnNativeMotionDepth(VideoCore::ImageId id);
     bool RasterScaling() const;

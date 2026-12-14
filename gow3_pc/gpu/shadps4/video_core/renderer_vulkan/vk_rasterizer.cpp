@@ -5084,6 +5084,7 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
     // thread, not on the parallel helper. All other draws retain the fast path.
     const auto* native_ps = pipeline->IsCompute() ? nullptr : pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
     const bool native_velocity = native_ps && native_ps->pgm_hash == 0xdbdfaf50 && upscaler->UnifiedFsr();
+    if (native_velocity) upscaler->BeginNativeMotion();
     if (native_velocity || !HelperEligible(pipeline)) {
         ++helper_serial;
         for (const auto* stage : pipeline->GetStages()) {

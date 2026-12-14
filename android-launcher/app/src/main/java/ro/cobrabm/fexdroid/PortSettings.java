@@ -128,7 +128,6 @@ final class PortSettings {
             resolution.equals("540")?"3":resolution.equals("360")?"4":null;
         env.put("TLOU_EXPECT_SCENE_SIZE","1920x1080");
         String mode=upscaler(p);
-        boolean nativeAa="native".equals(p.getString("fsr3_preset","quality")) && fsr3(p);
         boolean temporal="fsr3".equals(mode)
                 && resolution.equals(effectiveResolution(p));
         final String render=temporal?fsrRenderResolution(p):resolution;

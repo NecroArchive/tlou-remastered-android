@@ -88,6 +88,11 @@ CameraMotion::CameraMotion(const Instance& instance_, Scheduler& scheduler_,
         std::printf("Camera motion: character motion vectors %s\n",
                     Shader::MotionVectors::stencil_gate ? "on" : "off (GOW3_CHARACTER_MOTION=0)");
     }
+    if (std::getenv("TLOU_NATIVE_OBJECT_MOTION") &&
+        Shader::MotionVectors::positions_address != 0) {
+        Shader::MotionVectors::stencil_gate=true;
+        std::puts("TLOU FSR: geometry motion instrumentation enabled");
+    }
     const auto device = instance.GetDevice();
     if (for_upscaler) {
         const std::array<vk::DescriptorSetLayoutBinding, 3> motion_bindings = {{
@@ -227,6 +232,16 @@ std::array<std::array<float, 4>, 3> CameraMotion::TaaDepthParameters() const noe
             {transform[8], transform[9], transform[10], transform[11]}};
 }
 
+vk::ImageView CameraMotion::PrepareObjectMotion(vk::CommandBuffer cmd,u32 w,u32 h,bool& valid) {
+    valid=false;
+    if (!object_motion || !object_motion->Enabled()) return {};
+    return object_motion->PrepareRead(cmd,w,h,valid);
+}
+void CameraMotion::AdvanceObjectFrame(bool invalidate) {
+    if (!object_motion || !object_motion->Enabled()) return;
+    if (invalidate) object_motion->InvalidateHistory();
+    object_motion->OnFrameStart();
+}
 vk::ImageView CameraMotion::ObjectMotionView() const noexcept {
     return object_motion && object_motion->Enabled() ? object_motion->View() : vk::ImageView{};
 }

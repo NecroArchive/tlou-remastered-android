@@ -707,8 +707,8 @@ void TemporalUpscaler::CreatePipelines() {
         return pipeline;
     };
     {
-        // Merge: three storage images, then the motion and object motion images (debug).
-        std::array<vk::DescriptorSetLayoutBinding, 7> bindings{};
+        // Merge: three storage images followed by sampled images.
+        std::array<vk::DescriptorSetLayoutBinding, 8> bindings{};
         for (u32 i = 0; i < bindings.size(); ++i) {
             bindings[i] = {.binding = i,
                            .descriptorType = i < 3 ? vk::DescriptorType::eStorageImage
@@ -718,7 +718,7 @@ void TemporalUpscaler::CreatePipelines() {
         }
         merge_desc_layout = Check(device.createDescriptorSetLayoutUnique({
             .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
-            .bindingCount = unified_fsr ? 7u : 5u,
+            .bindingCount = unified_fsr ? 8u : 5u,
             .pBindings = bindings.data(),
         }));
         const vk::PushConstantRange push{.stageFlags = vk::ShaderStageFlagBits::eCompute,
@@ -1675,6 +1675,9 @@ void TemporalUpscaler::OnUnifiedHdr(VideoCore::ImageId scene) {
         std::printf("TLOU FSR HDR: direct=%u total=%u render=%ux%u output=%ux%u\n",
                     direct_hdr_frames, native_hdr_frames+1,render_width,render_height,
                     target_width,target_height);
+    if(native_hdr_frames%300==0)
+        std::printf("TLOU FSR reference: SDK=3.1.4 geometry-buffer-frames=%u/%u (not pixel coverage)\n",
+                    native_object_frames,native_hdr_frames+1);
     ui_phase=false;
     hdr_written = true;
     if (capture_stages) CaptureStage(scene,"fsr");
@@ -1697,7 +1700,8 @@ void TemporalUpscaler::FinishUnifiedFrame() {
     depth_prepass = false;
     ui_phase = false;
     camera_motion.OnDisplayPass({});
-    OnFrameStart();
+    const bool changed=OnFrameStart();
+    camera_motion.AdvanceObjectFrame(changed);
     camera_motion.SetJitter(Jitter());
 }
 
@@ -2248,9 +2252,18 @@ void TemporalUpscaler::RunScaled(bool hdr, bool include_composite) {
             TlouNativeCamera::Constants camera;
         };
         static_assert(sizeof(MotionParams)==128);
+        const bool native_objects_requested=std::getenv("TLOU_NATIVE_OBJECT_MOTION")!=nullptr;
+        bool object_valid=false;
+        vk::ImageView object_view{};
+        if (native_objects_requested && native_motion && stencil_mask_supported &&
+            depth_format==vk::Format::eD32SfloatS8Uint &&
+            bool(depth.usage_flags & vk::ImageUsageFlagBits::eSampled))
+            object_view=camera_motion.PrepareObjectMotion(cmdbuf,w,h,object_valid);
+        if (object_valid) ++native_object_frames;
         const MotionParams params{
             (reset ? 1u : 0u) | (packed ? 2u : 0u) | (unified_srgb ? 4u : 0u) |
-            (native_motion ? 8u : 0u), 0,
+            (native_motion ? 8u : 0u) | (object_valid ? 16u : 0u) |
+            (native_objects_requested ? 32u : 0u), 0,
             {unified_previous_jitter[0]-jitter[0], unified_previous_jitter[1]-jitter[1]},
             {jitter[0],jitter[1],0.f,0.f},native_camera};
         unified_previous_jitter = jitter;
@@ -2270,11 +2283,12 @@ void TemporalUpscaler::RunScaled(bool hdr, bool include_composite) {
         const auto stencil_view=stencil?(host_scene_fsr?scene_targets.ReadStencil(camera_motion.Depth()):
             CachedView(depth,depth_format,vk::ImageAspectFlagBits::eStencil)):vk::ImageView{};
         if(stencil) ++stencil_frames;
-        const std::array<vk::ImageView, 7> views{*unified_views[slot], *motion_view,
-            *reactive_view, color_view, *unified_views[slot ^ 1], depth_view,stencil_view};
-        std::array<vk::DescriptorImageInfo, 7> descriptors{};
-        std::array<vk::WriteDescriptorSet, 7> writes{};
-        const u32 count=stencil?7u:6u;
+        const std::array<vk::ImageView, 8> views{*unified_views[slot], *motion_view,
+            *reactive_view, color_view, *unified_views[slot ^ 1], depth_view,stencil_view,
+            object_valid?object_view:depth_view};
+        std::array<vk::DescriptorImageInfo, 8> descriptors{};
+        std::array<vk::WriteDescriptorSet, 8> writes{};
+        const u32 count=stencil?8u:6u;
         for (u32 i = 0; i < count; ++i) {
             descriptors[i].imageLayout = general;
             descriptors[i].imageView = views[i];
@@ -2290,10 +2304,15 @@ void TemporalUpscaler::RunScaled(bool hdr, bool include_composite) {
         cmdbuf.pushConstants(*merge_pipeline_layout, vk::ShaderStageFlagBits::eCompute,
                             0, sizeof(params), &params);
         cmdbuf.dispatch((w + 7) / 8, (h + 7) / 8, 1);
-        color_image = vk::Image(unified_history[slot]);
+        // Original HDR input is already linear FP16, no conversion required.
+        // Keep the private copy only for previous-frame color comparisons.
+        const bool original_hdr=hdr && !packed && !unified_srgb &&
+            input_format==vk::Format::eR16G16B16A16Sfloat &&
+            color_image!=color.GetImage(); // distinct from direct output
+        if (!original_hdr) color_image = vk::Image(unified_history[slot]);
         source_width = w;
         source_height = h;
-        barrier(color_image, aspect, general, compute, write, general, all, read);
+        barrier(vk::Image(unified_history[slot]), aspect, general, compute, write, general, all, read);
         barrier(vk::Image(reactive_image), aspect, general, compute, write, general, all, read);
         mask_ready = true;
     } else if (camera_motion.VelocityMode()) {

@@ -285,6 +285,7 @@ private:
     u32 unified_resolves = 0;
     std::array<VideoCore::UniqueImage, 2> unified_history;
     std::array<vk::UniqueImageView, 2> unified_views;
+    u32 native_object_frames=0;
     u32 history_slot = 0;
     TlouNativeCamera::Constants native_camera{};
     bool native_camera_valid = false, native_depth_valid = false, last_native_motion = false;

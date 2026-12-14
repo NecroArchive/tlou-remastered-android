@@ -12,6 +12,7 @@ layout(binding=4) uniform texture2D previousFrame;
 layout(binding=5) uniform texture2D nativeDepth;
 #ifdef TLOU_STENCIL
 layout(binding=6) uniform utexture2D nativeStencil;
+layout(binding=7) uniform texture2D nativeObject;
 #endif
 layout(push_constant) uniform Params {
     uint flags; uint pad; vec2 jitterDelta;
@@ -132,6 +133,7 @@ void main() {
         vec2 motionPx=vec2(0.0);
         float mismatch=0.0;
         bool reprojected=false;
+        bool geometryMotion=false;
         if (!resetHistory) {
 #ifdef TLOU_STENCIL
             uint bits=texelFetch(nativeStencil,min(p,size-1),0).r;
@@ -145,6 +147,19 @@ void main() {
                 vec2 oldUv=vec2(0.5)+vec2(0.5,-0.5)*
                     vec2(dot(camera[3],view),dot(camera[4],view))/oldW;
                 motionPx=(oldUv-uv)*vec2(size);
+#ifdef TLOU_STENCIL
+                if (valid && (flags & 16u)!=0u && (bits & 0x50u)!=0u) {
+                    vec4 object=texelFetch(nativeObject,p,0);
+                    float objectZ=camera[2].y/(object.a-camera[2].x);
+                    if (object.b>0.99 && object.a>=0.0 && object.a<=1.0 &&
+                        abs(objectZ-z)<=0.01*abs(z)+0.001 &&
+                        !any(isnan(object.rg)) && !any(isinf(object.rg)) &&
+                        all(lessThanEqual(abs(object.rg),vec2(size)*2.0))) {
+                        motionPx=object.rg;
+                        geometryMotion=true;
+                    }
+                }
+#endif
                 // No block search: previous color only rejects mismatching
                 // history (objects, particles, disocclusion, and HUD).
                 vec2 oldPixel=vec2(p)+motionPx+jitterDelta;
@@ -190,15 +205,18 @@ void main() {
 #ifdef TLOU_STENCIL
             bool marked=valid && (bits & 0x50u)!=0u && reprojected &&
                         (flags & 6u)==0u && all(equal(src,size));
-            vec2 fine=smallMotion(lane,origin,size,marked,motionPx);
-            if(marked && mismatch<=0.12) motionPx+=fine;
+            // Native geometry mode never invents motion for unmatched draws.
+            if ((flags & 32u)==0u) {
+                vec2 fine=smallMotion(lane,origin,size,marked,motionPx);
+                if(marked && mismatch<=0.12) motionPx+=fine;
+            }
             // Stencil marks possible object motion, not permanent reactivity.
             // Stable surfaces need the full jitter sequence for reconstruction.
             if ((bits & 0x50u)!=0u) {
-                bool confident=false;
+                bool confident=geometryMotion;
                 // HDR inputs share the render extent and linear-light encoding.
                 // Refine only a mismatching character pixel, not the whole frame.
-                if ((flags & 6u)==0u && reprojected && mismatch>0.12 &&
+                if ((flags & 32u)==0u && (flags & 6u)==0u && reprojected && mismatch>0.12 &&
                     all(equal(src,size))) {
                     ivec2 center=ivec2(round(vec2(p)+motionPx+jitterDelta));
                     if(all(greaterThanEqual(center,ivec2(4))) &&

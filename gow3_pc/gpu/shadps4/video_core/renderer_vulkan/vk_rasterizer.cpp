@@ -47,6 +47,7 @@
 #include "video_core/renderer_vulkan/tlou_adpf.h"
 #include "video_core/renderer_vulkan/tlou_fsr_fxaa.h"
 #include "video_core/host_shaders/tlou_edges_comp.h"
+#include "video_core/host_shaders/tlou_pack_comp.h"
 #include "video_core/renderer_vulkan/tlou_readback_hot_stats.h"
 #include "video_core/renderer_vulkan/tlou_srt_batch_plan.h"
 #include "video_core/renderer_vulkan/tlou_cpu_phase_sample.h"
@@ -2948,6 +2949,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     bind_prepared = used_prepared;
     motion_draw = pipeline->GetGraphicsKey().motion_vectors;
     motion_geometry = 0;
+    push_data.motion_param=0;
 
     cpu_sample.Phase(1);
     PrepareRenderState(pipeline);
@@ -3037,6 +3039,16 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                                                                     buffer.GetSize());
         }
         if (character_draw && !motion_geometry) {
+            if (std::getenv("TLOU_NATIVE_OBJECT_MOTION")) {
+                // Require a stream identity, not just identical mesh sizes.
+                for (const auto& resource:vs.buffers) {
+                    if (resource.IsSpecial()) continue;
+                    const auto buffer=resource.GetSharp(vs);
+                    if (!buffer.Valid() || buffer.GetStride()==16) continue;
+                    const auto address=buffer.base_address;
+                    hash=XXH3_64bits_withSeed(&address,sizeof(address),hash);
+                }
+            }
             motion_geometry = hash;
         }
     }
@@ -3330,6 +3342,7 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     // Indirect arguments may be GPU-written: leave these draws on camera fallback.
     motion_draw = false;
     motion_geometry = 0;
+    push_data.motion_param=0;
     PrepareRenderState(pipeline);
     if (upscaler->Enabled() && std::popcount(pipeline->GetGraphicsKey().mrt_mask) == 1) {
         const auto& viewport = Regs().viewports[0];
@@ -3777,7 +3790,9 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
             if (!fsr_edges_attempted) {
                 fsr_edges_attempted = true;
                 const auto device = instance.GetDevice();
-                const auto module = CompileSPV(TLOU_EDGES_COMP, device);
+                const bool directional=std::getenv("TLOU_FSR_DIRECTIONAL_RESOLVE")!=nullptr;
+                const auto module = directional ? CompileSPV(TLOU_EDGES_COMP,device) :
+                                                 CompileSPV(TLOU_PACK_COMP,device);
                 auto [result, edges] = device.createComputePipelineUnique(
                     vk::PipelineCache{}, vk::ComputePipelineCreateInfo{
                         .stage = {.stage = vk::ShaderStageFlagBits::eCompute,
@@ -3785,8 +3800,8 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
                         .layout = pipeline->GetLayout()});
                 device.destroyShaderModule(module);
                 if (result==vk::Result::eSuccess) fsr_edges_pipeline=std::move(edges);
-                std::printf("TLOU FSR directional resolve: %ux%u active=%d\n",
-                    extent.width,extent.height,int(bool(fsr_edges_pipeline)));
+                std::printf("TLOU FSR final resolve: %s %ux%u active=%d\n",
+                    directional?"directional":"pack-only",extent.width,extent.height,int(bool(fsr_edges_pipeline)));
             }
             if (fsr_edges_pipeline) handle=*fsr_edges_pipeline;
         }

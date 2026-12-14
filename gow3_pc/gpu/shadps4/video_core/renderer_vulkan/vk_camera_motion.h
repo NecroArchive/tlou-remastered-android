@@ -36,6 +36,8 @@ public:
     }
     /// This frame's object motion image (after RecordMotion), for the debug view; or null.
     vk::ImageView ObjectMotionView() const noexcept;
+    vk::ImageView PrepareObjectMotion(vk::CommandBuffer, u32 width, u32 height, bool& valid);
+    void AdvanceObjectFrame(bool invalidate);
     vk::Image ObjectMotionImage(u32 width, u32 height) const noexcept;
 
     void SetJitter(std::array<float, 2> value) noexcept {

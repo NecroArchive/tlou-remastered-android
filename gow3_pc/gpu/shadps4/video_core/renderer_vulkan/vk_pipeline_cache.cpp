@@ -1648,8 +1648,19 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
         const bool stencil_gbuffer = Shader::MotionVectors::stencil_gate && bound >= 1 &&
                                        regs.depth_control.stencil_enable &&
                                        regs.depth_control.depth_write_enable;
+        static const bool tlou_geometry=std::getenv("TLOU_NATIVE_OBJECT_MOTION")!=nullptr;
+        static const auto tlou_extent=[] {
+            std::array<u32,2> result{1920,1080};
+            if (const char* size=std::getenv("GOW3_SCENE_SIZE"))
+                std::sscanf(size,"%ux%u",&result[0],&result[1]);
+            return result;
+        }();
+        const bool tlou_scene=stencil_gbuffer && regs.num_interp<30 &&
+            regs.depth_control.depth_enable &&
+            std::abs(std::abs(regs.viewports[0].xscale)*2.f-float(tlou_extent[0]))<8.f &&
+            std::abs(std::abs(regs.viewports[0].yscale)*2.f-float(tlou_extent[1]))<8.f;
         motion_possible = Shader::MotionVectors::positions_address != 0 &&
-                          (bound >= 5 || stencil_gbuffer) &&
+                          (tlou_geometry ? tlou_scene : (bound >= 5 || stencil_gbuffer)) &&
                           !regs.color_buffers[Shader::MotionVectors::Output] &&
                           regs.depth_buffer.DepthValid() &&
                           regs.depth_buffer.NumSamples() == 1 && !regs.IsClipDisabled() &&

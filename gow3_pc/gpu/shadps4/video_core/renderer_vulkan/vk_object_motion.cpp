@@ -58,6 +58,13 @@ ObjectMotion::ObjectMotion(const Instance& instance_, Scheduler& scheduler_)
         std::puts("Object motion: off (enable in menu or GOW3_OBJECT_MOTION=1)");
         return;
     }
+    const auto limits=instance.GetPhysicalDevice().getProperties().limits;
+    if (std::getenv("TLOU_NATIVE_OBJECT_MOTION") &&
+        (limits.maxColorAttachments<=Shader::MotionVectors::Output ||
+         limits.maxVertexOutputComponents<128 || limits.maxFragmentInputComponents<128)) {
+        std::puts("TLOU native object motion: insufficient attachment/varying limits");
+        return;
+    }
     const auto& features = instance.GetPhysicalDevice().getFeatures();
     if (!features.vertexPipelineStoresAndAtomics) {
         std::printf("Object motion: vertexPipelineStoresAndAtomics unsupported, off\n");
@@ -233,9 +240,10 @@ vk::ImageView ObjectMotion::PrepareRead(vk::CommandBuffer cmdbuf, u32 width, u32
                                         bool& valid) {
     EnsureImage(std::max(image_width, 1u), std::max(image_height, 1u));
     // The scene fills the top left of targets that can be larger (aligned ones).
+    const bool exact = std::getenv("TLOU_NATIVE_OBJECT_MOTION") != nullptr;
     valid = written && width <= image_width && height <= image_height &&
-            (width == image_width || Shader::MotionVectors::stencil_gate) &&
-            (height == image_height || Shader::MotionVectors::stencil_gate);
+            (width == image_width || (!exact && Shader::MotionVectors::stencil_gate)) &&
+            (height == image_height || (!exact && Shader::MotionVectors::stencil_gate));
     const vk::ImageMemoryBarrier2 barrier{
         .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
         .srcAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,

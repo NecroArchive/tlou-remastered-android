@@ -6,6 +6,7 @@
 layout(local_size_x=8,local_size_y=8) in;
 layout(binding=1) uniform texture2D sourceImage;
 layout(binding=2) uniform writeonly image2D outputImage;
+#ifndef TLOU_FSR_PACK_ONLY
 shared vec4 patchData[144];
 vec4 readPixel(int i) { return patchData[i]; }
 vec2 gradient(int i) {
@@ -63,3 +64,12 @@ void main() {
     result=clamp(result+(result-avg)*detail*(0.24+(0.28+0.26*ridge)*coherence),max(lo-margin,vec3(0)),hi+margin);
     imageStore(outputImage,p,vec4(result.bgr,0));
 }
+
+#else
+void main() {
+    ivec2 p=ivec2(gl_GlobalInvocationID.xy);
+    if(any(greaterThanEqual(p,textureSize(sourceImage,0)))) return;
+    // Same verified guest RGB10 conversion, without a second AA filter.
+    imageStore(outputImage,p,vec4(texelFetch(sourceImage,p,0).bgr,0));
+}
+#endif

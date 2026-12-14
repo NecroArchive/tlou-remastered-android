@@ -370,6 +370,11 @@ public final class GameActivity extends Activity {
             env.put("GOW3_SCREEN_H",String.valueOf(getResources().getDisplayMetrics().heightPixels));
             env.put("GOW3_DISPLAY_HZ",String.valueOf(Math.round(getWindowManager().getDefaultDisplay().getRefreshRate())));
             env.put("GOW3_GPU_USER_DIR",state.getAbsolutePath());
+            File stages=new File(state,"fsr-stages");
+            File trigger=new File(stages,"request");
+            trigger.delete(); // never carry an unconsumed request into another game session
+            env.put("TLOU_STAGE_TRIGGER",trigger.getAbsolutePath());
+            env.put("GOW3_DUMP_DIR",stages.getAbsolutePath());
             env.put("TLOU_FRAME_SUMMARY","1");
             env.put("GOW3_VSYNC","1");
             PortSettings.environment(this,env,nativeAot==null?null:nativeAot.compiledResolution);

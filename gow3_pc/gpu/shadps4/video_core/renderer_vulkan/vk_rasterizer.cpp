@@ -3812,6 +3812,20 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     DebugState.IncDispatch();
 
     ResetBindings(true);
+    // The verified passes read and write distinct surfaces. Capture both
+    // sides after dispatch so descriptor layouts are never changed mid-bind.
+    if (upscaler->CapturingStages() &&
+        (cs.pgm_hash==0x01c6d4a7 || cs.pgm_hash==0x15d34dcb)) {
+        for (const auto& resource:cs.images) {
+            const auto sharp=resource.GetSharp(cs);
+            if (!sharp.Valid() || !sharp.Address()) continue;
+            if (cs.pgm_hash==0x01c6d4a7 && resource.is_written) continue;
+            VideoCore::TextureCache::ImageDesc desc(sharp,resource);
+            const char* label=cs.pgm_hash==0x01c6d4a7 ? "post" :
+                (resource.is_written ? "fxaa" : "prefxaa");
+            upscaler->CaptureStage(texture_cache.FindImage(desc),label);
+        }
+    }
     // PC frame hook: exact tonemap writer, after dispatch writes are tracked.
     if (upscaler->UnifiedFsr() && cs.pgm_hash==0x15d34dcb) {
         for (const auto& resource:cs.images) {

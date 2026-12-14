@@ -181,6 +181,17 @@ final class PortMenu {
             case "home":
                 heading(inGame?"DURANTE O JOGO":"MENU");
                 row("Vídeo e tela",()->go("video"));
+                if(PortSettings.fsr3(prefs)) {
+                    action("Capturar etapas do FSR",()->{
+                        String result=RunLog.requestFsrStages(activity);
+                        Toast.makeText(activity,result,Toast.LENGTH_LONG).show();
+                    });
+                    int count=RunLog.stageCount(activity);
+                    if(count>0) {
+                        heading("Captura FSR · "+count+" de 10 arquivos");
+                        action("Exportar logs com captura",actions::exportLogs);
+                    }
+                }
                 screenMode(); // separate one-tap fit and fill actions in the main in-game menu
                 row("Patches",()->go("patches"));
                 row("Idioma e interface",()->go("settings"));

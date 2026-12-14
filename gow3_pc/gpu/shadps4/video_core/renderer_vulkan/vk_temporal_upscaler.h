@@ -135,6 +135,8 @@ public:
     bool ResolveUnifiedScene(VideoCore::ImageId frame, Display& display, bool srgb, bool sdr);
     void OnUnifiedCompute(VideoCore::ImageId frame);
     void OnUnifiedHdr(VideoCore::ImageId scene);
+    bool CapturingStages() const { return capture_stages; }
+    void CaptureStage(VideoCore::ImageId id, const char* name);
     bool NativeHdr() const { return unified_fsr && (host_scene_fsr ||
         (render_width==target_width && render_height==target_height)); }
     vk::ImageView UnifiedPresentView(vk::Image image, vk::Format format);
@@ -225,6 +227,7 @@ private:
     bool failed = false;
     u64 trigger_hash = 0x9a9cf8a9;
     VideoCore::ImageId scene_color{};
+    bool capture_stages = false;
     bool hdr_written = false;
     bool direct_hdr_output = false;
     u32 direct_hdr_frames = 0;

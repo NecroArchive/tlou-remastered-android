@@ -135,9 +135,15 @@ void DumpImages(const Instance& instance, Scheduler& scheduler, vk::CommandBuffe
             [allocator = instance.GetAllocator(), buffer, allocation, info, size,
              file = std::string{path}] {
                 vmaInvalidateAllocation(allocator, allocation, 0, VK_WHOLE_SIZE);
-                if (FILE* f = std::fopen(file.c_str(), "wb")) {
-                    std::fwrite(info.pMappedData, 1, size, f);
-                    std::fclose(f);
+                const auto tmp = file + ".part";
+                if (info.pMappedData) {
+                    if (FILE* f = std::fopen(tmp.c_str(), "wb")) {
+                        const auto written = std::fwrite(info.pMappedData, 1, size, f);
+                        const int closed = std::fclose(f);
+                        if (written == size && !closed && !std::rename(tmp.c_str(), file.c_str()))
+                            std::printf("Dump saved: %s\n",file.c_str());
+                        else std::remove(tmp.c_str());
+                    }
                 }
                 vmaDestroyBuffer(allocator, buffer, allocation);
             });
@@ -439,6 +445,7 @@ bool TemporalUpscaler::OnFrameStart() {
     tonemap_pending = false;
     ui_phase = false;
     ui_read_barrier = false;
+    capture_stages = false;
     hdr_written = false;
     done_this_frame = false;
     ldr_target = {};
@@ -559,7 +566,7 @@ bool TemporalUpscaler::EnsureResources(u32 w, u32 h, u32 ow, u32 oh, bool hdr) {
         .arrayLayers = 1,
         .samples = vk::SampleCountFlagBits::e1,
         .tiling = vk::ImageTiling::eOptimal,
-        .usage = vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled,
+        .usage = vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferSrc,
         .initialLayout = vk::ImageLayout::eUndefined,
     });
     output_image = VideoCore::UniqueImage(device, allocator);
@@ -616,14 +623,14 @@ bool TemporalUpscaler::EnsureResources(u32 w, u32 h, u32 ow, u32 oh, bool hdr) {
     if (unified_fsr) {
         for (u32 i = 0; i < 2; ++i) {
             make_image(unified_history[i], unified_views[i], vk::Format::eR16G16B16A16Sfloat,
-                       vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled);
+                       vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferSrc);
         }
     }
     make_image(opaque_image, opaque_view, vk::Format::eR16G16B16A16Sfloat,
                vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eTransferDst |
                    vk::ImageUsageFlagBits::eTransferSrc);
     make_image(reactive_image, reactive_view, vk::Format::eR8Unorm,
-               vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled);
+               vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferSrc);
     for (u32 i = 0; i < taa_history.size(); ++i) {
         taa_history_views[i].reset();
         taa_history[i] = VideoCore::UniqueImage{};
@@ -1595,6 +1602,28 @@ void TemporalUpscaler::EncodeUnifiedDisplay(DisplayImage& source, DisplayImage& 
 
 // Native AA, like PC: reconstruct the actual RGBA16F source of 8bfb95d1,
 // then let all original exposure, postprocess and HUD passes run on it.
+void TemporalUpscaler::CaptureStage(VideoCore::ImageId id, const char* name) {
+    if (!capture_stages || !id) return;
+    auto& image = texture_cache.GetImage(id);
+    const auto& ci = image.backing->image.image_ci;
+    if (ci.extent.width != target_width || ci.extent.height != target_height ||
+        ci.samples != vk::SampleCountFlagBits::e1 ||
+        !(ci.usage & vk::ImageUsageFlagBits::eTransferSrc)) return;
+    const char* format = ci.format == vk::Format::eR16G16B16A16Sfloat ? "rgba16f" :
+        ci.format == vk::Format::eB10G11R11UfloatPack32 ? "b10g11r11" :
+        ci.format == vk::Format::eA2B10G10R10UnormPack32 ? "a2b10g10r10" : nullptr;
+    if (!format) return;
+    scheduler.EndRendering();
+    runtime.Transit(&image, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eTransfer,
+                    vk::AccessFlagBits2::eTransferRead);
+    runtime.FlushBarriers();
+    DumpImages(instance,scheduler,scheduler.CommandBuffer(),0,
+        {{image.GetImage(),target_width,target_height,
+          ci.format==vk::Format::eR16G16B16A16Sfloat ? 8u : 4u,name,format}});
+    std::printf("TLOU FSR stage %s frame=%llu guest=%llx format=%s\n",name,
+        (unsigned long long)frame_id,(unsigned long long)image.info.guest_address,format);
+}
+
 void TemporalUpscaler::OnUnifiedHdr(VideoCore::ImageId scene) {
     if (!NativeHdr() || done_this_frame || !scene) return;
     auto& color=texture_cache.GetImage(scene);
@@ -1644,6 +1673,7 @@ void TemporalUpscaler::OnUnifiedHdr(VideoCore::ImageId scene) {
                     target_width,target_height);
     ui_phase=false;
     hdr_written = true;
+    if (capture_stages) CaptureStage(scene,"fsr");
     ++native_hdr_frames;
     if(host_scene_fsr && native_hdr_frames%300==0) scene_targets.ReportCopies();
     if (const char* trace=std::getenv("TLOU_FSR_NATIVE_TRACE");trace && trace[0]=='1' &&
@@ -1671,6 +1701,7 @@ void TemporalUpscaler::FinishUnifiedFrame() {
 // boundary is unavailable (e.g. different guest variant/driver), keep the
 // previously validated VideoOut path.
 bool TemporalUpscaler::ResolveUnifiedScene(VideoCore::ImageId frame, Display& display, bool srgb, bool sdr) {
+    if (capture_stages) CaptureStage(frame,"videoout");
     const auto& c = texture_cache.GetImage(frame).info;
     if (!compute_composite_seen) {
         if (unified_srgb != srgb) reset = true;
@@ -2267,6 +2298,23 @@ void TemporalUpscaler::RunScaled(bool hdr, bool include_composite) {
             vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderWrite,
             vk::ImageLayout::eGeneral, all, vk::AccessFlagBits2::eShaderRead);
 
+    // Capture one non-reset frame on explicit user request. All motion inputs
+    // are still in GENERAL and the SDK has not touched them yet.
+    static const char* trigger = std::getenv("TLOU_STAGE_TRIGGER");
+    if (hdr && unified_fsr && native_motion && !reset && trigger &&
+        native_hdr_frames % 12 == 0 && std::remove(trigger)==0) {
+        capture_stages = true;
+        std::printf("TLOU FSR stages: SDK frame=%llu jitter=%f,%f size=%ux%u -> %ux%u\n",
+            (unsigned long long)frame_id,jitter[0],jitter[1],w,h,ow,oh);
+        DumpImages(instance,scheduler,cmdbuf,0,{
+            {color_image,w,h,8,"input","rgba16f"},
+            {vk::Image(unified_history[history_slot]),w,h,8,"previous","rgba16f"},
+            {vk::Image(motion_image),w,h,4,"motion","rg16f"},
+            {vk::Image(reactive_image),w,h,1,"mask","r8"}});
+        if (depth.usage_flags & vk::ImageUsageFlagBits::eTransferSrc)
+            DumpImages(instance,scheduler,cmdbuf,0,{{depth_image,w,h,4,"depth","d32f",
+                vk::ImageAspectFlagBits::eDepth}});
+    }
     MarkUnifiedTiming(cmdbuf, timing_slot, 1);
     const auto now = std::chrono::steady_clock::now();
     float frame_ms = std::chrono::duration<float, std::milli>(now - last_frame).count();

@@ -82,6 +82,34 @@ final class RunLog {
             }catch(IOException e){failure(c,"Rotação da captura "+name,e);}
         }
     }
+    // Only one requested game frame. No screen recording or automatic upload.
+    private static boolean stageName(String name) {
+        return name.matches("f000_(input|previous|motion|mask|depth|fsr|post|prefxaa|fxaa|videoout)_[0-9]{3,4}x[0-9]{3,4}_(rgba16f|rg16f|r8|d32f|b10g11r11|a2b10g10r10)\\.raw");
+    }
+    static int stageCount(Context c) {
+        File[] files=new File(c.getFilesDir(),"tlou/fsr-stages").listFiles();
+        int count=0;
+        if(files!=null)for(File f:files)if(stageName(f.getName()) && f.length()>0)count++;
+        return count;
+    }
+    static String requestFsrStages(Context c) {
+        File dir=new File(c.getFilesDir(),"tlou/fsr-stages");
+        if(!dir.isDirectory() && !dir.mkdirs()) return "Falha ao criar pasta da captura.";
+        File trigger=new File(dir,"request");
+        if(trigger.exists())return "Captura pendente. Volte ao jogo com FSR ativo.";
+        try {
+            File[] files=dir.listFiles();
+            if(files!=null)for(File f:files) {
+                if(stageName(f.getName()) && !f.delete())throw new IOException("Captura anterior ocupada");
+            }
+            if(!trigger.createNewFile())throw new IOException("Pedido de captura não criado");
+            write(c,"Captura manual das etapas do FSR solicitada.");
+            return "Captura solicitada. Jogue por 5 segundos e exporte os logs com a captura.";
+        } catch(IOException e) {
+            failure(c,"Captura FSR",e);
+            return "Não foi possível iniciar a captura.";
+        }
+    }
     static void export(Context c,OutputStream output) throws IOException {
         try(ZipOutputStream zip=new ZipOutputStream(output)) {
             List<String> paths=new ArrayList<>(Arrays.asList(
@@ -104,6 +132,11 @@ final class RunLog {
                 paths.add("tlou/"+name);
                 paths.add("tlou/"+PREVIOUS_SHADER_DIR+"/"+name);
             }
+            File[] stages=new File(c.getFilesDir(),"tlou/fsr-stages").listFiles();
+            if(stages!=null) for(File file:stages) {
+                if(stageName(file.getName()) && file.isFile() && file.length()>0 &&
+                    file.length()<=1920L*1080*8) paths.add("tlou/fsr-stages/"+file.getName());
+            }
             for(String path:paths) {
                 File file=new File(c.getFilesDir(),path);if(!file.isFile())continue;
                 zip.putNextEntry(new ZipEntry(path));
@@ -111,7 +144,7 @@ final class RunLog {
                     // Long gameplay reports keep four times the former
                     // runtime log tail. Binary captures must remain intact.
                     long limit=path.startsWith("tlou/runtime")?16L*1024*1024:4L*1024*1024;
-                    if(!path.endsWith(".spv"))in.seek(Math.max(0,in.length()-limit));
+                    if(!path.endsWith(".spv") && !path.endsWith(".raw"))in.seek(Math.max(0,in.length()-limit));
                     byte[] bytes=new byte[65536];int n;while((n=in.read(bytes))!=-1)zip.write(bytes,0,n);
                 }
                 zip.closeEntry();

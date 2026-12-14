@@ -133,7 +133,7 @@ vk::ImageView SceneTargets::ReadStencil(VideoCore::ImageId id) {
     return *e.stencil_view;
 }
 
-void SceneTargets::NativeAccess(VideoCore::Image& image, vk::AccessFlags2 access) {
+void SceneTargets::NativeAccess(VideoCore::Image& image, vk::AccessFlags2 access, bool depth_only_read) {
     if (copying || !image.scene_proxy) return; // most images never had a proxy
     constexpr auto writes = vk::AccessFlagBits2::eShaderWrite | vk::AccessFlagBits2::eTransferWrite |
         vk::AccessFlagBits2::eColorAttachmentWrite | vk::AccessFlagBits2::eDepthStencilAttachmentWrite |
@@ -143,7 +143,10 @@ void SceneTargets::NativeAccess(VideoCore::Image& image, vk::AccessFlags2 access
         const auto it = entries.find(Key(image.image_uid, level));
         if (it == entries.end()) continue;
         auto& entry = *it->second;
-        if (entry.state.dirty) Copy(entry, image, true);
+        const bool z_only = depth_only_read && image.info.props.is_depth &&
+                            access == vk::AccessFlagBits2::eShaderRead;
+        if (entry.state.NeedsResolve(z_only)) Copy(entry, image, true);
+        else if (entry.state.dirty) ++depth_reuse;
         if (access & writes) entry.state.NativeWrite();
     }
 }
@@ -163,9 +166,10 @@ void SceneTargets::Transition(Entry& e, vk::ImageAspectFlags aspect, vk::ImageLa
     e.layout = layout;
 }
 void SceneTargets::ReportCopies() {
-    std::printf("TLOU FSR proxy: fill=%llu resolve=%llu depth=%llu dst-pixels=%llu clear-discard=%llu (interval)\n",
+    std::printf("TLOU FSR proxy: fill=%llu resolve=%llu depth=%llu dst-pixels=%llu clear-discard=%llu depth-reuse=%llu (interval)\n",
         (unsigned long long)copy_fill,(unsigned long long)copy_resolve,(unsigned long long)copy_depth,
-        (unsigned long long)copy_pixels,(unsigned long long)clear_discard);
+        (unsigned long long)copy_pixels,(unsigned long long)clear_discard,(unsigned long long)depth_reuse);
+    depth_reuse=0;
     copy_fill=copy_resolve=copy_depth=copy_pixels=clear_discard=0;
 }
 void SceneTargets::Copy(Entry& e, VideoCore::Image& original, bool to_native) {
@@ -460,7 +464,7 @@ vk::ImageView SceneTargets::View(Entry& e, const VideoCore::Image& original,
 }
 SceneTargets::Target SceneTargets::Attachment(VideoCore::ImageId id,
                                                const VideoCore::ImageViewInfo& info, bool full_clear,
-                                               bool read_only_depth) {
+                                               bool read_only_depth, bool stencil_only) {
     auto& original = *lookup(id, 0);
     auto& e = Get(id, info.range.base.level,full_clear);
     const bool depth = original.info.props.is_depth;
@@ -476,7 +480,8 @@ SceneTargets::Target SceneTargets::Attachment(VideoCore::ImageId id,
     }
     // A depth test without clears, depth writes or stencil cannot dirty
     // a previously resolved surface. Preserve any already pending write.
-    if (!depth || !read_only_depth || full_clear) e.state.ProxyWrite();
+    if (!depth || !read_only_depth || full_clear)
+        e.state.ProxyWrite(depth && stencil_only && !full_clear);
     auto attachment_info = info;
     attachment_info.is_storage = true; // include stencil in attachment views
     return {e.image, View(e, original, attachment_info), e.layout, e.image.image_ci.usage};

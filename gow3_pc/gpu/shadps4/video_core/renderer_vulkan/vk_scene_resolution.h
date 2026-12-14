@@ -44,12 +44,12 @@ public:
         vk::ImageUsageFlags usage;
     };
     Target Attachment(VideoCore::ImageId, const VideoCore::ImageViewInfo&, bool full_clear=false,
-                      bool read_only_depth=false);
+                      bool read_only_depth=false, bool stencil_only=false);
     void ReportCopies();
     Target Read(VideoCore::ImageId, const VideoCore::ImageViewInfo&,
                 vk::PipelineStageFlags2 = vk::PipelineStageFlagBits2::eComputeShader,
                 vk::AccessFlags2 = vk::AccessFlagBits2::eShaderRead);
-    void NativeAccess(VideoCore::Image&, vk::AccessFlags2);
+    void NativeAccess(VideoCore::Image&, vk::AccessFlags2, bool depth_only_read=false);
     /// The proxy of `image` for sampling when it holds the current content (else nullopt: the
     /// native image is current). Transitions only after other use (attachment, copy).
     /// Mipmapped targets have one proxy per level: views of one level only.
@@ -107,7 +107,7 @@ private:
     SceneResolution::Size guest_size;
     std::unordered_map<u64, std::unique_ptr<Entry>> entries; ///< by Key(uid, level)
     std::unordered_set<u64> tracked; ///< uids with proxies
-    u64 copy_fill=0,copy_resolve=0,copy_depth=0,copy_pixels=0,clear_discard=0;
+    u64 depth_reuse=0, copy_fill=0,copy_resolve=0,copy_depth=0,copy_pixels=0,clear_discard=0;
     bool copying = false;
     bool force_stencil_bits = false; ///< test the portable resampler on any driver
     u64 generation = 0;

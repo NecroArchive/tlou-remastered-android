@@ -334,9 +334,9 @@ void Runtime::InlineWords(const VideoCore::Buffer* dst, u64 offset, std::span<co
 
 bool Runtime::Transit(VideoCore::Image* image, vk::ImageLayout dst_layout,
                       vk::PipelineStageFlags2 dst_stage, vk::AccessFlags2 dst_access,
-                      std::optional<VideoCore::SubresourceRange> subres_range) {
+                      std::optional<VideoCore::SubresourceRange> subres_range, bool depth_only_read) {
     BeforeImageAccess();
-    if (scene_targets) scene_targets->NativeAccess(*image, dst_access);
+    if (scene_targets) scene_targets->NativeAccess(*image, dst_access, depth_only_read);
     const size_t prev_num_barriers = static_cast<size_t>(image_barriers.size());
     // gow3 diagnostics (GOW3_TRACE_IMAGE=<hex guest address>): this image's transitions.
     static const u64 trace_address = [] {

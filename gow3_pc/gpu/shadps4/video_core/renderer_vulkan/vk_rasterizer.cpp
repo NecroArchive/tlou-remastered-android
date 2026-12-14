@@ -7204,7 +7204,9 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                                                 : vk::ImageLayout::eShaderReadOnlyOptimal;
                     barrier |= runtime.Transit(
                         &image, new_layout, vk::PipelineStageFlagBits2::eAllCommands,
-                        vk::AccessFlagBits2::eShaderRead, desc.view_info.range);
+                        vk::AccessFlagBits2::eShaderRead, desc.view_info.range,
+                        image.info.props.is_depth && upscaler->HostSceneFsr() &&
+                            LiverpoolToVK::IsFormatDepthCompatible(desc.view_info.format));
                 }
             }
             image.usage.storage |= is_storage;
@@ -7797,7 +7799,10 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
             const auto target = scene_targets->Attachment(image_id, desc.view_info,
                 upscaler->HostSceneFsr() && full_clear,
                 upscaler->HostSceneFsr() && !is_depth_clear && !is_stencil_clear &&
-                    !regs.depth_control.depth_write_enable && !regs.depth_control.stencil_enable);
+                    !regs.depth_control.depth_write_enable && !regs.depth_control.stencil_enable,
+                upscaler->HostSceneFsr() && has_stencil && !is_depth_clear &&
+                    !regs.depth_control.depth_write_enable &&
+                    (is_stencil_clear || regs.depth_control.stencil_enable));
             attachment.image_view = target.view;
             attachment.image_layout = target.layout;
         }

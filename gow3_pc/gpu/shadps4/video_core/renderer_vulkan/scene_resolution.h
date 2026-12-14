@@ -37,9 +37,18 @@ constexpr Size Unpack(uint32_t packed) {
 // need a resolve after proxy writes; native writes invalidate the cached proxy.
 struct Coherence {
     bool valid = false, dirty = false;
-    void ProxyWrite() { valid = dirty = true; }
-    void CopiedToProxy() { valid = true; dirty = false; }
-    void Resolved() { dirty = false; }
-    void NativeWrite() { valid = dirty = false; }
+    // A stencil-only draw can leave native Z current. Never clear an
+    // earlier pending depth write until both aspects have been resolved.
+    bool stencil_only = false;
+    void ProxyWrite(bool only_stencil = false) {
+        stencil_only = only_stencil && (!dirty || stencil_only);
+        valid = dirty = true;
+    }
+    bool NeedsResolve(bool depth_only_read) const {
+        return dirty && !(depth_only_read && stencil_only);
+    }
+    void CopiedToProxy() { valid = true; dirty = stencil_only = false; }
+    void Resolved() { dirty = stencil_only = false; }
+    void NativeWrite() { valid = dirty = stencil_only = false; }
 };
 } // namespace Vulkan::SceneResolution

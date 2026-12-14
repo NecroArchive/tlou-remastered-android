@@ -65,6 +65,9 @@ void main() {
         float mismatch=0.0;
         bool reprojected=false;
         if (!resetHistory) {
+#ifdef TLOU_STENCIL
+            uint bits=texelFetch(nativeStencil,p,0).r;
+#endif
             float d=texelFetch(nativeDepth,p,0).r;
             vec2 uv=(vec2(p)+0.5-currentJitter.xy)/vec2(size);
             float z=camera[2].y/(d-camera[2].x);
@@ -90,18 +93,39 @@ void main() {
                     // Nearest rounding toggles the mask on static edges as jitter advances.
                     ivec2 lo=ivec2(floor(oldPixel)), hi=min(lo+1,size-1);
                     vec2 f=fract(oldPixel);
-                    vec3 previous=mix(
-                        mix(texelFetch(previousFrame,lo,0).rgb,
-                            texelFetch(previousFrame,ivec2(hi.x,lo.y),0).rgb,f.x),
-                        mix(texelFetch(previousFrame,ivec2(lo.x,hi.y),0).rgb,
-                            texelFetch(previousFrame,hi,0).rgb,f.x),f.y);
-                    mismatch=smoothstep(0.04,0.24,abs(luma(c.rgb)-luma(previous)));
+                    // Compare in the same perceptual space, but keep the
+                    // four linear samples for the subpixel support interval.
+                    const vec3 weights=vec3(0.2126,0.7152,0.0722);
+                    vec4 taps=vec4(dot(texelFetch(previousFrame,lo,0).rgb,weights),
+                        dot(texelFetch(previousFrame,ivec2(hi.x,lo.y),0).rgb,weights),
+                        dot(texelFetch(previousFrame,ivec2(lo.x,hi.y),0).rgb,weights),
+                        dot(texelFetch(previousFrame,hi,0).rgb,weights));
+                    float previous=sqrt(max(0.0,mix(mix(taps.x,taps.y,f.x),
+                                                    mix(taps.z,taps.w,f.x),f.y)));
+                    float currentLuma=luma(c.rgb);
+                    float error=abs(currentLuma-previous);
+                    // A static edge may alternate between the two sides of
+                    // a texel under jitter. Do not reject it just because a
+                    // bilinear estimate blends both sides. Exclude characters,
+                    // camera motion and changes outside the sampled range.
+                    if (dot(motionPx,motionPx)<0.0625 &&
+                        dot(jitterDelta,jitterDelta)>0.0001 && error>0.04
+#ifdef TLOU_STENCIL
+                        && (bits & 0x50u)==0u
+#endif
+                    ) {
+                        vec2 low=min(taps.xy,taps.zw), high=max(taps.xy,taps.zw);
+                        float lower=sqrt(max(0.0,min(low.x,low.y)));
+                        float upper=sqrt(max(0.0,max(high.x,high.y)));
+                        float outside=abs(currentLuma-clamp(currentLuma,lower,upper));
+                        error=max(outside,error*0.15);
+                    }
+                    mismatch=smoothstep(0.04,0.24,error);
                 }
             } else mismatch=1.0;
 #ifdef TLOU_STENCIL
             // Mark only PC-identified character stencil bits. A conservative
             // reactive floor/boost rejects more history during animation.
-            uint bits=texelFetch(nativeStencil,p,0).r;
             if ((bits & 0x50u)!=0u) {
                 bool confident=false;
                 // HDR inputs share the render extent and linear-light encoding.

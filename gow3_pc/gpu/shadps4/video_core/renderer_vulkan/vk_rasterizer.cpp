@@ -5080,7 +5080,11 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
     // Bind resource buffers and textures.
     Shader::Backend::Bindings binding{};
     push_data = MakeUserData(Regs());
-    if (!HelperEligible(pipeline)) {
+    // Native velocity producer: resolve its exact depth on the recording
+    // thread, not on the parallel helper. All other draws retain the fast path.
+    const auto* native_ps = pipeline->IsCompute() ? nullptr : pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+    const bool native_velocity = native_ps && native_ps->pgm_hash == 0xdbdfaf50 && upscaler->UnifiedFsr();
+    if (native_velocity || !HelperEligible(pipeline)) {
         ++helper_serial;
         for (const auto* stage : pipeline->GetStages()) {
             if (!stage) {
@@ -5944,6 +5948,13 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
     const bool capture_active = FrameCapture::Active();
     const bool bone_trace = VideoCore::BufferCache::BoneTraceEnabled();
     const bool traced_stage = TracedShader(stage.pgm_hash);
+    const bool native_velocity = stage.pgm_hash == 0xdbdfaf50 && upscaler->UnifiedFsr();
+    const auto read_native_camera = [&](VAddr address,u64 size) {
+        if (!native_velocity || size != 320 || !address) return;
+        TlouNativeCamera::Constants constants{};
+        if (memory->TryReadBacking(address,constants.data(),sizeof(constants)))
+            upscaler->OnNativeMotionConstants(constants);
+    };
     // Hoist a stable per-stage user-data view only, never a V# value.
     static const bool hoist_flat = [] {
         const char* env = std::getenv("TLOU_HOIST_SHARP_FLAT");
@@ -6067,6 +6078,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                                      reinterpret_cast<const void*>(ring->address), ring->size);
             }
             if (!desc.IsSpecial()) {
+                read_native_camera(ring->address,ring->size);
                 if (ring->size == 864 && gbuffer_draw &&
                     memory->IsValidGpuMapping(ring->address, 0)) {
                     camera_motion->OnConstants(reinterpret_cast<const float*>(ring->address));
@@ -6140,6 +6152,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
             const auto vsharp =
                 prepared ? prepared->buffer_sharps[buffer_index] : (hoist_flat ? desc.GetSharp(stage, flat_data) : desc.GetSharp(stage));
             if (sample_bind) hot.sharp_ns += Detail::ThreadCpuSampleClock::CpuNs() - sharp_start;
+            read_native_camera(vsharp.base_address,vsharp.GetSize());
             if (vsharp.GetSize() == 864 && gbuffer_draw &&
                 memory->IsValidGpuMapping(vsharp.base_address, 0)) {
                 camera_motion->OnConstants(reinterpret_cast<const float*>(vsharp.base_address));
@@ -6755,7 +6768,8 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
     }
     const u32 first_image_idx = image_infos.size();
     TextureSet* set_slot = nullptr;
-    if (!on_helper && BindTexturesFromSet(stage, prepared, first_image_idx, barrier, set_slot)) {
+    const bool native_velocity = !on_helper && stage.pgm_hash == 0xdbdfaf50 && upscaler->UnifiedFsr();
+    if (!on_helper && !native_velocity && BindTexturesFromSet(stage, prepared, first_image_idx, barrier, set_slot)) {
         // Descriptor writes: one per image (no mip arrays in a memoized set).
         for (u32 i = 0; i < stage.images.size(); ++i) {
             auto& set_write = set_writes[write_index++];
@@ -7064,6 +7078,8 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
             }
             image.usage.storage |= is_storage;
             image.usage.texture |= !is_storage;
+            if (native_velocity && !is_storage && stage.images.size() == 1 && binding_index == 0)
+                upscaler->OnNativeMotionDepth(image_id);
             if (FrameCapture::Active()) {
                 FrameCapture::Sampled(image.info, is_storage);
             }

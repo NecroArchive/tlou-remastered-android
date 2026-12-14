@@ -22,6 +22,7 @@
 #include "common/types.h"
 #include "video_core/renderer_vulkan/host_passes/fsr_pass.h"
 #include "video_core/renderer_vulkan/vk_common.h"
+#include "video_core/renderer_vulkan/tlou_native_camera.h"
 #include "video_core/renderer_vulkan/vk_dlss.h"
 #include "video_core/renderer_vulkan/vk_fsr4.h"
 #include "video_core/texture_cache/image.h"
@@ -69,6 +70,8 @@ public:
     bool OnFrameStart();
     bool UnifiedFsr() const { return unified_fsr; }
     void TrackUnifiedDepth(VideoCore::ImageId id, bool depth_only);
+    void OnNativeMotionConstants(const TlouNativeCamera::Constants& values);
+    void OnNativeMotionDepth(VideoCore::ImageId id);
     bool RasterScaling() const;
     /// gow3: LOD bias for scene materials, log2(render / output) while a reduced scene is
     /// upscaled (0 at native size, for TAA and without an upscaler).
@@ -258,6 +261,9 @@ private:
     std::array<VideoCore::UniqueImage, 2> unified_history;
     std::array<vk::UniqueImageView, 2> unified_views;
     u32 history_slot = 0;
+    TlouNativeCamera::Constants native_camera{};
+    bool native_camera_valid = false, native_depth_valid = false, last_native_motion = false;
+    u32 native_motion_frames = 0, optical_motion_frames = 0;
     bool unified_srgb = false;
     std::array<float,2> unified_previous_jitter{};
     u32 unified_skip_depth = 0, unified_skip_format = 0, unified_history_resets = 0;

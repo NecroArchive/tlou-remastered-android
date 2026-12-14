@@ -672,7 +672,7 @@ void TemporalUpscaler::CreatePipelines() {
     };
     {
         // Merge: three storage images, then the motion and object motion images (debug).
-        std::array<vk::DescriptorSetLayoutBinding, 5> bindings{};
+        std::array<vk::DescriptorSetLayoutBinding, 6> bindings{};
         for (u32 i = 0; i < bindings.size(); ++i) {
             bindings[i] = {.binding = i,
                            .descriptorType = i < 3 ? vk::DescriptorType::eStorageImage
@@ -682,12 +682,12 @@ void TemporalUpscaler::CreatePipelines() {
         }
         merge_desc_layout = Check(device.createDescriptorSetLayoutUnique({
             .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
-            .bindingCount = u32(bindings.size()),
+            .bindingCount = unified_fsr ? 6u : 5u,
             .pBindings = bindings.data(),
         }));
         const vk::PushConstantRange push{.stageFlags = vk::ShaderStageFlagBits::eCompute,
                                          .offset = 0,
-                                         .size = unified_fsr ? 16u : u32(sizeof(u32))};
+                                         .size = unified_fsr ? 128u : u32(sizeof(u32))};
         merge_pipeline_layout = Check(device.createPipelineLayoutUnique({
             .setLayoutCount = 1,
             .pSetLayouts = &*merge_desc_layout,
@@ -1441,6 +1441,22 @@ void TemporalUpscaler::OnColorTarget(VideoCore::ImageId color) {
 
 // Android TLOU writes scene depth in a depth-only pass, often without the
 // five color attachments required by the desktop camera detector.
+void TemporalUpscaler::OnNativeMotionConstants(const TlouNativeCamera::Constants& values) {
+    if (!unified_fsr) return;
+    native_camera_valid = TlouNativeCamera::Valid(values);
+    if (native_camera_valid) native_camera = values;
+}
+
+void TemporalUpscaler::OnNativeMotionDepth(VideoCore::ImageId id) {
+    if (!unified_fsr || !id) return;
+    const auto& d = texture_cache.GetImage(id).info;
+    if (d.size.width != render_width || d.size.height != render_height || d.num_samples != 1 ||
+        (d.pixel_format != vk::Format::eD32SfloatS8Uint && d.pixel_format != vk::Format::eD32Sfloat)) return;
+    camera_motion.OnGBufferPass(id);
+    native_depth_valid = true;
+    depth_prepass = true; // the exact sampled depth beats the size-only detector
+}
+
 void TemporalUpscaler::TrackUnifiedDepth(VideoCore::ImageId id, bool depth_only) {
     if (!Active() || depth_prepass || (camera_motion.Depth() && !depth_only)) return;
     const auto& d = texture_cache.GetImage(id).info;
@@ -1485,13 +1501,15 @@ bool TemporalUpscaler::ResolveUnifiedScene(VideoCore::ImageId frame, Display& di
     if (unified_frames == 1 || (resolved && unified_resolves == 1) || unified_frames % 300 == 0) {
         std::printf("TLOU FSR 3.1 VideoOut: dispatched=%u/%u active=%d depth=%d "
                     "display=%ux%u format=%u supported=%d render=%ux%u output=%ux%u phase=%u "
-                    "jitter=(%.3f,%.3f) history-resets=%u skip-depth=%u skip-format=%u linear-fp16=1 source-srgb=%d\n",
+                    "jitter=(%.3f,%.3f) history-resets=%u skip-depth=%u skip-format=%u linear-fp16=1 source-srgb=%d native-camera=%u optical-fallback=%u\n",
                     unified_resolves, unified_frames, int(Active()), int(depth),
                     c.size.width, c.size.height, u32(c.pixel_format), int(supported), render_width,
                     render_height, target_width, target_height, jitter_index,
-                    jitter[0], jitter[1], unified_history_resets, unified_skip_depth, unified_skip_format, int(unified_srgb));
+                    jitter[0], jitter[1], unified_history_resets, unified_skip_depth, unified_skip_format, int(unified_srgb),
+                    native_motion_frames, optical_motion_frames);
         std::fflush(stdout);
     }
+    native_camera_valid = native_depth_valid = false;
     depth_prepass = false;
     ui_phase = false; // consumed here, never redirect a later guest draw
     camera_motion.OnDisplayPass({});
@@ -1858,6 +1876,9 @@ void TemporalUpscaler::RunScaled() {
     const u32 iw = color.info.size.width, ih = color.info.size.height;
     const auto [w, h] = SceneSize(iw, ih);
     const u32 ow = target_width, oh = target_height;
+    const bool native_motion = unified_fsr && native_camera_valid && native_depth_valid &&
+        depth.info.size.width == w && depth.info.size.height == h;
+    if (unified_fsr && native_motion != last_native_motion) reset = true;
     if ((!unified_fsr && (depth.info.size.width != iw || depth.info.size.height != ih)) ||
         w > ow || h > oh) {
         return;
@@ -1948,11 +1969,18 @@ void TemporalUpscaler::RunScaled() {
         struct MotionParams {
             u32 flags, pad;
             std::array<float,2> jitter_delta;
+            std::array<float,4> current_jitter;
+            TlouNativeCamera::Constants camera;
         };
-        static_assert(sizeof(MotionParams)==16);
+        static_assert(sizeof(MotionParams)==128);
         const MotionParams params{
-            (reset ? 1u : 0u) | (packed ? 2u : 0u) | (unified_srgb ? 4u : 0u), 0,
-            {unified_previous_jitter[0]-jitter[0], unified_previous_jitter[1]-jitter[1]}};
+            (reset ? 1u : 0u) | (packed ? 2u : 0u) | (unified_srgb ? 4u : 0u) |
+            (native_motion ? 8u : 0u), 0,
+            {unified_previous_jitter[0]-jitter[0], unified_previous_jitter[1]-jitter[1]},
+            {jitter[0],jitter[1],0.f,0.f},native_camera};
+        if (native_motion) ++native_motion_frames;
+        else ++optical_motion_frames;
+        last_native_motion = native_motion;
         unified_previous_jitter = jitter;
         if (reset) ++unified_history_resets;
         barrier(vk::Image(unified_history[slot]), aspect, vk::ImageLayout::eUndefined,
@@ -1963,10 +1991,10 @@ void TemporalUpscaler::RunScaled() {
         }
         barrier(vk::Image(reactive_image), aspect, vk::ImageLayout::eUndefined,
                 all, {}, general, compute, write);
-        const std::array<vk::ImageView, 5> views{*unified_views[slot], *motion_view,
-            *reactive_view, color_view, *unified_views[slot ^ 1]};
-        std::array<vk::DescriptorImageInfo, 5> descriptors{};
-        std::array<vk::WriteDescriptorSet, 5> writes{};
+        const std::array<vk::ImageView, 6> views{*unified_views[slot], *motion_view,
+            *reactive_view, color_view, *unified_views[slot ^ 1], depth_view};
+        std::array<vk::DescriptorImageInfo, 6> descriptors{};
+        std::array<vk::WriteDescriptorSet, 6> writes{};
         for (u32 i = 0; i < views.size(); ++i) {
             descriptors[i].imageLayout = general;
             descriptors[i].imageView = views[i];
@@ -2142,9 +2170,9 @@ void TemporalUpscaler::RunScaled() {
     info.outputSize = {ow, oh};
     info.frameTimeMilliseconds = frame_ms;
     info.preExposure = 1.0f;
-    info.cameraNear = unified_fsr ? 0.1f : camera_motion.Near();
-    info.cameraFar = 3000.0f;
-    info.cameraVerticalFovRadians = unified_fsr ? 1.0f : camera_motion.VerticalFov();
+    info.cameraNear = native_motion ? TlouNativeCamera::Near(native_camera) : unified_fsr ? 0.1f : camera_motion.Near();
+    info.cameraFar = native_motion ? TlouNativeCamera::Far(native_camera) : 3000.0f;
+    info.cameraVerticalFovRadians = native_motion ? TlouNativeCamera::Fov(native_camera) : unified_fsr ? 1.0f : camera_motion.VerticalFov();
     info.viewSpaceToMeters = 1.0f;
     info.sharpness = std::min(settings.sharpness.load(), 1.0f);
     info.enableSharpening = settings.sharpen ? VK_TRUE : VK_FALSE;

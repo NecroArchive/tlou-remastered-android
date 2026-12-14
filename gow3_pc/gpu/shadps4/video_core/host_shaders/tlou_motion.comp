@@ -9,7 +9,12 @@ layout(binding=1,rg16f) uniform writeonly image2D motion;
 layout(binding=2,r8) uniform writeonly image2D reactive;
 layout(binding=3) uniform texture2D displayFrame;
 layout(binding=4) uniform texture2D previousFrame;
-layout(push_constant) uniform Params { uint flags; uint pad; vec2 jitterDelta; };
+layout(binding=5) uniform texture2D nativeDepth;
+layout(push_constant) uniform Params {
+    uint flags; uint pad; vec2 jitterDelta;
+    vec4 currentJitter;
+    vec4 camera[6];
+};
 shared float tile[64];
 shared float cost[9];
 shared ivec2 best;
@@ -40,6 +45,44 @@ void main() {
     if ((flags & 2u) != 0u) c=c.bgra;
     if ((flags & 4u) != 0u) c.rgb=srgbToLinear(c.rgb);
     bool resetHistory=(flags & 1u) != 0u;
+    if ((flags & 8u) != 0u) {
+        // dbdfaf50 before the motion-blur-only attenuation. The original
+        // camera constants describe unjittered projection, so undo the host
+        // viewport jitter on the current UV; SDK receives jitter separately.
+        if(any(greaterThanEqual(p,size))) return;
+        vec2 motionPx=vec2(0.0);
+        float mismatch=0.0;
+        if (!resetHistory) {
+            float d=texelFetch(nativeDepth,p,0).r;
+            vec2 uv=(vec2(p)+0.5-currentJitter.xy)/vec2(size);
+            float z=camera[2].y/(d-camera[2].x);
+            vec4 view=vec4(z*(camera[0].xy*uv+camera[0].zw),z,1.0);
+            float oldW=dot(camera[5],view);
+            if (d>=0.0 && d<=1.0 && oldW>1e-6 && !isnan(oldW) && !isinf(oldW)) {
+                vec2 oldUv=vec2(0.5)+vec2(0.5,-0.5)*
+                    vec2(dot(camera[3],view),dot(camera[4],view))/oldW;
+                motionPx=(oldUv-uv)*vec2(size);
+                // No block search: previous color only rejects mismatching
+                // history (objects, particles, disocclusion, and HUD).
+                vec2 oldPixel=vec2(p)+motionPx+jitterDelta;
+                if (any(isnan(motionPx)) || any(isinf(motionPx)) ||
+                    any(greaterThan(abs(motionPx),vec2(size)*2.0))) {
+                    motionPx=vec2(0.0);
+                    mismatch=1.0;
+                } else if (any(lessThan(oldPixel,vec2(0.0))) ||
+                           any(greaterThan(oldPixel,vec2(size-1)))) {
+                    mismatch=1.0;
+                } else {
+                    vec3 previous=texelFetch(previousFrame,ivec2(round(oldPixel)),0).rgb;
+                    mismatch=smoothstep(0.04,0.24,abs(luma(c.rgb)-luma(previous)));
+                }
+            } else mismatch=1.0;
+        }
+        imageStore(nextFrame,p,c);
+        imageStore(motion,p,vec4(motionPx,0,0));
+        imageStore(reactive,p,vec4(mismatch));
+        return;
+    }
     tile[lane]=luma(c.rgb);
     if(lane==0) { best=ivec2(0); fraction=vec2(0.0); }
     barrier();

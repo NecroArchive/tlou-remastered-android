@@ -359,6 +359,8 @@ private:
     vk::UniquePipeline merge_pipeline;
     vk::UniquePipeline unified_pipeline;
     vk::UniquePipeline unified_stencil_pipeline;
+    vk::UniquePipeline hdr_alpha_pipeline;
+    u32 hdr_alpha_frames=0;
     vk::UniqueDescriptorSetLayout display_encode_desc;
     vk::UniquePipelineLayout display_encode_layout;
     vk::UniquePipeline display_encode_pipeline;

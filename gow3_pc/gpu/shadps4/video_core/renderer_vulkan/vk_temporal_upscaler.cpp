@@ -22,6 +22,7 @@
 #include "video_core/host_shaders/upscale_reactive_comp.h"
 #include "video_core/host_shaders/taa_comp.h"
 #include "video_core/host_shaders/tlou_motion_comp.h"
+#include "video_core/host_shaders/tlou_hdr_alpha_comp.h"
 #include "video_core/host_shaders/tlou_motion_stencil_comp.h"
 #include "video_core/host_shaders/tlou_fsr_display_comp.h"
 #include "video_core/host_shaders/taa_sharpen_comp.h"
@@ -733,6 +734,7 @@ void TemporalUpscaler::CreatePipelines() {
     }
     if (unified_fsr) {
         unified_pipeline = compute(TLOU_MOTION_COMP, *merge_pipeline_layout);
+        hdr_alpha_pipeline = compute(TLOU_HDR_ALPHA_COMP,*merge_pipeline_layout);
         if (stencil_mask_supported)
             unified_stencil_pipeline = compute(TLOU_MOTION_STENCIL_COMP,*merge_pipeline_layout);
         if (packed_display_supported) {
@@ -2267,7 +2269,7 @@ void TemporalUpscaler::RunScaled(bool hdr, bool include_composite) {
         const MotionParams params{
             (reset ? 1u : 0u) | (packed ? 2u : 0u) | (unified_srgb ? 4u : 0u) |
             (native_motion ? 8u : 0u) | (object_valid ? 16u : 0u) |
-            (native_objects_requested ? 32u : 0u), 0,
+            (object_valid ? 32u : 0u), 0,
             {unified_previous_jitter[0]-jitter[0], unified_previous_jitter[1]-jitter[1]},
             {jitter[0],jitter[1],0.f,0.f},native_camera};
         unified_previous_jitter = jitter;
@@ -2511,6 +2513,8 @@ void TemporalUpscaler::RunScaled(bool hdr, bool include_composite) {
 
     FfxVkPortableUpscaleCreateInfo create_info{};
     create_info.structSize = sizeof(create_info);
+    create_info.flags = hdr ? FFX_VK_PORTABLE_CONTEXT_HDR_COLOR_INPUT |
+                                   FFX_VK_PORTABLE_CONTEXT_AUTO_EXPOSURE : 0;
     create_info.maxRenderSize = {w, h};
     create_info.maxOutputSize = {ow, oh};
     bool ok = false;
@@ -2528,6 +2532,47 @@ void TemporalUpscaler::RunScaled(bool hdr, bool include_composite) {
             if (native_motion) ++native_motion_frames;
             else ++optical_motion_frames;
             last_native_motion = native_motion;
+        }
+        if (hdr && unified_fsr) {
+            // Real Android capture: input alpha 1..171.25, SDK output alpha
+            // always 1. TLOU's RGBA16F scene is not just an RGB presentation
+            // surface. Preserve the auxiliary channel exactly as the original
+            // nearest proxy resolve does; never feed it into temporal filtering.
+            const auto out=direct_hdr_output?color.GetImage():vk::Image(ui_image);
+            vk::ImageView dst_view{};
+            if (direct_hdr_output) {
+                dst_view=CachedView(color,fsr_format,vk::ImageAspectFlagBits::eColor);
+            } else {
+                if (!ui_storage_view) ui_storage_view=Check(instance.GetDevice().createImageViewUnique({
+                    .image=out,.viewType=vk::ImageViewType::e2D,.format=fsr_format,
+                    .subresourceRange={vk::ImageAspectFlagBits::eColor,0,1,0,1}}));
+                dst_view=*ui_storage_view;
+            }
+            const auto aspect=vk::ImageAspectFlagBits::eColor;
+            const auto compute=vk::PipelineStageFlagBits2::eComputeShader;
+            const auto general=vk::ImageLayout::eGeneral;
+            // The private history contains the untouched RGBA sample from this
+            // frame, and remains independent of both the SDK input and output.
+            const auto alpha=vk::Image(unified_history[history_slot^1]);
+            barrier(alpha,aspect,general,all,vk::AccessFlagBits2::eMemoryWrite,
+                    general,compute,vk::AccessFlagBits2::eShaderRead);
+            barrier(out,aspect,general,all,vk::AccessFlagBits2::eMemoryWrite,
+                    general,compute,rw);
+            const std::array<vk::DescriptorImageInfo,2> desc{{
+                {.imageView=dst_view,.imageLayout=general},
+                {.imageView=*unified_views[history_slot^1],.imageLayout=general}}};
+            const std::array<vk::WriteDescriptorSet,2> writes{{
+                {.dstBinding=0,.descriptorCount=1,.descriptorType=vk::DescriptorType::eStorageImage,
+                 .pImageInfo=&desc[0]},
+                {.dstBinding=3,.descriptorCount=1,.descriptorType=vk::DescriptorType::eSampledImage,
+                 .pImageInfo=&desc[1]}}};
+            cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute,*hdr_alpha_pipeline);
+            cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute,*merge_pipeline_layout,0,writes);
+            cmdbuf.dispatch((ow+7)/8,(oh+7)/8,1);
+            barrier(out,aspect,general,compute,vk::AccessFlagBits2::eShaderWrite,
+                    general,all,vk::AccessFlagBits2::eMemoryRead|vk::AccessFlagBits2::eMemoryWrite);
+            if (++hdr_alpha_frames==1 || hdr_alpha_frames%300==0)
+                std::printf("TLOU FSR HDR auxiliary alpha preserved: frames=%u\n",hdr_alpha_frames);
         }
         if (!unified_fsr) ExtraSharpen(cmdbuf, vk::Image(ui_image), true, ow, oh);
         // GOW3_DUMP_TRIGGER: the inputs, the motion with and without the characters' own and

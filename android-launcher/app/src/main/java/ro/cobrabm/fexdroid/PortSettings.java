@@ -136,9 +136,10 @@ final class PortSettings {
         String spatial="fsr1".equals(mode)?"1":"0";
         env.put("GOW3_FSR1",spatial);
         env.put("GOW3_RCAS",spatial);
-        env.put("GOW3_OBJECT_MOTION",temporal?"1":"0");
+        // Do not allocate or instrument geometry by default: the real
+        // 49785743 capture has zero valid geometry buffers across gameplay.
+        env.put("GOW3_OBJECT_MOTION","0");
         env.remove("TLOU_NATIVE_OBJECT_MOTION");
-        if(temporal) env.put("TLOU_NATIVE_OBJECT_MOTION","1");
         env.put("GOW3_JITTER",temporal?"1":"0");
         env.put("GOW3_NO_MOTION_BLUR",temporal && p.getBoolean("motion_blur",false)?"1":"0");
         if(temporal) env.put("GOW3_JITTER_PS","a1f94b7c");

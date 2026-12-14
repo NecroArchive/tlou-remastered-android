@@ -91,14 +91,17 @@ final class PortSettings {
 
     static String effectiveResolution(SharedPreferences p) {
         if(!fsr3(p)) return p.getString("resolution","original");
-        boolean performance="performance".equals(p.getString("fsr3_preset","quality"));
+        String preset=p.getString("fsr3_preset","quality");
+        if("native".equals(preset)) return "720".equals(output(p))?"720":"original";
+        boolean performance="performance".equals(preset);
         // Only use resolutions already covered by both AOT variant catalogs.
         if("720".equals(output(p))) return performance?"360":"540";
         return performance?"540":"720";
     }
 
     static String fsrSummary(SharedPreferences p) {
-        return "FSR 3.1 · "+effectiveResolution(p)+"p → "+output(p)+"p";
+        String render=effectiveResolution(p);
+        return "FSR 3.1 · "+("original".equals(render)?"1080":render)+"p → "+output(p)+"p";
     }
 
     static String upscaler(SharedPreferences p) {
@@ -120,7 +123,8 @@ final class PortSettings {
             resolution.equals("540")?"3":resolution.equals("360")?"4":null;
         env.put("TLOU_EXPECT_SCENE_SIZE","1920x1080");
         String mode=upscaler(p);
-        boolean temporal="fsr3".equals(mode) && scaledPreset!=null
+        boolean nativeAa="native".equals(p.getString("fsr3_preset","quality")) && fsr3(p);
+        boolean temporal="fsr3".equals(mode) && (scaledPreset!=null || nativeAa)
                 && resolution.equals(effectiveResolution(p));
         String spatial="fsr1".equals(mode)?"1":"0";
         env.put("GOW3_FSR1",spatial);
@@ -137,17 +141,19 @@ final class PortSettings {
         env.remove("GOW3_RENDER_RES");
         env.remove("GOW3_SCENE_SIZE");
         env.remove("GOW3_UPSCALE_PRESET");
+        env.remove("GOW3_UPSCALE_BEFORE_CS");
         env.remove("TLOU_SPATIAL_SCENE");
         env.remove("TLOU_HOST_SCENE_MODE");
-        if(scaledPreset!=null) {
+        if(scaledPreset!=null || (temporal && nativeAa)) {
             final String actualSize=resolution.equals("720")?"1280x720":
-                resolution.equals("540")?"960x540":"640x360";
+                resolution.equals("540")?"960x540":resolution.equals("360")?"640x360":"1920x1080";
             if(temporal) {
                 env.put("GOW3_UPSCALER","fsr3");
                 env.put("TLOU_FSR_NATIVE_TRACE","1");
                 env.put("GOW3_CAPTURE_PASSES","512");
                 env.put("GOW3_RENDER_RES",actualSize);
                 env.put("GOW3_SCENE_SIZE",actualSize);
+                env.put("GOW3_UPSCALE_BEFORE_CS","8bfb95d1");
             }
             env.put("TLOU_UNIFIED_GUEST_UI","1");
             env.put("TLOU_EXPECT_SCENE_SIZE",actualSize);

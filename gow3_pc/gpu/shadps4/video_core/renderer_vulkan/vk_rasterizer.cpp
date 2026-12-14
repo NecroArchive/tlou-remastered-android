@@ -3595,6 +3595,20 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
             });
         }
     };
+    if (upscaler->NativeHdr() && cs.pgm_hash==0x8bfb95d1) {
+        // The PC trigger consumes the original lit HDR image. Use the actual
+        // read descriptor, not a guessed address or previous color target.
+        for(const auto& resource:cs.images) {
+            if(resource.is_written) continue;
+            const auto sharp=resource.GetSharp(cs);
+            if(!sharp.Valid() || !sharp.Address()) continue;
+            VideoCore::TextureCache::ImageDesc desc(sharp,resource);
+            if(desc.info.pixel_format!=vk::Format::eR16G16B16A16Sfloat ||
+                !upscaler->RenderSizeTarget(desc.info.size.width,desc.info.size.height)) continue;
+            upscaler->OnUnifiedHdr(texture_cache.FindImage(desc));
+            break;
+        }
+    }
     if (upscaler->Enabled()) {
         upscaler->OnDispatch(cs.pgm_hash);
     }

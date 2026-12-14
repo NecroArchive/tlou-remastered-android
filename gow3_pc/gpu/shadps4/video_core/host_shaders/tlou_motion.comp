@@ -10,6 +10,9 @@ layout(binding=2,r8) uniform writeonly image2D reactive;
 layout(binding=3) uniform texture2D displayFrame;
 layout(binding=4) uniform texture2D previousFrame;
 layout(binding=5) uniform texture2D nativeDepth;
+#ifdef TLOU_STENCIL
+layout(binding=6) uniform utexture2D nativeStencil;
+#endif
 layout(push_constant) uniform Params {
     uint flags; uint pad; vec2 jitterDelta;
     vec4 currentJitter;
@@ -77,6 +80,12 @@ void main() {
                     mismatch=smoothstep(0.04,0.24,abs(luma(c.rgb)-luma(previous)));
                 }
             } else mismatch=1.0;
+#ifdef TLOU_STENCIL
+            // Mark only PC-identified character stencil bits. A conservative
+            // reactive floor/boost rejects more history during animation.
+            uint bits=texelFetch(nativeStencil,p,0).r;
+            if ((bits & 0x50u)!=0u) mismatch=max(mismatch,0.15+0.65*mismatch);
+#endif
         }
         imageStore(nextFrame,p,c);
         imageStore(motion,p,vec4(motionPx,0,0));

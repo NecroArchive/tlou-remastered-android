@@ -308,7 +308,7 @@ public final class MainActivity extends Activity {
                 new String[]{"off","fsr1","fsr3"},PortSettings.upscaler(prefs));
             if(PortSettings.fsr3(prefs)) {
                 choice(video,"fsr3_preset","Preset do FSR 3.1",
-                    new String[]{"Qualidade","Desempenho"},new String[]{"quality","performance"},"quality");
+                    new String[]{"Qualidade","Desempenho","Native AA (HDR)"},new String[]{"quality","performance","native"},"quality");
                 choice(video,"fsr3_output","Resolução de saída",
                     new String[]{"720p","1080p"},new String[]{"720","1080"},"1080");
             }

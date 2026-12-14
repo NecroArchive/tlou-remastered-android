@@ -4,7 +4,7 @@
 #version 450
 layout(local_size_x=8,local_size_y=8) in;
 layout(binding=0,rgba16f) uniform readonly image2D sourceImage;
-layout(binding=1) uniform writeonly image2D displayImage;
+layout(binding=1,rgb10_a2) uniform writeonly image2D displayImage;
 vec3 linearToSrgb(vec3 c) {
     c=clamp(c,0.0,1.0);
     return mix(1.055*pow(c,vec3(1.0/2.4))-0.055,12.92*c,lessThanEqual(c,vec3(0.0031308)));

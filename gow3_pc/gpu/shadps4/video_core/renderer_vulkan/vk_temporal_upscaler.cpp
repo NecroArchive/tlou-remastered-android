@@ -22,6 +22,7 @@
 #include "video_core/host_shaders/upscale_reactive_comp.h"
 #include "video_core/host_shaders/taa_comp.h"
 #include "video_core/host_shaders/tlou_motion_comp.h"
+#include "video_core/host_shaders/tlou_motion_stencil_comp.h"
 #include "video_core/host_shaders/tlou_fsr_display_comp.h"
 #include "video_core/host_shaders/taa_sharpen_comp.h"
 #include "video_core/host_shaders/taa_sharpen_ldr_comp.h"
@@ -434,6 +435,7 @@ bool TemporalUpscaler::OnFrameStart() {
 }
 
 void TemporalUpscaler::OnDispatch(u64 cs_hash) {
+    if (unified_fsr) return; // actual TLOU input is bound by OnUnifiedHdr
     if (cs_hash != trigger_hash || done_this_frame || failed || Scaled()) {
         return;
     }
@@ -673,7 +675,7 @@ void TemporalUpscaler::CreatePipelines() {
     };
     {
         // Merge: three storage images, then the motion and object motion images (debug).
-        std::array<vk::DescriptorSetLayoutBinding, 6> bindings{};
+        std::array<vk::DescriptorSetLayoutBinding, 7> bindings{};
         for (u32 i = 0; i < bindings.size(); ++i) {
             bindings[i] = {.binding = i,
                            .descriptorType = i < 3 ? vk::DescriptorType::eStorageImage
@@ -683,7 +685,7 @@ void TemporalUpscaler::CreatePipelines() {
         }
         merge_desc_layout = Check(device.createDescriptorSetLayoutUnique({
             .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
-            .bindingCount = unified_fsr ? 6u : 5u,
+            .bindingCount = unified_fsr ? 7u : 5u,
             .pBindings = bindings.data(),
         }));
         const vk::PushConstantRange push{.stageFlags = vk::ShaderStageFlagBits::eCompute,
@@ -698,8 +700,11 @@ void TemporalUpscaler::CreatePipelines() {
     }
     if (unified_fsr) {
         unified_pipeline = compute(TLOU_MOTION_COMP, *merge_pipeline_layout);
-        storage_layout(2, display_encode_desc, display_encode_layout, sizeof(u32));
-        display_encode_pipeline = compute(TLOU_FSR_DISPLAY_COMP,*display_encode_layout);
+        unified_stencil_pipeline = compute(TLOU_MOTION_STENCIL_COMP,*merge_pipeline_layout);
+        if (instance.GetPhysicalDevice().getFeatures().shaderStorageImageExtendedFormats) {
+            storage_layout(2, display_encode_desc, display_encode_layout, sizeof(u32));
+            display_encode_pipeline = compute(TLOU_FSR_DISPLAY_COMP,*display_encode_layout);
+        }
     }
     merge_pipeline = compute(UPSCALE_MERGE_COMP, *merge_pipeline_layout);
     storage_layout(3, reactive_desc_layout, reactive_pipeline_layout, 3 * sizeof(float));
@@ -1482,8 +1487,14 @@ void TemporalUpscaler::OnUnifiedCompute(VideoCore::ImageId frame) {
     if (!FrameCapture::IsDisplayBuffer(address) ||
         c.pixel_format!=vk::Format::eA2B10G10R10UnormPack32 ||
         !RenderTarget(c.size.width,c.size.height) || c.num_samples!=1) return;
+    if (NativeHdr()) {
+        compute_composite_seen=true;
+        FinishUnifiedFrame();
+        return;
+    }
     const auto features=instance.GetPhysicalDevice().getFormatProperties(c.pixel_format).optimalTilingFeatures;
-    if (!(features & vk::FormatFeatureFlagBits::eStorageImage) ||
+    if (!instance.GetPhysicalDevice().getFeatures().shaderStorageImageExtendedFormats ||
+        !(features & vk::FormatFeatureFlagBits::eStorageImage) ||
         !(features & vk::FormatFeatureFlagBits::eColorAttachment)) return;
     // Once this boundary is observed, do not resolve the same frame again
     // at VideoOut (the guest command stream may already be a frame ahead).
@@ -1546,6 +1557,43 @@ void TemporalUpscaler::OnUnifiedCompute(VideoCore::ImageId frame) {
     FinishUnifiedFrame();
 }
 
+// Native AA, like PC: reconstruct the actual RGBA16F source of 8bfb95d1,
+// then let all original exposure, postprocess and HUD passes run on it.
+void TemporalUpscaler::OnUnifiedHdr(VideoCore::ImageId scene) {
+    if (!NativeHdr() || !Active() || done_this_frame || !scene ||
+        !native_camera_valid || !native_depth_valid || !camera_motion.CurrentDepthReady()) return;
+    auto& color=texture_cache.GetImage(scene);
+    if (color.info.pixel_format!=vk::Format::eR16G16B16A16Sfloat ||
+        color.info.size.width!=render_width || color.info.size.height!=render_height ||
+        color.info.num_samples!=1 || !(color.usage_flags & vk::ImageUsageFlagBits::eTransferDst)) return;
+    if (unified_srgb) reset=true;
+    unified_srgb=false;
+    ldr_target=scene;
+    RunScaled(true);
+    if (!ui_phase) return;
+    scheduler.EndRendering();
+    runtime.Transit(&color,vk::ImageLayout::eTransferDstOptimal,
+        vk::PipelineStageFlagBits2::eTransfer,vk::AccessFlagBits2::eTransferWrite);
+    runtime.FlushBarriers();
+    const auto cmd=scheduler.CommandBuffer();
+    const vk::ImageMemoryBarrier2 to_copy{
+        .srcStageMask=vk::PipelineStageFlagBits2::eAllCommands,.srcAccessMask=vk::AccessFlagBits2::eMemoryWrite,
+        .dstStageMask=vk::PipelineStageFlagBits2::eTransfer,.dstAccessMask=vk::AccessFlagBits2::eTransferRead,
+        .oldLayout=vk::ImageLayout::eGeneral,.newLayout=vk::ImageLayout::eGeneral,
+        .image=vk::Image(ui_image),.subresourceRange={vk::ImageAspectFlagBits::eColor,0,1,0,1}};
+    cmd.pipelineBarrier2({.imageMemoryBarrierCount=1,.pImageMemoryBarriers=&to_copy});
+    const vk::ImageCopy copy{
+        .srcSubresource={vk::ImageAspectFlagBits::eColor,0,0,1},
+        .dstSubresource={vk::ImageAspectFlagBits::eColor,0,0,1},
+        .extent={render_width,render_height,1}};
+    cmd.copyImage(vk::Image(ui_image),vk::ImageLayout::eGeneral,color.GetImage(),
+        vk::ImageLayout::eTransferDstOptimal,copy);
+    // Destination remains tracked as a transfer write; the real postprocess
+    // binding transitions it to read. Do not redirect or upscale its HUD.
+    ui_phase=false;
+    ++native_hdr_frames;
+}
+
 void TemporalUpscaler::FinishUnifiedFrame() {
     native_camera_valid = native_depth_valid = false;
     depth_prepass = false;
@@ -1582,7 +1630,7 @@ bool TemporalUpscaler::ResolveUnifiedScene(VideoCore::ImageId frame, Display& di
             it->second.valid=false;
         }
     } else {
-        if (Active() && depth && supported) {
+        if (!NativeHdr() && Active() && depth && supported) {
             ldr_target=frame;
             RunScaled();
         }
@@ -1605,12 +1653,13 @@ bool TemporalUpscaler::ResolveUnifiedScene(VideoCore::ImageId frame, Display& di
     if (unified_frames == 1 || (resolved && unified_resolves == 1) || unified_frames % 300 == 0) {
         std::printf("TLOU FSR 3.1 VideoOut: dispatched=%u/%u active=%d depth=%d "
                     "display=%ux%u format=%u supported=%d render=%ux%u output=%ux%u phase=%u "
-                    "jitter=(%.3f,%.3f) history-resets=%u skip-depth=%u skip-format=%u linear-fp16=1 source-srgb=%d native-camera=%u optical-fallback=%u pre-hud=%u hud-passes=%u\n",
+                    "jitter=(%.3f,%.3f) history-resets=%u skip-depth=%u skip-format=%u linear-fp16=1 source-srgb=%d native-camera=%u optical-fallback=%u pre-hud=%u hud-passes=%u hdr-native=%u stencil-mask=%u\n",
                     unified_resolves, unified_frames, int(Active()), int(depth),
                     c.size.width, c.size.height, u32(c.pixel_format), int(supported), render_width,
                     render_height, target_width, target_height, jitter_index,
                     jitter[0], jitter[1], unified_history_resets, unified_skip_depth, unified_skip_format, int(unified_srgb),
-                    native_motion_frames, optical_motion_frames,compute_composites,compute_hud_passes);
+                    native_motion_frames, optical_motion_frames,compute_composites,compute_hud_passes,
+                    native_hdr_frames,stencil_frames);
         std::fflush(stdout);
     }
     if (!compute_composite_seen) FinishUnifiedFrame();
@@ -1962,7 +2011,7 @@ vk::ImageView TemporalUpscaler::UnifiedPresentView(vk::Format format) {
     return Mirror(vk::Image(ui_image), ui_views, format, mapping);
 }
 
-void TemporalUpscaler::RunScaled() {
+void TemporalUpscaler::RunScaled(bool hdr) {
     if (auto* profiler = GpuProfiler::Get()) {
         const char* label = Gow3Settings::Get().upscaler == Gow3Settings::UpscalerTaa
             ? "upscaler RunScaled (TAA)" : "upscaler RunScaled (FSR)";
@@ -1986,7 +2035,7 @@ void TemporalUpscaler::RunScaled() {
     // output size after. The others upscale themselves.
     const bool taa = Gow3Settings::Get().upscaler == Gow3Settings::UpscalerTaa;
     const u32 tw = taa ? w : ow, th = taa ? h : oh;
-    if (!EnsureResources(w, h, tw, th, false)) {
+    if (!EnsureResources(w, h, tw, th, hdr)) {
         failed = true;
         return;
     }
@@ -2087,11 +2136,20 @@ void TemporalUpscaler::RunScaled() {
         }
         barrier(vk::Image(reactive_image), aspect, vk::ImageLayout::eUndefined,
                 all, {}, general, compute, write);
-        const std::array<vk::ImageView, 6> views{*unified_views[slot], *motion_view,
-            *reactive_view, color_view, *unified_views[slot ^ 1], depth_view};
-        std::array<vk::DescriptorImageInfo, 6> descriptors{};
-        std::array<vk::WriteDescriptorSet, 6> writes{};
-        for (u32 i = 0; i < views.size(); ++i) {
+        // PC XeSS uses stencil bits 0x50 for characters. Here adapt that
+        // identification to an FSR reactive mask, not a fabricated velocity.
+        const bool stencil = native_motion && depth_format==vk::Format::eD32SfloatS8Uint &&
+            (depth.usage_flags & vk::ImageUsageFlagBits::eSampled) &&
+            bool(instance.GetPhysicalDevice().getFormatProperties(depth_format).optimalTilingFeatures &
+                vk::FormatFeatureFlagBits::eSampledImage);
+        const auto stencil_view=stencil?CachedView(depth,depth_format,vk::ImageAspectFlagBits::eStencil):vk::ImageView{};
+        if(stencil) ++stencil_frames;
+        const std::array<vk::ImageView, 7> views{*unified_views[slot], *motion_view,
+            *reactive_view, color_view, *unified_views[slot ^ 1], depth_view,stencil_view};
+        std::array<vk::DescriptorImageInfo, 7> descriptors{};
+        std::array<vk::WriteDescriptorSet, 7> writes{};
+        const u32 count=stencil?7u:6u;
+        for (u32 i = 0; i < count; ++i) {
             descriptors[i].imageLayout = general;
             descriptors[i].imageView = views[i];
             writes[i] = vk::WriteDescriptorSet{
@@ -2100,8 +2158,9 @@ void TemporalUpscaler::RunScaled() {
                                         : vk::DescriptorType::eSampledImage,
                 .pImageInfo = &descriptors[i]};
         }
-        cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, *unified_pipeline);
-        cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *merge_pipeline_layout, 0, writes);
+        cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, stencil?*unified_stencil_pipeline:*unified_pipeline);
+        cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *merge_pipeline_layout, 0,
+            std::span<const vk::WriteDescriptorSet>{writes.data(),count});
         cmdbuf.pushConstants(*merge_pipeline_layout, vk::ShaderStageFlagBits::eCompute,
                             0, sizeof(params), &params);
         cmdbuf.dispatch((w + 7) / 8, (h + 7) / 8, 1);

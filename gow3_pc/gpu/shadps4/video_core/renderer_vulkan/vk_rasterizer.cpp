@@ -224,7 +224,8 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
     if (DrawPipeWanted()) {
 #ifdef __ANDROID__
         const char* forced = std::getenv("GOW3_DRAW_PIPE");
-        compact_auto = (!forced || !forced[0]) && Gow3Threads::Available() < 8;
+        compact_auto = !forced || !forced[0];
+        startup_direct.store(compact_auto, std::memory_order_relaxed);
 #endif
         constant_ring = std::make_unique<ConstantRing>(instance, scheduler);
         draw_pipe = std::make_unique<DrawPipe>(&RunDrawPacket, this);
@@ -1454,20 +1455,15 @@ bool Rasterizer::DrawPipeWanted() {
     // 8 threads (taskset, Steam Deck-like: +18%).
     const unsigned available = Gow3Threads::Available();
 #ifdef __ANDROID__
-    // On a 750 the Android launch mask can be just CPUs 2..7. They are
-    // all performance cores. Stage B consumes ordered packets, independent
-    // of speculative draw preparation (which stays off).
-    cpu_set_t fast{};
-    const bool compact = available >= 6 && available < 8 &&
-        tlou_aot_cortex_render_enabled() &&
-        !std::getenv("GOW3_GC_LOW_RAM_EARLY") && !std::getenv("TLOU_A6XX_EOP_COMPACT") &&
-        tlou_cpu_parse_mask(std::getenv("TLOU_FAST_CPU_SET"), &fast) &&
-        CPU_COUNT(&fast) >= 6;
-    std::printf("TLOU draw pipe: available=%u compact-cortex=%d enabled=%d\n",
-                available, compact, available >= 8 || compact);
-    if (compact) return true;
-#endif
+    // The parallel path allocates an extra 128 MiB ring. Low-memory
+    // devices retain the direct renderer and all other fast paths.
+    const bool enabled = !std::getenv("GOW3_GC_LOW_RAM_EARLY");
+    std::printf("TLOU draw pipe: available=%u universal=1 enabled=%d startup=direct\n",
+                available, enabled);
+    return enabled;
+#else
     return available >= 8;
+#endif
 }
 
 bool Rasterizer::UseDrawPipe() const {
@@ -2686,6 +2682,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
         ReportCpuPhases<3>("command-draw",names,stats,wall_ns);
     });
     Gow3Stats::draws.fetch_add(1, std::memory_order_relaxed);
+    if (startup_direct.load(std::memory_order_relaxed)) ++startup_draws;
 
     // gow3: with the draw pipeline this thread only selects the pipeline and hands the draw
     // to the recording thread (DrawRecord there); draws FilterDraw handles itself run here.
@@ -3916,7 +3913,31 @@ void Rasterizer::Finish() {
 // Stage B requests the handoff. Only Stage A can perform it, after the
 // normal end-of-submission drain. No packet can be enqueued across it.
 void Rasterizer::FinishCompactPipeAtSubmissionEnd() {
-    if (!compact_auto || !HasDrawPipe() || !physics_seen.load(std::memory_order_acquire) ||
+    if (!compact_auto || direct_after_physics.load(std::memory_order_acquire)) return;
+    if (startup_direct.load(std::memory_order_relaxed)) {
+        if (!OnStageA()) return;
+        if (physics_seen.load(std::memory_order_acquire)) {
+            direct_after_physics.store(true, std::memory_order_release);
+            startup_direct.store(false, std::memory_order_release);
+            std::puts("TLOU startup: physics before parallel admission, staying direct");
+            return;
+        }
+        const u64 flips = AmdGpu::g_gow3_flips.load(std::memory_order_relaxed);
+        if (flips - startup_flips < 8) return;
+        const u64 frames = flips - startup_flips;
+        startup_flips = flips;
+        const u64 draws = std::exchange(startup_draws, u64{0});
+        if (draws < 128 * frames || pipeline_cache.StartupBusy() || !draw_pipe->Idle()) return;
+        scheduler.WaitHostCopies();
+        scheduler.WaitDeferredSignals();
+        // PostDraw seeds all registers on the very first packet.
+        startup_direct.store(false, std::memory_order_release);
+        std::printf("TLOU startup: parallel admitted flips=%llu draws=%llu frames=%llu\n",
+                    (unsigned long long)flips,(unsigned long long)draws,(unsigned long long)frames);
+        std::fflush(stdout);
+        return;
+    }
+    if (!HasDrawPipe() || !physics_seen.load(std::memory_order_acquire) ||
         !OnStageA() || !draw_pipe->Idle()) {
         return;
     }
@@ -3926,7 +3947,7 @@ void Rasterizer::FinishCompactPipeAtSubmissionEnd() {
     scheduler.WaitDeferredSignals();
     if (!draw_pipe->Idle()) return;
     direct_after_physics.store(true, std::memory_order_release);
-    std::printf("TLOU physics handoff: compact-cortex=1 direct=1 packets=%llu flips=%llu\n",
+    std::printf("TLOU physics handoff: universal=1 direct=1 packets=%llu flips=%llu\n",
                 (unsigned long long)draw_pipe->packets,
                 (unsigned long long)AmdGpu::g_gow3_flips.load(std::memory_order_relaxed));
     std::fflush(stdout);
@@ -4422,7 +4443,8 @@ const Rasterizer::SrtPlan& Rasterizer::SrtPlanFor(const Shader::Info& info) {
     // thread on a Ryzen 7840HS (NVIDIA GPU and 780M). Plans are never erased and the
     // map's nodes do not move, so a small cache of plan addresses by walker is safe.
     const void* walker = Shader::SrtWalkerCode(srt.walker_func);
-    auto& memo = srt_plan_memo[(reinterpret_cast<uintptr_t>(walker) >> 4) & (SrtPlanMemoSize - 1)];
+    const auto tag = reinterpret_cast<uintptr_t>(walker) >> 4;
+    auto& memo = srt_plan_memo[(tag ^ (tag >> 7)) & (SrtPlanMemoSize - 1)];
     if (memo.first == walker && memo.second) {
         return *memo.second;
     }
@@ -6533,7 +6555,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                     // a readback (too large, or past the 256 ranges an event holds), every 5 s.
                     if (known_binding || physics_shape_fallback) {
                         if (compact_auto && compute_stage && exact_result &&
-                            DrawPipe::OnStageB() && size && size <= 64_KB) {
+                            size && size <= 64_KB) {
                             physics_seen.store(true, std::memory_order_release);
                         }
                         static std::atomic<u32> results{0}, too_large{0}, over_cap{0};

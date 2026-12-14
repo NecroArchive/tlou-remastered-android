@@ -5004,6 +5004,7 @@ void BufferCache::SweepTracking() {
                    !gpu_modified_ranges.Intersects(entry.first << 12, 4096);
         });
     }
+    page_memo.Clear();
     g_swept_pages += static_cast<u32>(std::erase_if(page_writes, [&](const auto& entry) {
         return std::ranges::all_of(entry.second, [&](const PageWrite& w) {
             return w.tick < last_readback_tick && semaphore->IsFree(w.tick);
@@ -5431,6 +5432,7 @@ u64 BufferCache::FetchableWindowTick(VAddr page, bool count_refusals) {
 void BufferCache::FinishPageFetch(VAddr page) {
     GpuRangesSubtract(page, 4096);
     memory_tracker->UnmarkRegionAsGpuModified(page, 4096);
+    page_memo.Forget(page >> 12);
     page_writes.erase(page >> 12);
     ++g_direct_page_reads;
 }
@@ -6239,7 +6241,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
             const u64 tick = scheduler.CurrentTick();
             const VAddr end = device_addr + size;
             for (VAddr page = Common::AlignDown(device_addr, 4096); page < end; page += 4096) {
-                auto& writes = page_writes[page >> 12];
+                auto& writes = page_memo.Lookup(page_writes, page >> 12);
                 const auto lo = static_cast<u16>(std::max(device_addr, page) - page);
                 const auto hi = static_cast<u16>(std::min(end, page + 4096) - page);
                 // The same range written again (every frame): its newest tick is what counts.
@@ -6503,7 +6505,12 @@ const Buffer* BufferCache::GetArena(u64 first_block, u64 last_block) {
     TouchArenaWindows(first_block, last_block);
     const u64 first_page = first_block >> blocks_per_arena_page_shift;
     const u64 last_page = last_block >> blocks_per_arena_page_shift;
-    if (dense_arenas) return GetDenseArena(first_block, last_block);
+    if (dense_arenas) {
+        if (first_page == last_page && first_page < num_arena_pages) {
+            if (const auto* arena = address_space[first_page]) return arena;
+        }
+        return GetDenseArena(first_block, last_block);
+    }
     ASSERT_MSG(last_page - first_page <= 1,
                "Buffer request cannot span more than two VA arena pages");
 

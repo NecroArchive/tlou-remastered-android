@@ -480,23 +480,21 @@ public final class GameActivity extends Activity {
             String eglRenderer=memoryRenderer;
             String displayBefore=env.get("GOW3_SCREEN_W")+"x"+env.get("GOW3_SCREEN_H");
             String cortexStatus=TlouDevicePolicy.configureCortexPerformance(env,eglRenderer);
-            RunLog.write(this,"Cortex render performance="+cortexStatus);
+            RunLog.write(this,"AOT render performance="+cortexStatus);
             String compactStatus=fsr?TlouDevicePolicy.configureFsrPresent(env):TlouDevicePolicy.configureCompactPresent(env);
             RunLog.write(this,"Android Vulkan presentation="+compactStatus+
                 " • output="+displayBefore+" -> "+
                 env.get("GOW3_SCREEN_W")+"x"+env.get("GOW3_SCREEN_H")+
                 " • SurfaceControl scales to physical screen");
-            // A750 + imported Gen8 V39 repeatedly lost the device DURING concurrent
-            // warm-up, even with only 16 admitted jobs. Compile on demand on this pair.
+            // V39 has driver faults with concurrent pipeline compilation and
+            // submission, and with sampler pushes. Preserve pipeline warm-up
+            // before the first game submit. Do not select by GPU model.
             String selectedDriverName=PortSettings.prefs(this).getString("driver_name","").toLowerCase(java.util.Locale.ROOT);
-            if(eglRenderer!=null && (eglRenderer.contains("750")||eglRenderer.contains("840")) &&
-                selectedDriverName.contains("turnip") && selectedDriverName.contains("v39")) {
-                env.put("TLOU_NO_BACKGROUND_WARMUP","1");
-                RunLog.write(this,"A750/A840 V39: on-demand pipelines (avoid simultaneous driver warm-up and submit)");
-                if(eglRenderer.contains("840")) {
-                    env.put("TLOU_NO_SAMPLER_PUSH","1");
-                    RunLog.write(this,"A840 V39: pooled descriptor sets for sampler pipelines (driver fault 0x437104)");
-                }
+            if(selectedDriverName.contains("turnip") && selectedDriverName.contains("v39")) {
+                if(!"1".equals(env.get("TLOU_NO_BACKGROUND_WARMUP")))
+                    env.put("GOW3_BACKGROUND_WARMUP","0");
+                env.put("TLOU_NO_SAMPLER_PUSH","1");
+                RunLog.write(this,"Turnip V39: warm-up before gameplay or low-memory on-demand, pooled sampler sets");
             }
             String ubwcStatus=TlouDevicePolicy.configureUbwcHint(
                 env,ubwcMode,eglRenderer,env.get("GOW3_VULKAN_DRIVER"),
@@ -699,6 +697,8 @@ public final class GameActivity extends Activity {
         handler.removeCallbacksAndMessages(null);
         Process child=game;
         if (child!=null) {
+            RunLog.write(this,"Launcher solicitou parada do runtime • quitApp="+quitApp+
+                    " • finishing="+isFinishing()+" • changingConfig="+isChangingConfigurations());
             child.destroy();
             new Thread(()->{try{if(!child.waitFor(1,java.util.concurrent.TimeUnit.SECONDS))child.destroyForcibly();}catch(InterruptedException e){Thread.currentThread().interrupt();child.destroyForcibly();}},"tlou-process-stop").start();
         }
@@ -740,6 +740,8 @@ public final class GameActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
+        RunLog.write(this,"GameActivity.onDestroy • closing="+closing.get()+
+                " • changingConfig="+isChangingConfigurations());
         if(inputManager!=null)inputManager.unregisterInputDeviceListener(controllerListener);
         stopAndExit();
         if(playerMenu!=null)playerMenu.dismiss();

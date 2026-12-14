@@ -953,7 +953,8 @@ static void SubmitDeferredReadbacks(Vulkan::Rasterizer& rasterizer, bool compute
         const u64 now_ns=std::chrono::duration_cast<std::chrono::nanoseconds>(
             now.time_since_epoch()).count();
         if(compute)++state.releases;else ++state.eop;
-        const auto limit=state.policy.ObserveLimit(tick,now_ns);
+        static const bool burst = !std::getenv("GOW3_GC_LOW_RAM_EARLY");
+        const auto limit=state.policy.ObserveLimit(tick,now_ns,burst);
         using Limit=AmdGpu::Detail::EopBatchPolicy::Limit;
         if(limit!=Limit::None) {
             ++state.flushes;

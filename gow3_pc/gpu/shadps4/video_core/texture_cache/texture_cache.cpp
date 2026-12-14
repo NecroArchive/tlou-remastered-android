@@ -1883,6 +1883,11 @@ void TextureCache::GarbageCollectImages() {
     if (total_used_memory < trigger_gc_memory) {
         return;
     }
+#ifdef __ANDROID__
+    static const bool low_ram = std::getenv("GOW3_GC_LOW_RAM_EARLY") ||
+                                std::getenv("GOW3_GC_A6XX_EARLY");
+    if (!ordinary_gc.Run(total_used_memory, pressure_gc_memory, low_ram)) return;
+#endif
     std::scoped_lock lock{mutex};
     bool pressured = false;
     bool aggresive = false;

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "video_core/tlou_render_policy.h"
 #include <format>
 #include <atomic>
 #include <chrono>
@@ -2326,7 +2327,7 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
     static thread_local bool gfx_spec_mismatch = false;
     if (hw_stage != HwStage::Compute && gfx_spec_fast && !gfx_spec_mismatch) {
         struct GfxStats {
-            u64 calls=0, candidates=0, hits=0, mismatches=0;
+            u64 calls=0, candidates=0, hits=0, mismatches=0, second=0;
             std::chrono::steady_clock::time_point start{};
         };
         static thread_local GfxStats counts{};
@@ -2336,11 +2337,11 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
                 counts.start = now;
             } else if (now-counts.start >= std::chrono::seconds(5)) {
                 std::printf("TLOU graphics direct spec (5 s): calls=%llu "
-                            "candidates=%llu hits=%llu mismatches=%llu\n",
+                            "candidates=%llu hits=%llu mismatches=%llu second=%llu\n",
                     (unsigned long long)counts.calls,
                     (unsigned long long)counts.candidates,
                     (unsigned long long)counts.hits,
-                    (unsigned long long)counts.mismatches);
+                    (unsigned long long)counts.mismatches,(unsigned long long)counts.second);
                 counts={};
                 counts.start=now;
             }
@@ -2349,9 +2350,13 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
             (sw_stage == SwStage::Fragment || sw_stage == SwStage::Vertex) &&
             !info.has_fetch_shader) {
             ++counts.candidates;
-            const size_t idx=program->last_used;
-            const auto& prior=program->modules[idx].spec;
-            if (prior.MatchesCurrentNonFetchGraphics(info,runtime_info,binding)) {
+            const size_t idx=TlouRender::Select(program->modules, program->last_used,
+                [&](const auto& spec) {
+                    return spec.MatchesCurrentNonFetchGraphics(info,runtime_info,binding);
+                });
+            if (idx < program->modules.size()) {
+                const auto& prior=program->modules[idx].spec;
+                const bool second = idx != program->last_used;
                 // Periodic equivalence verification is automatic on Android,
                 // not just on an explicit debug build. First 16 hits and then
                 // one per 8192 successful hits ensure new scene variants are
@@ -2361,9 +2366,10 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
                     return v && v[0] == '1';
                 }();
                 bool equal=true;
-                if (verify_all || counts.hits < 16 || (counts.hits & 8191u) == 0u) {
+                if (verify_all || counts.hits < 16 || (counts.hits & 8191u) == 0u ||
+                    (second && (counts.second < 16 || (counts.second & 1023u) == 0u))) {
                     const auto full=Shader::StageSpecialization(info,runtime_info,profile,binding);
-                    equal=(prior == full);
+                    equal=(prior == full) && (!second || !(program->modules[program->last_used].spec == full));
                     if (!equal) {
                         ++counts.mismatches;
                         gfx_spec_mismatch=true;
@@ -2375,6 +2381,7 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
                 }
                 if (equal) {
                     ++counts.hits;
+                    if (second) ++counts.second;
                     program->last_used=idx;
                     info.AddBindings(binding);
                     const u64 hash=TlouComputeSplit::PermutationKey(

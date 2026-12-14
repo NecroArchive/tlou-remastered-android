@@ -85,12 +85,9 @@ final class TlouDevicePolicy {
         }catch(RuntimeException ignored){}
         return configureCompactPresent(env);
     }
-    /** A6xx/A7xx performance tier: never enable on Adreno 8xx/Oryon.
-     * This is separate from RAM and A6xx compatibility policies. */
+    // The flag name is historical. All AOT devices use the same render
+    // optimizations. CPU placement still respects the launch affinity mask.
     static String configureCortexPerformance(Map<String,String> env, String renderer) {
-        String gpu=renderer==null?"":renderer.toLowerCase(Locale.ROOT);
-        if (!gpu.matches(".*adreno[^0-9]*[67][0-9]{2}([^0-9]|$).*") ||
-                "1".equals(env.get("TLOU_AOT_SPLIT_PRIME"))) return "unchanged";
         env.put("TLOU_AOT_CORTEX_RENDER","1");
         env.put("TLOU_WARMUP_LIMITED","1");
         return "shared-fast-cores; bounded-warmup";

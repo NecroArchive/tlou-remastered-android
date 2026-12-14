@@ -183,7 +183,8 @@ public:
     // A disabled toggle can still leave an allocated pipe to drain; test the
     // actual pipe existence, not the toggle, before eliding a no-op drain.
     [[nodiscard]] bool HasDrawPipe() const {
-        return draw_pipe && !direct_after_physics.load(std::memory_order_acquire);
+        return draw_pipe && !direct_after_physics.load(std::memory_order_acquire) &&
+               !startup_direct.load(std::memory_order_acquire);
     }
     void FinishCompactPipeAtSubmissionEnd();
     bool DrawPipeActive() const {
@@ -644,7 +645,7 @@ private:
     };
     std::unordered_map<const void*, SrtPlan> srt_plans;
     /// gow3: recent walkers and their plans (SrtPlanFor).
-    static constexpr u32 SrtPlanMemoSize = 32;
+    static constexpr u32 SrtPlanMemoSize = 512;
     std::array<std::pair<const void*, const SrtPlan*>, SrtPlanMemoSize> srt_plan_memo{};
     const SrtPlan& SrtPlanFor(const Shader::Info& info);
     /// Guest address of each plan table for this user data (0: unknown), without downloads.
@@ -780,9 +781,12 @@ private:
     u64 ring_seen_flush = ~0ULL;
     /// Submissions (prepared draws) kept alive until stage B reaches the position.
     std::deque<std::pair<u64, std::shared_ptr<const void>>> pipe_keepalive;
-    // Only the automatically enabled six/seven-core path may retire.
+    // Only the automatically selected draw path changes at runtime.
     // Keep both the pipe and its Vulkan ring alive for outstanding GPU users.
     bool compact_auto = false;
+    // Single producer. Start in direct mode until sustained scene traffic.
+    u64 startup_flips = 0, startup_draws = 0;
+    std::atomic<bool> startup_direct{false};
     std::atomic<bool> physics_seen{false};
     std::atomic<bool> direct_after_physics{false};
     std::unique_ptr<DrawPipe> draw_pipe;

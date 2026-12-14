@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "video_core/tlou_render_policy.h"
 #include <shared_mutex>
 
 #include <chrono>
@@ -697,6 +698,7 @@ private:
         u64 tick;
     };
     std::unordered_map<u64, boost::container::small_vector<PageWrite, 4>> page_writes;
+    TlouRender::PageMemo<decltype(page_writes)> page_memo;
     /// Scheduler tick when the last per-submission readback was recorded: GPU writes from then
     /// on come back with the next one.
     u64 last_readback_tick = 0;

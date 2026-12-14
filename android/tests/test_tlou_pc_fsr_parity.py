@@ -23,12 +23,27 @@ class PcFsrParity(unittest.TestCase):
     def test_jitter(self):
         j=(J/'PortSettings.java').read_text()
         self.assertIn('env.put("GOW3_JITTER_PS","a1f94b7c")',j)
-        for w in (640,960,1280,1920):
-            for step in range(1,33):
-                jitter=step/33-.5
-                self.assertLessEqual(jitter-.5,0)
-                self.assertGreaterEqual(w+jitter+.5,w)
+        def halton(i,b):
+            f=1.;r=0.
+            while i:
+                f/=b;r+=f*(i%b);i//=b
+            return r-.5
+        for w,h in ((640,360),(960,540),(1280,720),(1920,1080)):
+            for phases in (8,18,23,32,72):
+                for step in range(1,phases+1):
+                    for extent,jitter in ((w,halton(step,2)),(h,halton(step,3))):
+                        for sign in (-1,1):
+                            a=jitter+(extent if sign<0 else 0)
+                            b=a+sign*extent
+                            self.assertLess(min(a,b),.5)
+                            self.assertGreater(max(a,b),extent-.5)
+                            for ndc in (-1.,-.5,0.,.5,1.):
+                                v=a+(ndc+1)*sign*extent/2
+                                unjittered=a-jitter+(ndc+1)*sign*extent/2
+                                self.assertAlmostEqual(v-unjittered,jitter,places=10)
         r=(V/'vk_rasterizer.cpp').read_text()
+        self.assertIn('if (pad && !upscaler->UnifiedFsr()',r)
+        self.assertIn('upscaler->UnifiedFsr() && !regs.IsClipDisabled()',r)
         self.assertIn('viewport.x-=.5f*sx; viewport.width+=sx',r)
     def test_packed_display_round_trip(self):
         def decode(v):return v/12.92 if v<=.04045 else ((v+.055)/1.055)**2.4

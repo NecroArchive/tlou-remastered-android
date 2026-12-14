@@ -3143,7 +3143,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     // full-screen quad leaves an edge column unwritten).
     draw_jitter = {};
     if (upscaler->Enabled() && db_desc.first && db_desc.first == camera_motion->Depth() &&
-        (regs.num_indices > 6 || regs.num_instances.NumInstances() > 1)) {
+        (regs.num_indices > 6 || regs.num_instances.NumInstances() > 1 ||
+         (upscaler->UnifiedFsr() && !regs.IsClipDisabled() &&
+          regs.depth_control.depth_write_enable))) {
         draw_jitter = upscaler->Jitter();
     } else if (const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
                ps && upscaler->Enabled() && JitterFullScreenPass(ps->pgm_hash) &&
@@ -8700,7 +8702,12 @@ void Rasterizer::UpdateViewportScissorState() const {
                 const char* env=std::getenv("GOW3_JITTER_VIEWPORT_PAD");
                 return !(env && env[0]=='0');
             }();
-            if (pad && (draw_jitter[0]!=0.f || draw_jitter[1]!=0.f)) {
+            // In the unified FSR path, keep the original projection scale:
+            // a one-pixel expansion moves positions by up to half a render
+            // pixel independently of jitter. With |jitter|<0.5 all pixel
+            // centers are covered by a full-screen triangle/quad anyway.
+            if (pad && !upscaler->UnifiedFsr() &&
+                (draw_jitter[0]!=0.f || draw_jitter[1]!=0.f)) {
                 const float sx=viewport.width<0.f?-1.f:1.f;
                 const float sy=viewport.height<0.f?-1.f:1.f;
                 viewport.x-=.5f*sx; viewport.width+=sx;

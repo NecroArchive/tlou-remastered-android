@@ -84,7 +84,7 @@ final class RunLog {
     }
     // Only one requested game frame. No screen recording or automatic upload.
     private static boolean stageName(String name) {
-        return name.matches("f000_(input|previous|motion|mask|depth|stencil|fsr|post|prefxaa|fxaa|videoout)_[0-9]{3,4}x[0-9]{3,4}_(rgba16f|rg16f|r8|d32f|b10g11r11|a2b10g10r10)\\.raw");
+        return name.matches("f000_(input|previous|motion|mask|depth|stencil|geometry|fsr|post|prefxaa|fxaa|videoout)_[0-9]{3,4}x[0-9]{3,4}_(rgba16f|rgba32f|rg16f|r8|d32f|b10g11r11|a2b10g10r10)\\.raw");
     }
     static int stageCount(Context c) {
         File[] files=new File(c.getFilesDir(),"tlou/fsr-stages").listFiles();
@@ -135,7 +135,7 @@ final class RunLog {
             File[] stages=new File(c.getFilesDir(),"tlou/fsr-stages").listFiles();
             if(stages!=null) for(File file:stages) {
                 if(stageName(file.getName()) && file.isFile() && file.length()>0 &&
-                    file.length()<=1920L*1080*8) paths.add("tlou/fsr-stages/"+file.getName());
+                    file.length()<=1920L*1080*(file.getName().startsWith("f000_geometry_")?16:8)) paths.add("tlou/fsr-stages/"+file.getName());
             }
             for(String path:paths) {
                 File file=new File(c.getFilesDir(),path);if(!file.isFile())continue;

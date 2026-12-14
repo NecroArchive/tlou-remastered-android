@@ -498,9 +498,14 @@ vk::ImageLayout SceneTargets::PrepareSample(const VideoCore::Image& image, u32 l
     return layout;
 }
 std::optional<SceneTargets::Target> SceneTargets::SampleProxy(
-    const VideoCore::Image& image, const VideoCore::ImageViewInfo& info) {
+    const VideoCore::Image& image, const VideoCore::ImageViewInfo& info, bool allow_depth) {
     const u32 level = info.range.base.level;
-    if (!ProxyCurrent(image, level, info.range.extent.levels)) {
+    if (allow_depth && image.info.props.is_depth) {
+        if (copying || !image.scene_proxy || info.is_storage || level ||
+            info.range.extent.levels != 1) return std::nullopt;
+        const auto it = entries.find(Key(image.image_uid, level));
+        if (it == entries.end() || !it->second->state.valid) return std::nullopt;
+    } else if (!ProxyCurrent(image, level, info.range.extent.levels)) {
         return std::nullopt;
     }
     auto& e = *entries.find(Key(image.image_uid, level))->second;

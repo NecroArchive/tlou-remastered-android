@@ -45,6 +45,7 @@
 #include "video_core/renderer_vulkan/ring_binding_cursor.h"
 #include "video_core/renderer_vulkan/tlou_ring_stage_lookup.h"
 #include "video_core/renderer_vulkan/tlou_adpf.h"
+#include "video_core/renderer_vulkan/tlou_fsr_fxaa.h"
 #include "video_core/renderer_vulkan/tlou_readback_hot_stats.h"
 #include "video_core/renderer_vulkan/tlou_srt_batch_plan.h"
 #include "video_core/renderer_vulkan/tlou_cpu_phase_sample.h"
@@ -6131,7 +6132,35 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                 std::fflush(stdout);
             }
         }
-        if (ring) {
+        bool center_sample = false;
+        if (compute_stage && stage.pgm_hash == 0x15d34dcb && buffer_index == 0 &&
+            !desc.IsSpecial() && !desc.is_written && upscaler->ReconstructedHdr()) {
+            TlouFsrFxaa::Constants params{};
+            bool valid = false;
+            if (ring && ring->size == sizeof(params)) {
+                std::memcpy(params.data(), constant_ring->Data(ring->offset), sizeof(params));
+                valid = true;
+            } else if (!ring) {
+                const auto sharp = prepared ? prepared->buffer_sharps[buffer_index] : desc.GetSharp(stage);
+                valid = sharp.GetSize() == sizeof(params) && sharp.base_address &&
+                        memory->TryReadBacking(sharp.base_address, params.data(), sizeof(params));
+            }
+            const auto output = upscaler->HdrOutputSize();
+            center_sample = valid && TlouFsrFxaa::SelectCenter(params, output.width, output.height);
+            if (center_sample) {
+                auto& stream = buffer_cache.GetStreamBuffer();
+                const auto offset = stream.Copy(params.data(), sizeof(params), alignment);
+                buffer_infos.emplace_back(stream.Handle(), offset, sizeof(params));
+                push_data.AddOffset(binding.buffer, 0);
+                static u64 bypasses = 0;
+                if (++bypasses % 300 == 1)
+                    std::printf("TLOU FSR post: FXAA center sample=%llu after HDR\n",
+                                static_cast<unsigned long long>(bypasses));
+            }
+        }
+        if (center_sample) {
+            // The private descriptor above replaces just this dispatch's constants.
+        } else if (ring) {
             if (sample_bind) ++hot.ring_buffers;
             // Copied by the GPU command thread into the constant ring (read-only).
             if (capture_active && memory->IsValidGpuMapping(ring->address, 0)) {
@@ -6139,7 +6168,13 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                                      reinterpret_cast<const void*>(ring->address), ring->size);
             }
             if (!desc.IsSpecial()) {
-                read_native_camera(ring->address,ring->size);
+                // The producer can reuse guest memory before the recording thread
+                // reaches this draw. Use the same snapshot as the velocity shader.
+                if (native_velocity && ring->size == 320) {
+                    TlouNativeCamera::Constants constants{};
+                    std::memcpy(constants.data(), constant_ring->Data(ring->offset), sizeof(constants));
+                    upscaler->OnNativeMotionConstants(constants);
+                }
                 if (ring->size == 864 && gbuffer_draw &&
                     memory->IsValidGpuMapping(ring->address, 0)) {
                     camera_motion->OnConstants(reinterpret_cast<const float*>(ring->address));
@@ -7105,6 +7140,23 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                 set_ok=false;
                 ++proxy_samples;
                 continue;
+            }
+            // Normalized depth-only sampling can use the current raster directly.
+            // Exclude feedback, stencil views, texel fetches and postprocess passes.
+            if (binding_proxy_ok[binding_index] && image.info.props.is_depth &&
+                upscaler->HostSceneFsr() && upscaler->RasterScaling() &&
+                !is_storage && !binding.force_general && !binding.is_target &&
+                scene_targets->EligibleScene(image) && image.scene_proxy &&
+                LiverpoolToVK::IsFormatDepthCompatible(desc.view_info.format) &&
+                desc.view_info.range.base.level == 0 && desc.view_info.range.extent.levels == 1) {
+                if (const auto proxy = scene_targets->SampleProxy(image, desc.view_info, true)) {
+                    image.usage.texture = 1u;
+                    image_infos.emplace_back(VK_NULL_HANDLE, proxy->view, proxy->layout);
+                    if (FrameCapture::Active()) FrameCapture::Sampled(image.info, false);
+                    set_ok = false;
+                    ++proxy_samples;
+                    continue;
+                }
             }
             // gow3: a proxied scene image sampled with normalized coordinates reads the proxy:
             // no resample to the native size (the native image is not touched).

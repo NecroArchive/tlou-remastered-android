@@ -69,6 +69,8 @@ public:
     /// Start of a frame in the command stream (display pass).
     bool OnFrameStart();
     bool UnifiedFsr() const { return unified_fsr; }
+    bool ReconstructedHdr() const { return hdr_written; }
+    vk::Extent2D HdrOutputSize() const { return {target_width, target_height}; }
     bool HostSceneFsr() const { return host_scene_fsr; }
     bool RenderSizeTarget(u32 w,u32 h) const { return RenderTarget(w,h); }
     void TrackUnifiedDepth(VideoCore::ImageId id, bool depth_only);
@@ -223,6 +225,7 @@ private:
     bool failed = false;
     u64 trigger_hash = 0x9a9cf8a9;
     VideoCore::ImageId scene_color{};
+    bool hdr_written = false;
     bool done_this_frame = false;
     u32 preset_file_frames = 0; ///< GOW3_PRESET_FILE polling
     int applied_output = -1;

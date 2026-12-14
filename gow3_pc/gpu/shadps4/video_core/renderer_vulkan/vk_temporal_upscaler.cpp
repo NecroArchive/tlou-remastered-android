@@ -439,6 +439,7 @@ bool TemporalUpscaler::OnFrameStart() {
     tonemap_pending = false;
     ui_phase = false;
     ui_read_barrier = false;
+    hdr_written = false;
     done_this_frame = false;
     ldr_target = {};
     scene_color = {};
@@ -1636,6 +1637,7 @@ void TemporalUpscaler::OnUnifiedHdr(VideoCore::ImageId scene) {
     // Destination remains tracked as a transfer write; the real postprocess
     // binding transitions it to read. Do not redirect or upscale its HUD.
     ui_phase=false;
+    hdr_written = true;
     ++native_hdr_frames;
     if(host_scene_fsr && native_hdr_frames%300==0) scene_targets.ReportCopies();
     if (const char* trace=std::getenv("TLOU_FSR_NATIVE_TRACE");trace && trace[0]=='1' &&

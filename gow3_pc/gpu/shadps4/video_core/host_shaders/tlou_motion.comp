@@ -86,7 +86,15 @@ void main() {
                     mismatch=1.0;
                 } else {
                     reprojected=true;
-                    vec3 previous=texelFetch(previousFrame,ivec2(round(oldPixel)),0).rgb;
+                    // Test history at the fractional position used for reprojection.
+                    // Nearest rounding toggles the mask on static edges as jitter advances.
+                    ivec2 lo=ivec2(floor(oldPixel)), hi=min(lo+1,size-1);
+                    vec2 f=fract(oldPixel);
+                    vec3 previous=mix(
+                        mix(texelFetch(previousFrame,lo,0).rgb,
+                            texelFetch(previousFrame,ivec2(hi.x,lo.y),0).rgb,f.x),
+                        mix(texelFetch(previousFrame,ivec2(lo.x,hi.y),0).rgb,
+                            texelFetch(previousFrame,hi,0).rgb,f.x),f.y);
                     mismatch=smoothstep(0.04,0.24,abs(luma(c.rgb)-luma(previous)));
                 }
             } else mismatch=1.0;
@@ -115,8 +123,18 @@ void main() {
                             if(e<bestCost){second=bestCost;bestCost=e;bestOffset=offset;}
                             else second=min(second,e);
                         }
+                        // The coarse search sees only even displacements. Include
+                        // adjacent odd pixels before deciding that history is usable.
+                        ivec2 coarse=bestOffset;
+                        for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++) {
+                            if(x==0 && y==0) continue;
+                            ivec2 offset=coarse+ivec2(x,y);
+                            float e=patchError(current,center+offset)+0.006;
+                            if(e<bestCost){second=bestCost;bestCost=e;bestOffset=offset;}
+                            else second=min(second,e);
+                        }
                         if(base-bestCost>0.025 && second-bestCost>0.008 && bestCost<base*0.7) {
-                            motionPx+=vec2(bestOffset);
+                            motionPx=vec2(center+bestOffset-p)-jitterDelta;
                             mismatch=smoothstep(0.04,0.24,bestCost);
                             confident=true;
                         }

@@ -7094,7 +7094,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
             if (native_velocity && upscaler->HostSceneFsr() && !is_storage &&
                 !binding.force_general && !binding.is_target && stage.images.size()==1 &&
                 binding_index==0 && image.info.props.is_depth &&
-                scene_targets->EligibleScene(image) && !image_desc_storage.empty() &&
+                scene_targets->EligibleScene(image) &&
                 desc.view_info.range.base.level==0 && desc.view_info.range.extent.levels==1) {
                 upscaler->OnNativeMotionDepth(image_id);
                 const auto proxy=scene_targets->Read(image_id,desc.view_info,

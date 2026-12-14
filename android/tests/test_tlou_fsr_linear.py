@@ -21,6 +21,6 @@ class FsrLinear(unittest.TestCase):
         self.assertIn('rgba16f',s)
         self.assertIn('srgbToLinear(c.rgb)',s)
         p=(v/'renderer_vulkan/vk_presenter.cpp').read_text()
-        self.assertIn('!(upscaled && upscaler.UnifiedFsr())',p)
+        self.assertIn('!linear_fsr_output &&',p)
         self.assertIn('view_info.format = display.format;',p)
 if __name__=='__main__': unittest.main()

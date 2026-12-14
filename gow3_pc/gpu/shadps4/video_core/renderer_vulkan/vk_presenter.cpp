@@ -596,15 +596,17 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
 
     vk::ImageView image_view{};
     vk::Extent2D image_size{};
+    const bool linear_fsr_output=upscaled && upscaler.UnifiedFsr() &&
+        display.format==vk::Format::eR16G16B16A16Sfloat;
     if (upscaled) {
         const auto device = instance.GetDevice();
         // Packed VideoOut was converted and swizzled by tlou_motion.comp.
         // Preserve the original sRGB decode in pp_settings below.
-        if (upscaler.UnifiedFsr()) {
+        if (linear_fsr_output) {
             // FSR output is already linear FP16, irrespective of guest VideoOut format.
             view_info.format = display.format;
         }
-        if (upscaler.UnifiedFsr()) {
+        if (linear_fsr_output) {
             image_view = upscaler.UnifiedPresentView(view_info.format);
         } else {
             image_view = Check(device.createImageView({
@@ -674,7 +676,7 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
     // Vulkan has no sRGB variant of the 10-bit format, so an A2R10G10B10Srgb buffer reaches
     // the post process pass still sRGB encoded and has to be decoded there instead.
     pp_settings.srgb_input =
-        !(upscaled && upscaler.UnifiedFsr()) &&
+        !linear_fsr_output &&
         attribute.attrib.pixel_format == Libraries::VideoOut::PixelFormat::A2R10G10B10Srgb;
     pp_pass.Render(cmdbuf, image_view, image_size, *frame, pp_settings);
     if (frame_dump) {

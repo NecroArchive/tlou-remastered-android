@@ -3786,6 +3786,17 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     DebugState.IncDispatch();
 
     ResetBindings(true);
+    // PC frame hook: exact tonemap writer, after dispatch writes are tracked.
+    if (upscaler->UnifiedFsr() && cs.pgm_hash==0x15d34dcb) {
+        for (const auto& resource:cs.images) {
+            if (!resource.is_written) continue;
+            const auto sharp=resource.GetSharp(cs);
+            if (!FrameCapture::IsDisplayBuffer(sharp.Address())) continue;
+            VideoCore::TextureCache::ImageDesc desc(sharp,resource);
+            upscaler->OnUnifiedCompute(texture_cache.FindImage(desc));
+            break;
+        }
+    }
     // (After ResetBindings: the dispatch's writes are tracked then, so the copies wait for them.)
     PeekSkinOutputs();
     if (ClothTraceEnabled() && (cs.pgm_hash == 0x1c957b01 || cs.pgm_hash == 0x809864d3)) {
@@ -7565,7 +7576,8 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
             attachment.image_layout = target.layout;
         }
         image->usage.render_target = 1u;
-        if (cb == 0 && upscaler->Enabled()) {
+        if (cb == 0 && upscaler->Enabled() &&
+            (!upscaler->UnifiedFsr() || (!db_desc.first && state.num_color_attachments==1))) {
             color_redirected = upscaler->RedirectColor(image_id, desc.view_info, redirect);
             if (color_redirected) {
                 guest_extent = {image->info.size.width, image->info.size.height};

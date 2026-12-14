@@ -130,6 +130,7 @@ public:
         u32 width, height;
     };
     bool ResolveUnifiedScene(VideoCore::ImageId frame, Display& display, bool srgb, bool sdr);
+    void OnUnifiedCompute(VideoCore::ImageId frame);
     vk::ImageView UnifiedPresentView(vk::Format format);
     bool DisplayOverride(VAddr address, Display& display);
 
@@ -246,6 +247,9 @@ private:
     bool depth_blit = false;
     bool scaled_session = false;
     bool unified_fsr = false;
+    bool compute_composite_seen = false;
+    u32 compute_composites = 0, compute_hud_passes = 0;
+    void FinishUnifiedFrame();
     bool depth_prepass = false;
     // Low-rate, nonblocking GPU timestamps for the real Android temporal path.
     vk::UniqueQueryPool unified_timer_pool;
@@ -290,6 +294,7 @@ private:
     struct DisplayImage {
         VideoCore::UniqueImage image;
         std::vector<MirrorView> views;
+        vk::UniqueImageView storage_view;
         vk::Format format{};
         u32 width = 0, height = 0;
         bool valid = false;
@@ -331,6 +336,9 @@ private:
     vk::UniquePipelineLayout merge_pipeline_layout;
     vk::UniquePipeline merge_pipeline;
     vk::UniquePipeline unified_pipeline;
+    vk::UniqueDescriptorSetLayout display_encode_desc;
+    vk::UniquePipelineLayout display_encode_layout;
+    vk::UniquePipeline display_encode_pipeline;
     std::array<VideoCore::UniqueImage, 2> taa_history;
     std::array<vk::UniqueImageView, 2> taa_history_views;
     u32 taa_next = 0;

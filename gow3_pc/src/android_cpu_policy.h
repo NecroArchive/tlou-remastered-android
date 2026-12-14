@@ -63,6 +63,19 @@ static inline int tlou_cortex_cpu_set(const TlCpuRank *r,size_t count,cpu_set_t 
     }
     return metric;
 }
+// Distinguish a pair of equally ranked top cores from a single prime
+// extended with its runner-up by tlou_fast_cpu_set.
+static inline int tlou_dual_top(const TlCpuRank *r,size_t count,int metric) {
+    if (!metric || count<6) return 0;
+    uint64_t top=0;
+    unsigned matches=0;
+    for (size_t i=0;i<count;++i) {
+        const uint64_t score=metric==1 ? r[i].capacity : r[i].max_khz;
+        if (score>top) { top=score;matches=0; }
+        if (score==top) ++matches;
+    }
+    return top && matches==2;
+}
 static inline int tlou_cpu_mask_text(const cpu_set_t *set,char *out,size_t capacity) {
     size_t used=0;if (!capacity) return 0;out[0]=0;
     for (unsigned cpu=0;cpu<CPU_SETSIZE;++cpu) if (CPU_ISSET(cpu,set)) {
@@ -162,6 +175,7 @@ static inline void tlou_cpu_policy_prepare(void) {
     }
     int metric=tlou_aot_cortex_render_enabled() ? tlou_cortex_cpu_set(ranks,count,&fast)
                                                   : tlou_fast_cpu_set(ranks,count,&fast);
+    if (setenv("TLOU_DUAL_TOP",tlou_dual_top(ranks,count,metric) ? "1":"0",1)) return;
     char baseline[CPU_SETSIZE*6],selected[CPU_SETSIZE*6];
     if (!tlou_cpu_mask_text(&allowed,baseline,sizeof(baseline)) ||
         !tlou_cpu_mask_text(&fast,selected,sizeof(selected))) return;
@@ -180,7 +194,14 @@ static inline void tlou_cpu_policy_apply(const char *role,int critical) {
     wanted=critical && legacy ? fast : baseline;
     cpu_set_t prime_choice;
     const int split_role=split && tlou_aot_split_prime_mask(role,&fast,&prime_choice);
-    if(split_role) wanted=prime_choice;
+    if(split_role) {
+        wanted=prime_choice;
+        // Allow Vulkan to overlap command and draw on dual-top devices.
+        // Retain access to PRIME when the other roles are idle.
+        const char *dual=getenv("TLOU_DUAL_TOP");
+        if (CPU_COUNT(&fast)==2 && dual && !strcmp(dual,"1") &&
+            !strcmp(role,"Vulkan recorder")) wanted=baseline;
+    }
     // On Cortex, children created by a narrowed render thread inherit that
     // mask. Restore the original allowed set for every helper/guest role
     // that invokes the policy, otherwise the fast cores get oversubscribed.

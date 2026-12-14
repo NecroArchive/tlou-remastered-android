@@ -21,6 +21,11 @@ static void *restore_worker(void *data) {
 int main(void) {
     TlCpuRank elite[8];
     for (unsigned i=0;i<8;++i) elite[i]=(TlCpuRank){i,i<6 ? 800:1024,i<6 ? 3532000:4320000};
+    assert(tlou_dual_top(elite,8,1) && tlou_dual_top(elite,8,2));
+    assert(!tlou_dual_top(elite,6,1) && !tlou_dual_top(elite,8,0));
+    elite[7].capacity=1100;
+    assert(!tlou_dual_top(elite,8,1));
+    elite[7].capacity=1024;
     expect(elite,8,0xc0,1);expect(elite,6,0x3f,0); // restricted launch mask
     for (unsigned i=0;i<8;++i) elite[i].capacity=1024;
     expect(elite,8,0xc0,2); // equal capacities: frequency discriminates the two groups

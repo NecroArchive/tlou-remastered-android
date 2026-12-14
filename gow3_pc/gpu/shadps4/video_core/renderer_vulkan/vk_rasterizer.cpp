@@ -5141,20 +5141,26 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
     // Bind resource buffers and textures.
     Shader::Backend::Bindings binding{};
     push_data = MakeUserData(Regs());
+    const bool packed = pipeline->PacksDescriptors();
     if (!HelperEligible(pipeline)) {
         ++helper_serial;
         for (const auto* stage : pipeline->GetStages()) {
             if (!stage) {
                 continue;
             }
-            set_writes.resize(set_writes.size() + stage->buffers.size() + stage->images.size() +
-                              stage->samplers.size());
             stage->PushUd(binding, push_data);
+            const bool textures = !stage->images.empty() || !stage->samplers.empty();
+            if (!packed) {
+                set_writes.resize(set_writes.size() + stage->buffers.size() + stage->images.size() +
+                                  stage->samplers.size());
+            }
             const PreparedStage* prepared = FindPreparedStage(*stage);
             ResourceCpuPhase(3);
-            BindBuffers(*stage, prepared, binding, push_data, set_write_index);
-            ResourceCpuPhase(4);
-            BindTextures(*stage, prepared, binding, set_write_index, needs_barrier);
+            BindBuffers(*stage, prepared, binding, push_data, set_write_index, packed);
+            if (textures) {
+                ResourceCpuPhase(4);
+                BindTextures(*stage, prepared, binding, set_write_index, needs_barrier);
+            }
             ResourceCpuPhase(2);
             uses_dma |= stage->uses_dma;
             if (stage->uses_dma) {
@@ -5183,7 +5189,7 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
             const u32 num_buffers = static_cast<u32>(stage->buffers.size());
             const u32 num_descriptors =
                 num_buffers + static_cast<u32>(stage->images.size() + stage->samplers.size());
-            set_writes.resize(set_writes.size() + num_descriptors);
+            if (!packed) set_writes.resize(set_writes.size() + num_descriptors);
             stage->PushUd(binding, push_data);
             const PreparedStage* prepared = FindPreparedStage(*stage);
             buffer_stages[task.count] = {stage, prepared, binding, set_write_index};
@@ -5205,7 +5211,7 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
         ResourceCpuPhase(3);
         for (u32 i = 0; i < task.count; ++i) {
             auto& stage = buffer_stages[i];
-            BindBuffers(*stage.info, stage.prepared, stage.binding, push_data, stage.write_index);
+            BindBuffers(*stage.info, stage.prepared, stage.binding, push_data, stage.write_index, packed);
         }
         if (draw_inputs.pending && !Gow3Toggle::Disabled(Gow3Toggle::EarlyDrawInputs)) {
             ResolveVertexBuffers(draw_inputs.pipeline, draw_inputs.prepared);
@@ -5247,30 +5253,25 @@ void Rasterizer::EmitVertexBuffers() {
     auto& v = vertex_binds;
     const bool dynamic_input = instance.IsVertexInputDynamicState();
     const u32 num_buffers = v.num_buffers;
-    scheduler.ReserveRecordData(
-        v.bindings.size() * sizeof(v.bindings[0]) + v.attributes.size() * sizeof(v.attributes[0]) +
-        num_buffers * (sizeof(vk::Buffer) + 3 * sizeof(vk::DeviceSize)) + 128);
+    const std::span<const vk::Buffer> handles{v.host_buffers.data(), num_buffers};
+    const std::span<const vk::DeviceSize> starts{v.host_offsets.data(), num_buffers};
     if (dynamic_input) {
-        scheduler.Record([bindings = scheduler.RecordData(std::span<const vk::VertexInputBindingDescription2EXT>{v.bindings.data(), v.bindings.size()}),
-                          attributes = scheduler.RecordData(std::span<const vk::VertexInputAttributeDescription2EXT>{
-                              v.attributes.data(), v.attributes.size()})](
-                             vk::CommandBuffer cmdbuf) {
+        const auto [bindings, attributes, buffers, offsets] = scheduler.RecordVertexArrays(
+            std::span<const vk::VertexInputBindingDescription2EXT>{v.bindings.data(), v.bindings.size()},
+            std::span<const vk::VertexInputAttributeDescription2EXT>{v.attributes.data(), v.attributes.size()},
+            handles, starts);
+        scheduler.Record([bindings, attributes, buffers, offsets, num_buffers](vk::CommandBuffer cmdbuf) {
             cmdbuf.setVertexInputEXT(bindings, attributes);
-        });
-    }
-    if (num_buffers == 0) {
-        return;
-    }
-    const auto buffers = scheduler.RecordData(std::span<const vk::Buffer>{v.host_buffers.data(), num_buffers});
-    const auto offsets = scheduler.RecordData(std::span<const vk::DeviceSize>{v.host_offsets.data(), num_buffers});
-    if (dynamic_input) {
-        scheduler.Record([num_buffers, buffers, offsets](vk::CommandBuffer cmdbuf) {
-            cmdbuf.bindVertexBuffers(0, num_buffers, buffers.data(), offsets.data());
+            if (num_buffers) {
+                cmdbuf.bindVertexBuffers(0, num_buffers, buffers.data(), offsets.data());
+            }
         });
         return;
     }
-    const auto sizes = scheduler.RecordData(std::span<const vk::DeviceSize>{v.host_sizes.data(), num_buffers});
-    const auto strides = scheduler.RecordData(std::span<const vk::DeviceSize>{v.host_strides.data(), num_buffers});
+    if (!num_buffers) return;
+    const auto [buffers, offsets, sizes, strides] = scheduler.RecordVertexArrays(
+        handles, starts, std::span<const vk::DeviceSize>{v.host_sizes.data(), num_buffers},
+        std::span<const vk::DeviceSize>{v.host_strides.data(), num_buffers});
     scheduler.Record([num_buffers, buffers, offsets, sizes, strides](vk::CommandBuffer cmdbuf) {
         cmdbuf.bindVertexBuffers2(0, num_buffers, buffers.data(), offsets.data(), sizes.data(),
                                   strides.data());
@@ -5458,7 +5459,7 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* pipeline,
         }
     };
 
-    {
+    if (ClothTraceEnabled()) {
         const u64 vs = pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash;
         for (u32 i = 0; i < guest_buffers.size(); ++i) {
             ClothTrace(vs, 100 + i, guest_buffers[i].base_address, guest_buffers[i].GetSize(), false, false);
@@ -6001,7 +6002,7 @@ static void FixAimFocusCentre(Core::MemoryManager* memory, VideoCore::BufferCach
 
 void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* prepared,
                              Shader::Backend::Bindings& binding,
-                             Shader::PushData& push_data, u32& write_index) {
+                             Shader::PushData& push_data, u32& write_index, bool packed) {
     // Track which fraction of the expensive dispatch-record "buffers" phase
     // is actually spent in BufferCache::ObtainBuffer, before another broad
     // and unsafe buffering optimization. One stage in 8192 is sampled,
@@ -6031,7 +6032,8 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
         return !(env && env[0] == '0' && env[1] == '\0');
     }();
     const u32* flat_data = hoist_flat ? stage.FlatUserData().data() : nullptr;
-    ClothTrace(stage.pgm_hash, ~0u, 0, 0, false, compute_stage);
+    const bool trace_cloth = ClothTraceEnabled();
+    if (trace_cloth) ClothTrace(stage.pgm_hash, ~0u, 0, 0, false, compute_stage);
     // Precompute one packet-stage match rather than searching ring_stages
     // again for every buffer. O(1) for a single ring binding and O(N) across
     // the entire ordered set for two or more bindings. The fallback retains
@@ -6355,7 +6357,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                     return env && env[0] == '1';
                 }();
 
-                const bool reads_new_cloth = ClothTrace(stage.pgm_hash, buffer_index, vsharp.base_address,
+                const bool reads_new_cloth = trace_cloth && ClothTrace(stage.pgm_hash, buffer_index, vsharp.base_address,
                                                         size, desc.is_written, compute_stage);
                 // Stream binding breakdown is explicitly diagnostic, and is
                 // OFF in the Android release profile. On that hot path these
@@ -6726,6 +6728,12 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
             }
         }
 
+        if (packed) {
+            ++binding.buffer;
+            ++binding.unified;
+            ++write_index;
+            continue;
+        }
         auto& set_write = set_writes[write_index++];
         set_write.dstSet = VK_NULL_HANDLE;
         set_write.dstBinding = binding.unified++;
@@ -6849,6 +6857,12 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
     const u32 first_image_idx = image_infos.size();
     TextureSet* set_slot = nullptr;
     if (!on_helper && BindTexturesFromSet(stage, prepared, first_image_idx, barrier, set_slot)) {
+        if (set_writes.empty()) {
+            binding.unified += static_cast<u32>(stage.images.size());
+            write_index += static_cast<u32>(stage.images.size());
+            BindSamplers(stage, prepared, binding, write_index);
+            return;
+        }
         // Descriptor writes: one per image (no mip arrays in a memoized set).
         for (u32 i = 0; i < stage.images.size(); ++i) {
             auto& set_write = set_writes[write_index++];
@@ -7185,6 +7199,12 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
         set_slot->key = 0;
     }
 
+    if (set_writes.empty()) {
+        binding.unified += static_cast<u32>(stage.images.size());
+        write_index += static_cast<u32>(stage.images.size());
+        BindSamplers(stage, prepared, binding, write_index);
+        return;
+    }
     u32 image_info_idx = first_image_idx;
     u32 image_resource_idx=0;
     for (u32 array_size : image_descriptor_array_sizes) {
@@ -7215,6 +7235,11 @@ void Rasterizer::BindSamplers(const Shader::Info& stage, const PreparedStage* pr
         const auto vk_sampler = texture_cache.GetSampler(
             ssharp, Regs().ta_bc_base, sampler.is_depth, sampler.is_depth ? 0.0f : sampler_lod_bias);
         image_infos.emplace_back(vk_sampler, VK_NULL_HANDLE, vk::ImageLayout::eGeneral);
+        if (set_writes.empty()) {
+            ++binding.unified;
+            ++write_index;
+            continue;
+        }
         auto& set_write = set_writes[write_index++];
         set_write.dstSet = VK_NULL_HANDLE;
         set_write.dstBinding = binding.unified++;
@@ -8470,6 +8495,8 @@ void Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, const bool
     UpdateColorBlendingState(pipeline);
 
     auto& dynamic_state = scheduler.GetDynamicState();
+    // Leave deferred flags intact while their tests are disabled.
+    if (!dynamic_state.AnyDirty()) return;
     dynamic_state.CommitWith(instance.IsDepthBoundsSupported(),
                              instance.IsDynamicColorWriteMaskSupported(),
                              instance.IsAttachmentFeedbackLoopLayoutSupported(),

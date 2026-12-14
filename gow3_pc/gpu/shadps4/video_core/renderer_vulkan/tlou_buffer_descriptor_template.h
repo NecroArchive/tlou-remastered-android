@@ -36,4 +36,31 @@ bool MatchesBufferDescriptorTemplate(std::span<const Write> writes,
     }
     return true;
 }
+// Only a contiguous, complete sequence can be relocated by a pair of cursors.
+// Dynamic arrays, extension chains and unusual pointers keep the general copy path.
+template<class Write, class Buffer, class Image>
+bool OrderedDescriptorSources(std::span<const Write> writes, std::span<const Buffer> buffers,
+                              std::span<const Image> images) {
+    if (writes.size() < 6 || writes.size() != buffers.size() + images.size()) return false;
+    std::size_t b = 0, i = 0;
+    for (const auto& w : writes) {
+        if (w.pNext || w.pTexelBufferView || w.descriptorCount != 1) return false;
+        if (w.pBufferInfo) {
+            if (w.pImageInfo || b == buffers.size() || w.pBufferInfo != &buffers[b++]) return false;
+        } else if (i == images.size() || w.pImageInfo != &images[i++]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+template<class Write, class Buffer, class Image>
+void RelocateOrderedDescriptors(std::span<Write> copies, std::span<const Buffer> buffers,
+                                std::span<const Image> images) {
+    std::size_t b = 0, i = 0;
+    for (auto& w : copies) {
+        if (w.pBufferInfo) w.pBufferInfo = &buffers[b++];
+        else w.pImageInfo = &images[i++];
+    }
+}
 } // namespace Vulkan::Detail

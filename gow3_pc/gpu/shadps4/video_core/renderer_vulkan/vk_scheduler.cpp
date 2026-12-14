@@ -1069,8 +1069,10 @@ void Scheduler::PriorityPendingOpsThread(std::stop_token stoken) {
         PendingOp op;
         {
             std::unique_lock lk(priority_pending_ops_mutex);
-            priority_pending_ops_cv.wait(lk, stoken,
-                                         [this] { return !priority_pending_ops.empty(); });
+            if (priority_pending_ops.empty()) {
+                priority_pending_ops_cv.wait(lk, stoken,
+                                             [this] { return !priority_pending_ops.empty(); });
+            }
             if (stoken.stop_requested()) {
                 break;
             }

@@ -16,6 +16,7 @@
 #include <span>
 #include <source_location>
 #include <utility>
+#include <tuple>
 #include <vector>
 #include <mutex>
 #include <thread>
@@ -953,6 +954,60 @@ public:
             full_chunks.push_back(std::move(record_chunk));
             record_chunk = AcquireChunk();
         }
+    }
+
+    // Snapshot a group of equally aligned arrays in a single reservation.
+    // Only used for trivially copied vertex data with no embedded pointers.
+    template<class... T>
+    auto RecordVertexArrays(std::span<const T>... arrays) {
+        static_assert(((alignof(T) <= 8 && sizeof(T) % 8 == 0) && ...));
+        const size_t bytes = (arrays.size_bytes() + ...);
+        if (!bytes || !IsRecordingDeferred()) {
+            return std::tuple{arrays...};
+        }
+        ReserveRecordData(bytes + 256);
+        auto* cursor = static_cast<std::byte*>(record_chunk->Allocate(bytes, 8));
+        ASSERT(cursor);
+        const auto save = [&]<class V>(std::span<const V> src) {
+            if (src.empty()) return std::span<const V>{};
+            auto* dst = reinterpret_cast<V*>(cursor);
+            std::memcpy(dst, src.data(), src.size_bytes());
+            cursor += src.size_bytes();
+            return std::span<const V>{dst, src.size()};
+        };
+        return std::tuple{save(arrays)...};
+    }
+
+    // A single allocation keeps the complete mixed payload and its consuming
+    // closure in the same chunk. Direct mode consumes a local copy immediately.
+    template<class Func>
+    void RecordMixedDescriptors(std::span<const vk::DescriptorBufferInfo> buffers,
+                                std::span<const vk::DescriptorImageInfo> images, Func emit) {
+        using B = vk::DescriptorBufferInfo;
+        using I = vk::DescriptorImageInfo;
+        static_assert(alignof(B) >= alignof(I) && sizeof(B) % alignof(I) == 0);
+        const size_t bytes = buffers.size_bytes() + images.size_bytes();
+        const auto copy = [&](std::byte* dst) {
+            std::memcpy(dst, buffers.data(), buffers.size_bytes());
+            std::memcpy(dst + buffers.size_bytes(), images.data(), images.size_bytes());
+        };
+        if (!IsRecordingDeferred()) {
+            alignas(B) std::byte temp[64 * (sizeof(B) > sizeof(I) ? sizeof(B) : sizeof(I))];
+            ASSERT(bytes <= sizeof(temp));
+            copy(temp);
+            if (recording_threaded && !direct_mode) {
+                SyncRecording();
+                direct_mode = true;
+            }
+            ++record_serial;
+            emit(current_cmdbuf, static_cast<const void*>(temp));
+            return;
+        }
+        ReserveRecordData(bytes + alignof(B) + sizeof(Func) + 128);
+        auto* data = static_cast<std::byte*>(record_chunk->Allocate(bytes, alignof(B)));
+        ASSERT(data);
+        copy(data);
+        Record([data, emit](vk::CommandBuffer cmd) { emit(cmd, static_cast<const void*>(data)); });
     }
 
     /// Copies `data` into recording storage that lives until the command that uses it has

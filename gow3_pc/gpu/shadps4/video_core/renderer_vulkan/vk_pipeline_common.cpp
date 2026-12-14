@@ -87,6 +87,59 @@ void Pipeline::InitializeBufferDescriptorTemplate(u32 buffer_count) {
     }
 }
 
+// Build once in exactly the binding order of GraphicsPipeline::BuildDescSetLayout.
+// The payload is [all buffers][all image/sampler infos]. Keep variable mip
+// arrays and the ordinary-set sampler workaround on their existing paths.
+void Pipeline::InitializeMixedTemplate() {
+    if (!uses_push_descriptors || IsCompute() ||
+        !VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateDescriptorUpdateTemplate ||
+        !VULKAN_HPP_DEFAULT_DISPATCHER.vkCmdPushDescriptorSetWithTemplateKHR) return;
+    u32 nb = 0, ni = 0;
+    for (const auto* stage : GetStages()) {
+        if (!stage) continue;
+        for (const auto& image : stage->images) {
+            if (image.mip_fallback_mode != Shader::MipStorageFallbackMode::None) return;
+        }
+        nb += static_cast<u32>(stage->buffers.size());
+        ni += static_cast<u32>(stage->images.size() + stage->samplers.size());
+    }
+    if (!nb || !ni || nb + ni < 6 || nb + ni > 64) return;
+    std::vector<vk::DescriptorUpdateTemplateEntry> entries;
+    entries.reserve(nb + ni);
+    size_t b = 0, i = nb * sizeof(vk::DescriptorBufferInfo);
+    const auto append = [&](vk::DescriptorType type, size_t& offset, size_t stride) {
+        entries.push_back(vk::DescriptorUpdateTemplateEntry{
+            .dstBinding = static_cast<u32>(entries.size()),
+            .dstArrayElement = 0, .descriptorCount = 1, .descriptorType = type,
+            .offset = offset, .stride = stride,
+        });
+        offset += stride;
+    };
+    for (const auto* stage : GetStages()) {
+        if (!stage) continue;
+        for (size_t n = 0; n < stage->buffers.size(); ++n)
+            append(vk::DescriptorType::eStorageBuffer, b, sizeof(vk::DescriptorBufferInfo));
+        for (const auto& image : stage->images)
+            append(image.is_written ? vk::DescriptorType::eStorageImage : vk::DescriptorType::eSampledImage,
+                   i, sizeof(vk::DescriptorImageInfo));
+        for (size_t n = 0; n < stage->samplers.size(); ++n)
+            append(vk::DescriptorType::eSampler, i, sizeof(vk::DescriptorImageInfo));
+    }
+    const vk::DescriptorUpdateTemplateCreateInfo info{
+        .descriptorUpdateEntryCount = nb + ni,
+        .pDescriptorUpdateEntries = entries.data(),
+        .templateType = vk::DescriptorUpdateTemplateType::ePushDescriptorsKHR,
+        .pipelineBindPoint = vk::PipelineBindPoint::eGraphics,
+        .pipelineLayout = *pipeline_layout, .set = 0,
+    };
+    auto [result, update] = instance.GetDevice().createDescriptorUpdateTemplateUnique(info);
+    if (result == vk::Result::eSuccess) {
+        mixed_template = std::move(update);
+        mixed_buffers = nb;
+        mixed_images = ni;
+    }
+}
+
 // The stage layout never changes for a compiled graphics pipeline. Rechecking
 // every image mip mode and every buffer write flag for each draw repeats work
 // that was already known at pipeline construction/publication.
@@ -125,10 +178,34 @@ void Pipeline::BindResources(DescriptorWrites& set_writes, const Shader::PushDat
         IsCompute() ? vk::PipelineBindPoint::eCompute : vk::PipelineBindPoint::eGraphics;
     const auto stage_flags = IsCompute() ? vk::ShaderStageFlagBits::eCompute : AllGraphicsStageBits;
     const vk::PipelineLayout layout = *pipeline_layout;
-    if (uses_push_descriptors && !set_writes.empty() && buffer_descriptor_template && source_images.empty() &&
-        Detail::MatchesBufferDescriptorTemplate(
+    const bool packed = set_writes.empty() && PacksBuffers();
+    if (packed) {
+        ASSERT(source_images.empty() && source_buffers.size() == buffer_descriptor_count);
+    }
+    static thread_local u32 calls[2]{}, compact[2]{}, ordered[2]{};
+    const unsigned index = IsCompute() ? 1 : 0;
+    if (calls[index] == 262144) {
+        std::printf("TLOU descriptor paths: compute=%u calls=%u packed=%u ordered=%u\n",
+                    index, calls[index], compact[index], ordered[index]);
+        calls[index] = compact[index] = ordered[index] = 0;
+    }
+    ++calls[index];
+    compact[index] += packed || bool(mixed_template);
+    if (mixed_template) {
+        ASSERT(set_writes.empty() && source_buffers.size() == mixed_buffers &&
+               source_images.size() == mixed_images);
+        const auto update = *mixed_template;
+        scheduler.RecordMixedDescriptors(source_buffers, source_images,
+            [layout, update, stage_flags, push_data](vk::CommandBuffer cmd, const void* data) {
+                cmd.pushConstants(layout, stage_flags, 0u, sizeof(push_data), &push_data);
+                cmd.pushDescriptorSetWithTemplateKHR(update, layout, 0, data);
+            });
+        return;
+    }
+    if (uses_push_descriptors && buffer_descriptor_template && source_images.empty() &&
+        (packed || (!set_writes.empty() && Detail::MatchesBufferDescriptorTemplate(
             std::span<const vk::WriteDescriptorSet>{set_writes}, source_buffers,
-            buffer_descriptor_count, vk::DescriptorType::eStorageBuffer)) {
+            buffer_descriptor_count, vk::DescriptorType::eStorageBuffer)))) {
         // The compact per-dispatch snapshot replaces the per-write copies
         // and pointer fixups, plus the driver's repeated write decoding.
         // Data and closure must stay in the same recording chunk.
@@ -155,6 +232,24 @@ void Pipeline::BindResources(DescriptorWrites& set_writes, const Shader::PushDat
         if (!scheduler.IsRecordingDeferred()) {
             scheduler.Record([&](vk::CommandBuffer cmdbuf) {
                 cmdbuf.pushDescriptorSetKHR(bind_point, layout, 0, set_writes);
+            });
+            return;
+        }
+        // Mixed graphics: snapshot once per contiguous array. The Vulkan
+        // writes, bindings, execution order and descriptor types stay intact.
+        const std::span<const vk::WriteDescriptorSet> original{set_writes};
+        if (Detail::OrderedDescriptorSources(original, source_buffers, source_images)) {
+            ++ordered[index];
+            scheduler.ReserveRecordData(original.size_bytes() + source_buffers.size_bytes() +
+                                        source_images.size_bytes() + 128);
+            const auto writes = scheduler.RecordData(original);
+            const auto buffers = scheduler.RecordData(source_buffers);
+            const auto images = scheduler.RecordData(source_images);
+            Detail::RelocateOrderedDescriptors(
+                std::span{const_cast<vk::WriteDescriptorSet*>(writes.data()), writes.size()},
+                buffers, images);
+            scheduler.Record([bind_point, layout, writes](vk::CommandBuffer cmdbuf) {
+                cmdbuf.pushDescriptorSetKHR(bind_point, layout, 0, writes);
             });
             return;
         }

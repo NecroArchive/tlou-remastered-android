@@ -60,6 +60,16 @@ public:
         return is_compute;
     }
 
+    // Both graphics and compute install this template only for a complete
+    // layout of consecutive single storage buffers, including across stages.
+    bool PacksBuffers() const {
+        return uses_push_descriptors && buffer_descriptor_template && buffer_descriptor_count >= 4;
+    }
+
+    bool PacksDescriptors() const {
+        return PacksBuffers() || bool(mixed_template);
+    }
+
     // Immutable shader-layout predicate cached once per graphics pipeline.
     // The draw path still validates every dynamic image and every GPU hazard.
     bool CanBindTexturesOnHelper() const noexcept {
@@ -80,6 +90,7 @@ public:
 protected:
     [[nodiscard]] std::string GetDebugString() const;
     void RefreshTextureHelperEligibility();
+    void InitializeMixedTemplate();
     void InitializeBufferDescriptorTemplate(u32 buffer_count);
     void SelectDescriptorLayout(u32 binding_count, std::span<const vk::DescriptorSetLayoutBinding> bindings);
 
@@ -92,6 +103,8 @@ protected:
     vk::UniqueDescriptorSetLayout desc_layout;
     vk::UniqueDescriptorUpdateTemplate buffer_descriptor_template;
     u32 buffer_descriptor_count = 0;
+    vk::UniqueDescriptorUpdateTemplate mixed_template;
+    u32 mixed_buffers = 0, mixed_images = 0;
     std::array<const Shader::Info*, Shader::MaxStageTypes> stages{};
     bool uses_push_descriptors{};
     // Only populated by the narrowly scoped sampler-push workaround.

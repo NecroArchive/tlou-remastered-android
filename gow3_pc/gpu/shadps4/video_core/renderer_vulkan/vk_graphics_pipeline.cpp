@@ -220,8 +220,7 @@ GraphicsPipeline::GraphicsPipeline(
     SetObjectName(device, *pipeline_layout, "Graphics PipelineLayout {}", debug_str);
 
     // Buffer-only depth/geometry passes use the same compact per-draw
-    // descriptor payload as compute. Mixed image/sampler layouts retain
-    // their existing path. Count the immutable stage layout once.
+    // descriptor payload as compute. Only fixed graphics layouts are packed.
     u32 template_buffers = 0;
     bool buffer_only_layout = true;
     for (const auto* stage : GetStages()) {
@@ -231,6 +230,8 @@ GraphicsPipeline::GraphicsPipeline(
     }
     if (buffer_only_layout) {
         InitializeBufferDescriptorTemplate(template_buffers);
+    } else {
+        InitializeMixedTemplate();
     }
 
     if (!preloading) {

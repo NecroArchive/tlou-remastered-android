@@ -135,6 +135,101 @@ jobs:
                   Words candidates = bucket_slots[std::countr_zero(mask)];
                   for (std::uint64_t bits = mask & (mask - 1); bits; bits &= bits - 1) {''')
           PY
+          cat >> out/qemu/optimize.py <<'PY'
+          # Preserve same-window fast path, with overflow-safe end.
+          replace(G,'''    if (last - first < 4) {
+                  for (auto w = first; w <= last; ++w)
+                      if (words[w >> 6].load(std::memory_order_relaxed) & (std::uint64_t{1} << (w & 63)))
+                          return true;
+                  return false;
+              }''','''    if (first == last)
+                  return (words[first >> 6].load(std::memory_order_relaxed) &
+                          (std::uint64_t{1} << (first & 63))) != 0;''')
+          # BucketMask is called on both queries and mutations. Most ring
+          # spans are within one 64KiB window. Avoid looping for that case.
+          replace(G,'''        if (last - first >= Buckets) return UINT64_MAX;''','''        if (first == last)
+                      return std::uint64_t{1} << ((first ^ (first >> 6)) & (Buckets - 1));
+                  if (last - first >= Buckets) return UINT64_MAX;''')
+          # Fresh slots were cleared by BeginGroup. Do not read stale
+          # membership or do the redundant Clear/zero stores.
+          replace(G,'''        members[slot] = 0;
+                  Replace(slot, address, size);''','''        const auto mask = BucketMask(address, size);
+                  members[slot] = mask;
+                  const auto bit = std::uint64_t{1} << (slot & 63);
+                  for (auto bits = mask; bits; bits &= bits - 1)
+                      bucket_slots[std::countr_zero(bits)][slot >> 6] |= bit;''')
+          # A single bucket is overwhelmingly common. Hoist the decision
+          # out of the per-word scan, preserve the exact ascending order.
+          replace(G,'''        const auto& first = bucket_slots[std::countr_zero(mask)];
+                  for (std::size_t word = 0; word < (count + 63) / 64; ++word) {
+                      auto bits = first[word];
+                      for (auto extra = mask & (mask - 1); extra; extra &= extra - 1)
+                          bits |= bucket_slots[std::countr_zero(extra)][word];
+                      while (bits) {
+                          fn(word * 64 + std::countr_zero(bits));
+                          bits &= bits - 1;
+                      }
+                  }''','''        const auto& first = bucket_slots[std::countr_zero(mask)];
+                  const auto nwords = (count + 63) / 64;
+                  if (std::has_single_bit(mask)) {
+                      for (std::size_t word = 0; word < nwords; ++word) {
+                          for (auto bits = first[word]; bits; bits &= bits - 1)
+                              fn(word * 64 + std::countr_zero(bits));
+                      }
+                      return;
+                  }
+                  for (std::size_t word = 0; word < nwords; ++word) {
+                      auto bits = first[word];
+                      for (auto extra = mask & (mask - 1); extra; extra &= extra - 1)
+                          bits |= bucket_slots[std::countr_zero(extra)][word];
+                      while (bits) {
+                          fn(word * 64 + std::countr_zero(bits));
+                          bits &= bits - 1;
+                      }
+                  }''')
+          replace(G,'''        const auto& first = bucket_slots[std::countr_zero(mask)];
+                  for (std::size_t word = 0; word < (count + 63) / 64; ++word) {
+                      auto bits = first[word];
+                      for (auto extra = mask & (mask - 1); extra; extra &= extra - 1)
+                          bits |= bucket_slots[std::countr_zero(extra)][word];
+                      while (bits) {
+                          if (pred(word * 64 + std::countr_zero(bits))) return true;''','''        const auto& first = bucket_slots[std::countr_zero(mask)];
+                  const auto nwords = (count + 63) / 64;
+                  if (std::has_single_bit(mask)) {
+                      for (std::size_t word = 0; word < nwords; ++word)
+                          for (auto bits = first[word]; bits; bits &= bits - 1)
+                              if (pred(word * 64 + std::countr_zero(bits))) return true;
+                      return false;
+                  }
+                  for (std::size_t word = 0; word < nwords; ++word) {
+                      auto bits = first[word];
+                      for (auto extra = mask & (mask - 1); extra; extra &= extra - 1)
+                          bits |= bucket_slots[std::countr_zero(extra)][word];
+                      while (bits) {
+                          if (pred(word * 64 + std::countr_zero(bits))) return true;''')
+          # Exact cyclic-first selection: remember the earliest match before
+          # the hint, then stop on the first match at or after the hint.
+          replace(P,'''        std::uint32_t best = count, best_distance = count;
+                  index.VisitPrefix(writes.size(), begin, Span(begin, end), [&](std::size_t slot) {
+                      if (slot >= count) return;
+                      const auto& write = writes[slot];
+                      if (begin > write.end || write.begin > end) return;
+                      const auto candidate = static_cast<std::uint32_t>(slot);
+                      const auto distance =
+                          candidate >= first ? candidate - first : candidate + count - first;
+                      if (distance < best_distance) {
+                          best = candidate;
+                          best_distance = distance;
+                      }
+                  });''','''        std::uint32_t best = count;
+                  index.AnyPrefix(writes.size(), begin, Span(begin, end), [&](std::size_t slot) {
+                      if (slot >= count || (slot < first && best != count)) return false;
+                      const auto& write = writes[slot];
+                      if (begin > write.end || write.begin > end) return false;
+                      best = static_cast<std::uint32_t>(slot);
+                      return slot >= first;
+                  });''')
+          PY
           python3 out/qemu/optimize.py out/qemu/new
           cat > out/qemu/test.cpp <<'CPP'
           #include <algorithm>
@@ -208,7 +303,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: tlou-qemu-validation
+          name: tlou-qemu-validation-v2
           path: |
             out/qemu/*.csv
             out/qemu/*.txt

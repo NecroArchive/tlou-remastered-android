@@ -499,5 +499,7 @@ if(ANDROID)
         GIT_REPOSITORY https://github.com/ZeroFGLabs/ZeroFG.git
         GIT_TAG f96473f90a7ba2e74ec79ab7419fe55b6d248c68)
     FetchContent_MakeAvailable(zerofg)
+    execute_process(COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/zerofg_sync.py"
+                    "${zerofg_SOURCE_DIR}" COMMAND_ERROR_IS_FATAL ANY)
     target_link_libraries(gow3gpu PRIVATE zerofg::zerofg)
 endif()

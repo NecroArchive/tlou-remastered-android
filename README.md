@@ -108,7 +108,7 @@ build procedure. Documentation changes alone do not require generating an APK.
 
 ## Credits and license
 
-- [ZeroFG 1.3.0](https://github.com/ZeroFGLabs/ZeroFG/tree/f96473f90a7ba2e74ec79ab7419fe55b6d248c68) © 2026 hy300leosquizz and the ZeroFG contributors · GPL-2.0-or-later · unmodified engine, Vulkan integration by Erick Mendes.
+- [ZeroFG 1.3.0](https://github.com/ZeroFGLabs/ZeroFG/tree/f96473f90a7ba2e74ec79ab7419fe55b6d248c68) © 2026 hy300leosquizz and the ZeroFG contributors · GPL-2.0-or-later · Android scratch-buffer synchronization patch and Vulkan integration by Erick Mendes.
 - [StevenMXZ](https://github.com/StevenMXZ/Adreno-Tools-Drivers) · Mesa Turnip / [Turnip Gen 41 Performance](https://github.com/erickmendes22/WinlatorComponents/tree/turnip-v41-a7xx) · erickmendes22.
 - [MineGraph](https://github.com/MineGraph-bilibili/panvk-Android) · Mesa PanVK / [God of War III Android](https://github.com/erickmendes22/gow3_android_daedalus_fork) · Mali, R/B.
 - AMD FidelityFX Super Resolution 1 / RCAS · shadPS4 Vulkan · Bloodborne-Android (AHardwareBuffer) · [inFAMOUS Second Son Android](https://github.com/erickmendes22/iss_android) (HUD).

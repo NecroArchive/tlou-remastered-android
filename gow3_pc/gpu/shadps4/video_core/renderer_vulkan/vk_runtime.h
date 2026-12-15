@@ -7,6 +7,7 @@
 #include "gow3_toggles.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/renderer_vulkan/vk_barrier_tracker.h"
+#include "video_core/renderer_vulkan/tlou_access_memo.h"
 #include "video_core/renderer_vulkan/vk_staging_buffer_pool.h"
 #include "video_core/texture_cache/image.h"
 #include "video_core/texture_cache/types.h"
@@ -145,14 +146,7 @@ private:
     vk::MemoryBarrier2 memory_barrier{};
     // gow3: ranges inserted into barrier_tracker since its last Clear(); re-inserting a
     // contained range is a no-op, and draws re-bind the same ranges constantly.
-    struct AccessMemo {
-        u64 resource;
-        u64 start;
-        u64 end;
-        u32 epoch;
-        u32 access;
-    };
-    std::array<AccessMemo, 512> access_memo{};
+    Detail::AccessRangeMemo access_memo;
     u32 access_epoch = 1;
 };
 
@@ -184,28 +178,14 @@ inline void Runtime::AccessBuffer(const VideoCore::Buffer* handle, u64 offset, u
         range.range_start &= ~u64{0xFFF};
         range.range_end |= 0xFFF;
     }
-    const auto insert = [&](Access access) {
-        if (Gow3Toggle::Disabled(Gow3Toggle::AccessMemo)) {
-            barrier_tracker.InsertRange(range, access);
-            return;
-        }
-        u64 hash = range.resource ^ range.range_start * 0x9E3779B97F4A7C15ull ^
-                   range.range_end << 13 ^ u64(access) << 61;
-        hash = (hash ^ hash >> 31) * 0xFF51AFD7ED558CCDull;
-        auto& memo = access_memo[(hash ^ hash >> 29) % access_memo.size()];
-        if (memo.epoch == access_epoch && memo.resource == range.resource &&
-            memo.start == range.range_start && memo.end == range.range_end &&
-            memo.access == u32(access)) {
-            return;
-        }
-        barrier_tracker.InsertRange(range, access);
-        memo = {range.resource, range.range_start, range.range_end, access_epoch, u32(access)};
-    };
-    if (src_access & WRITE_MASK) {
-        insert(Access::Write);
-    }
-    if (src_access & READ_MASK) {
-        insert(Access::Read);
+    const unsigned mask = (src_access & WRITE_MASK ? 2u : 0u) |
+                          (src_access & READ_MASK ? 1u : 0u);
+    if (Gow3Toggle::Disabled(Gow3Toggle::AccessMemo)) {
+        if (mask & 2) barrier_tracker.InsertRange(range, Access::Write);
+        if (mask & 1) barrier_tracker.InsertRange(range, Access::Read);
+    } else {
+        access_memo.Record(range.resource, range.range_start, range.range_end, access_epoch,
+                           mask, [&](unsigned a) { barrier_tracker.InsertRange(range, Access(a)); });
     }
 
     memory_barrier.srcStageMask |= src_stage;

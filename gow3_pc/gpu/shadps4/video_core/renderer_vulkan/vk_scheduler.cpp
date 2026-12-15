@@ -33,6 +33,7 @@
 #include "imgui/renderer/texture_manager.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
+#include "video_core/renderer_vulkan/tlou_copy_publish.h"
 #include "video_core/renderer_vulkan/tlou_deferred_signal_wait.h"
 #include "video_core/renderer_vulkan/tlou_host_copy_wait.h"
 #include "gow3_threads.h"
@@ -433,13 +434,10 @@ void Scheduler::KickRecording(bool force) {
     // Batches of tens of KiB keep the queue handoff cheap relative to the work it carries.
     if (!force && full_chunks.empty() && record_chunk->PublicationSize() < 32 * 1024) {
 #ifdef __ANDROID__
-        // Publish an outstanding copy at a safe draw boundary before the
-        // guest fence. Do not create extra chunks if the recorder is busy.
-        // Give short copy batches a head start at a safe boundary on
-        // every Android GPU. Keep the exact fence sequence and busy guard.
-        if (record_chunk->PublicationSize() < 4 * 1024 ||
-            host_copies_done.load(std::memory_order_acquire) >= host_copies_issued ||
-            recorder_outstanding.load(std::memory_order_acquire))
+        if (!Detail::PublishCopyChunk(record_chunk->PublicationSize(), host_copies_issued,
+                                      host_copies_published, [&] {
+                                          return queued_chunks.load(std::memory_order_acquire);
+                                      }))
             return;
 #else
         return;
@@ -464,6 +462,7 @@ void Scheduler::KickRecording(bool force) {
                 free_chunks.pop_back();
             }
         }
+        host_copies_published = host_copies_issued;
         // Published under recorder_mutex before the recorder can dequeue.
         recorder_outstanding.store(true, std::memory_order_release);
         wake = recorder_sleeping;

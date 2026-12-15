@@ -1275,6 +1275,7 @@ private:
     bool direct_mode = false; ///< the command buffer is recorded on the caller's thread
     bool checkpoint_callers = false; ///< GOW3_GPU_CHECKPOINTS=2: marks CommandBuffer() callers
     u64 host_copies_issued = 0;
+    u64 host_copies_published = 0;
     std::atomic<u64> host_copies_done{0};
     std::atomic<u64> guest_write_epoch{0};
     std::atomic<u64> deferred_signals_issued{0}; ///< by the thread recording (A or B)

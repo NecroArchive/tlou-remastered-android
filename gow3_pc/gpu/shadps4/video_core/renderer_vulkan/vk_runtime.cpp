@@ -1050,7 +1050,7 @@ void Runtime::FlushBarriers() {
 
     image_barriers.clear();
     barrier_tracker.Clear();
-    ++access_epoch;
+    if (++access_epoch == 0) access_memo.Reset();
 }
 
 } // namespace Vulkan

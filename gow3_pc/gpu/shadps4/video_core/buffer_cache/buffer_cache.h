@@ -349,6 +349,10 @@ public:
     /// gow3: writes the readbacks the GPU has finished to guest memory (GPU-side, per draw).
     void PollReadbacks() {
         if (!pending_readbacks.empty()) {
+#ifdef __ANDROID__
+            if (!readback_watch_sweep_gate.Unsubmitted(poll_timeline.CurrentTick(),
+                                                         pending_readbacks.front().tick))
+#endif
             CompleteReadbacks(false);
         }
 #ifdef __ANDROID__
@@ -467,6 +471,7 @@ private:
 
     const Vulkan::Instance& instance;
     Vulkan::Scheduler& scheduler;
+    Vulkan::Semaphore& poll_timeline;
     // gow3: texel buffer ranges known not to alias an image, per image registry generation.
     struct ImageMiss {
         VAddr address = 0;

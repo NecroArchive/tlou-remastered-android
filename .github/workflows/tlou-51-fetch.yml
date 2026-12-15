@@ -1,0 +1,33 @@
+name: TLOU 51 isolated old-byte extraction in cumulative CPU test
+on:
+  push:
+    branches: ['perf/tlou-51-coverage-20261215']
+    paths: ['.github/workflows/tlou-51-fetch.yml', 'gow3_pc/tests/coverage51/fetch.*']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            gow3_pc/gpu/shadps4/video_core
+            gow3_pc/tests/coverage51
+      - name: Compare sparse and dense old-byte extraction
+        working-directory: gow3_pc/tests/coverage51
+        run: |
+          set -euo pipefail
+          (cd ../../.. && git apply --check gow3_pc/tests/coverage51/fetch.patch)
+          g++ -O2 -std=c++20 -pthread test_window.cpp -o check
+          ./check
+          python3 fetch.py
+          g++ -std=c++20 -O3 -pthread -I../../gpu/shadps4 only_fetch.cpp -o fetch
+          ./fetch > fetch.csv
+          python3 report.py fetch.csv
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fetch-arm64
+          path: gow3_pc/tests/coverage51/fetch.csv

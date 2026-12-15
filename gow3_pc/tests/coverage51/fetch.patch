@@ -1,0 +1,58 @@
+diff --git a/gow3_pc/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp b/gow3_pc/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
+index b34bb63..d5ab61d 100644
+--- a/gow3_pc/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
++++ b/gow3_pc/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
+@@ -32,6 +32,7 @@
+ #include "video_core/buffer_cache/memory_tracker.h"
+ #include "video_core/buffer_cache/mapped_readback_plan.h"
+ #include "video_core/buffer_cache/tlou_hot_srt_readback.h"
++#include "video_core/buffer_cache/tlou_page_coverage.h"
+ #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
+ #include "video_core/renderer_vulkan/tlou_cpu_phase_sample.h"
+ #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
+@@ -5672,13 +5673,11 @@ bool BufferCache::FetchOldGpuBytes(VAddr page) {
+         }
+     }
+     // The bytes still in flight (as GpuBytesInFlight counts them); the others are final.
+-    std::bitset<4096> covered;
++    PageByteCoverage covered;
+     if (const auto it = page_writes.find(page >> 12); it != page_writes.end()) {
+         for (const auto& write : it->second) {
+             if (write.tick >= last_readback_tick || !semaphore->IsFree(write.tick)) {
+-                for (u32 byte = write.lo; byte < write.hi; ++byte) {
+-                    covered.set(byte);
+-                }
++                covered.Mark(write.lo, write.hi);
+             }
+         }
+     }
+@@ -5686,23 +5685,19 @@ bool BufferCache::FetchOldGpuBytes(VAddr page) {
+         for (const auto& [address, size] : readback.pieces) {
+             const VAddr lo = std::max(address, page);
+             const VAddr hi = std::min(address + size, page + 4096);
+-            for (VAddr byte = lo; byte < hi; ++byte) {
+-                covered.set(byte - page);
+-            }
++            if (lo < hi) covered.Mark(lo - page, hi - page);
+         }
+     }
+     boost::container::small_vector<std::pair<VAddr, u64>, 8> pieces;
+     gpu_modified_ranges.ForEachInRange(page, 4096, [&](VAddr lo, VAddr hi) {
+-        for (VAddr byte = lo; byte < hi; ++byte) {
+-            if (covered.test(byte - page)) {
+-                continue;
+-            }
++        covered.Gaps(lo - page, hi - page, [&](unsigned offset, unsigned count) {
++            const VAddr byte = page + offset;
+             if (!pieces.empty() && pieces.back().first + pieces.back().second == byte) {
+-                ++pieces.back().second;
++                pieces.back().second += count;
+             } else {
+-                pieces.emplace_back(byte, 1);
++                pieces.emplace_back(byte, count);
+             }
+-        }
++        });
+     });
+     const u64 done = semaphore->KnownGpuTick();
+     if (pieces.empty() || !SideQueueFetch(pieces, done)) {

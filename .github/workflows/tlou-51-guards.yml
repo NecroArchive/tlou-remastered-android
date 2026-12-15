@@ -1,0 +1,25 @@
+name: TLOU 51 CPU ordering and protection contracts
+on:
+  push:
+    branches: ['perf/tlou-51-coverage-20261215']
+    paths: ['.github/workflows/tlou-51-guards.yml', 'gow3_pc/tests/coverage51/guards.sh']
+permissions:
+  contents: read
+jobs:
+  contracts:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            gow3_pc/gpu/shadps4/video_core
+            gow3_pc/gpu/shim
+            gow3_pc/tests
+            android-launcher/app/src/main/java/ro/cobrabm/fexdroid
+      - name: Verify guard contracts and original launcher policy
+        run: |
+          grep -Fq 'env.put("GOW3_TLOU_HOST_COPY_BATCH","0")' android-launcher/app/src/main/java/ro/cobrabm/fexdroid/PortSettings.java
+          grep -Fq 'WaitForHostCopySequence(host_copies_done, order.host_copies)' gow3_pc/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp
+          bash gow3_pc/tests/coverage51/guards.sh

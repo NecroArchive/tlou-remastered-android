@@ -115,7 +115,7 @@ jobs:
            std::array<std::atomic<U>,4096> epochs{};
            std::atomic<U> wide{0};
            static U bucket(U p){return (p^(p>>12)^(p>>24))&4095;}
-           struct Memo {U owner=0,addr=0,size=0,epoch=0,wide=0;};
+           struct Memo {U owner,addr,size,epoch,wide;};
            static inline thread_local std::array<Memo,256> recent{};
           public:
            // Caller owns the exact range-set exclusive lock; invalidate BEFORE mutation.
@@ -219,7 +219,7 @@ jobs:
            World x;
            constexpr U a=65536+32;
            x.add<true>(65536,8);
-           std::atomic<unsigned> ready{0},ack{0};
+           std::atomic<unsigned> ready{0},ack{~0u};
            std::thread writer([&]{
             for(unsigned i=1;i<=8000;++i){
              while(ack.load(std::memory_order_acquire)!=2*i-2)std::this_thread::yield();
@@ -229,11 +229,11 @@ jobs:
             }
            });
            for(unsigned i=1;i<=8000;++i){
-            assert(!x.dirty<true>(a,8));assert(!x.dirty<true>(a,8));
+            assert(!x.dirty<true>(a,8));assert(!x.dirty<true>(a,8));ack.store(2*i-2,std::memory_order_release);
             while(ready.load(std::memory_order_acquire)!=2*i-1)std::this_thread::yield();
             assert(x.dirty<true>(a,8));ack.store(2*i-1,std::memory_order_release);
             while(ready.load(std::memory_order_acquire)!=2*i)std::this_thread::yield();
-            assert(!x.dirty<true>(a,8));ack.store(2*i,std::memory_order_release);
+            assert(!x.dirty<true>(a,8));
            }
            writer.join();
            // Wide add must invalidate a cached negative in every covered bucket.

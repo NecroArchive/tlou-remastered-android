@@ -498,7 +498,8 @@ private:
 BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& scheduler_,
                          Vulkan::Runtime& runtime_, AmdGpu::Liverpool* liverpool_,
                          TextureCache& texture_cache_, PageManager& tracker)
-    : instance{instance_}, scheduler{scheduler_}, runtime{runtime_},
+    : instance{instance_}, scheduler{scheduler_}, poll_timeline{*scheduler_.GetWorkSemaphore()},
+      runtime{runtime_},
       staging_pool{runtime_.GetStagingPool()}, liverpool{liverpool_},
       memory{Core::Memory::Instance()}, texture_cache{texture_cache_},
       memory_tracker{std::make_unique<MemoryTracker>(tracker)},
@@ -529,6 +530,16 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
     });
     dense_arenas = !sparse_features.sparseBinding ||
                    !sparse_features.sparseResidencyBuffer || !has_sparse_queue;
+#ifdef __ANDROID__
+    // A lost Vulkan device cannot be reused. The launcher recognizes a
+    // terminal sparse-bind loss for this exact installed driver before
+    // rotation. Select the existing dense path before allocating any BO.
+    const char* recovery = std::getenv("TLOU_RECOVER_SPARSE_LOSS");
+    if (!dense_arenas && recovery && std::string_view{recovery} == "1") {
+        dense_arenas = true;
+        std::printf("TLOU: sparse loss recovery, dense buffer arenas (no vkQueueBindSparse)\n");
+    } else
+#endif
     if (dense_arenas) {
         std::printf("GPU: no sparse-residency queue; using VMA-backed dense "
                     "buffer arenas with full-span page merging (no vkQueueBindSparse)\n");
@@ -7415,13 +7426,15 @@ void BufferCache::SubmitPendingArenaBinds(Vulkan::SubmitInfo& info) {
         .pSignalSemaphores = &signal_sema,
     };
 
-    info.AddWait(signal_sema, signal_tick);
     auto submit_result = instance.GetSparseQueue().bindSparse(sparse_info);
     if (submit_result == vk::Result::eErrorDeviceLost) {
         Vulkan::DumpGpuCheckpoints(instance);
         Vulkan::DumpDeviceFault(instance);
     }
     ASSERT_MSG(submit_result != vk::Result::eErrorDeviceLost, "Device lost during submit");
+    ASSERT_MSG(submit_result == vk::Result::eSuccess, "Sparse bind failed: {}",
+               vk::to_string(submit_result));
+    info.AddWait(signal_sema, signal_tick);
 
     pending_binds.clear();
     // gow3 20 Oct 2026: memory whose unbinds are now submitted may be bound elsewhere.

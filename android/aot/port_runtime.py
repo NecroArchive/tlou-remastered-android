@@ -162,9 +162,10 @@ BBR_EXPORT int pthread_attr_setstacksize(pthread_attr_t* attr, size_t requested)
     constexpr size_t TinyGuestHostStack = (64u + 256u) * 1024u;
     // Two 2026-11-13 DCLoader SIGSEGVs landed 16/32 bytes inside the
     // 16 KiB guard after exhausting the previous 2 MiB pthread stack.
-    // 4 MiB is applied ONLY to the exact 320 KiB PS4 guest-thread request
-    // when BB_AOT is active; all FEX, GPU and explicitly sized threads stay unchanged.
-    constexpr size_t SafeAotHostStack = 4u * 1024u * 1024u;
+    // A 4 MiB worker later reached the last 16 bytes of Bionic's 16 KiB
+    // guard in 1.11. Leave the guest stack and the guard intact. Reserve
+    // more host virtual stack only for the short AOT thread request.
+    constexpr size_t SafeAotHostStack = 8u * 1024u * 1024u;
     const bool adjusted = enabled && requested == TinyGuestHostStack;
     const size_t actual = adjusted ? SafeAotHostStack : requested;
     const int result = real(attr, actual);
@@ -286,18 +287,19 @@ FATAL_SIGNAL_PROBE = r"""
 static void TlouAotProbeFault(int sig, const siginfo_t* info, const void* uc) {
     static std::atomic<uint32_t> count{0};
     const uint32_t n = count.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (n > 48 && n % 128 != 0) return;
-    const uintptr_t pc = bbnative::HostPc(uc);
     const uint64_t addr = uint64_t(uintptr_t(info ? info->si_addr : nullptr));
+    // Android can include the low guard in the reported stack mapping.
+    // Other pthread implementations place it just below the low address.
+    // Keep a guard hit even when ordinary write-watch samples are skipped.
+    const bool near_host_stack_guard = tlou_host_stack_low &&
+        (addr <= tlou_host_stack_low ? tlou_host_stack_low - addr <= 65536 :
+         addr - tlou_host_stack_low < tlou_host_stack_guard);
+    if (!near_host_stack_guard && n > 48 && n % 128 != 0) return;
+    const uintptr_t pc = bbnative::HostPc(uc);
     const Thread* t = self;
     const uint64_t rip = t && t->s ? t->s->rip : 0;
     const uint64_t rsp = t && t->s ? t->s->gregs[RSP] : 0;
     const uintptr_t host_sp = bbnative::HostSp(uc);
-    // si_code=SEGV_ACCERR at the bottom of a small host pthread stack
-    // is distinguishable from an invalid low guest address or GPU page.
-    const bool near_host_stack_guard = tlou_host_stack_low &&
-        addr <= tlou_host_stack_low &&
-        tlou_host_stack_low - addr <= 65536;
     char line[450];
     char* out = line;
     const char* const end = line + sizeof(line) - 1;

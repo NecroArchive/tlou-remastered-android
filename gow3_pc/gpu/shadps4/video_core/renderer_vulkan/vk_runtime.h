@@ -202,9 +202,13 @@ inline void Runtime::AccessBuffer(const VideoCore::Buffer* handle, u64 offset, u
         memo = {range.resource, range.range_start, range.range_end, access_epoch, u32(access)};
     };
     if (src_access & WRITE_MASK) {
-        insert(Access::Write);
-    }
-    if (src_access & READ_MASK) {
+        // Write ranges are exact. Insert directly without displacing
+        // the rounded read-only entries. Keep both access types for RMW.
+        barrier_tracker.InsertRange(range, Access::Write);
+        if (src_access & READ_MASK) {
+            barrier_tracker.InsertRange(range, Access::Read);
+        }
+    } else if (src_access & READ_MASK) {
         insert(Access::Read);
     }
 

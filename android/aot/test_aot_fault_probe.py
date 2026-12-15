@@ -41,6 +41,13 @@ int main() {
     info.si_code=SEGV_MAPERR;
     TlouAotProbeFault(SIGSEGV,&info,nullptr);
     for (int n=0; n<62; ++n) TlouAotProbeFault(SIGSEGV,&info,nullptr);
+    tlou_host_stack_low=0x6ce95e5000ULL; tlou_host_stack_guard=16384;
+    info.si_code=SEGV_ACCERR;
+    int offsets[]={16384,16368,-16};
+    for (int offset : offsets) {
+        info.si_addr=reinterpret_cast<void*>(tlou_host_stack_low+offset);
+        TlouAotProbeFault(SIGSEGV,&info,nullptr);
+    }
 }
 """
 
@@ -64,7 +71,9 @@ class FaultProbeTests(unittest.TestCase):
             self.assertIn("0x00000000deadbeef",r.stderr)
             self.assertIn("host_sp=0x0000000000135780",r.stderr)
             self.assertIn("host_stack_lo=0x0000000000000000",r.stderr)
-            self.assertEqual(len(r.stderr.splitlines()),48)
+            self.assertEqual(len(r.stderr.splitlines()),50)
+            self.assertEqual(r.stderr.count("near_guard=0x0000000000000001"),2)
+            self.assertIn("fault_addr=0x0000006ce95e8ff0",r.stderr)
             self.assertIn("0x0000000000000030",r.stderr)
 
 if __name__=="__main__":

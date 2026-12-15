@@ -37,6 +37,16 @@ inline std::size_t SnapshotPrefix(const void* user, std::size_t bytes,
 template<class Nodes, class Mapped, class Written>
 inline bool CleanSrt(const Nodes& nodes, std::span<const std::byte> user,
                      Mapped mapped, Written written) {
+    if (nodes.size() == 1) {
+        const auto& n = nodes[0];
+        if (n.dynamic) return true;
+        if (n.parent >= 0) return false;
+        if (std::size_t(n.offset) + sizeof(std::uint64_t) > user.size()) return true;
+        std::uint64_t v;
+        std::memcpy(&v, user.data() + n.offset, sizeof(v));
+        v &= 0xffffffffffffULL;
+        return !v || !n.extent || !written(v, n.extent);
+    }
     std::uint64_t tables[16];
     if (nodes.size() > 16) return false;
     for (std::size_t i = 0; i < nodes.size(); ++i) {

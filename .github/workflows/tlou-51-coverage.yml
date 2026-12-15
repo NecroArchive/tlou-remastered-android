@@ -1,0 +1,46 @@
+name: TLOU 51 page coverage and cumulative CPU parity
+on:
+  push:
+    branches: ['perf/tlou-51-coverage-20261215']
+permissions:
+  contents: read
+jobs:
+  proof:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04-arm, ubuntu-24.04]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            gow3_pc/gpu/shadps4/video_core
+            gow3_pc/tests/coverage51
+      - if: runner.arch == 'X64'
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends qemu-user g++-aarch64-linux-gnu libc6-dev-arm64-cross
+      - name: Compare same sequence in five modes
+        working-directory: gow3_pc/tests/coverage51
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd ../../.. && git apply --check gow3_pc/tests/coverage51/integration.patch)
+          for t in page bench; do
+            opts=(-std=c++20 -O3 -pthread -UNDEBUG -I../../gpu/shadps4 "$t.cpp" -o "$t")
+            if [[ $(uname -m) == aarch64 ]]; then
+              g++ "${opts[@]}"
+              ./"$t" > "$t.csv"
+            else
+              aarch64-linux-gnu-g++ -static "${opts[@]}"
+              timeout 600 qemu-aarch64 -cpu cortex-a76 "$t" > "$t.csv"
+            fi
+            python3 report.py "$t.csv" | tee "$t.txt"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coverage51-${{ matrix.runner }}
+          path: |
+            gow3_pc/tests/coverage51/*.txt
+            gow3_pc/tests/coverage51/*.csv

@@ -1,4 +1,4 @@
-name: TLOU 51 ARM64 copy FIFO trials and additional direct workload
+name: TLOU split intervals and direct writes on ARM64
 on:
   push:
     branches: [perf/tlou-51-sync-access-20261215]
@@ -15,24 +15,17 @@ jobs:
       - run: |
           uname -m
           cd gow3_pc/tests/trees51
-          clang++ -std=c++20 -O3 -pthread -UNDEBUG -I../../gpu/shadps4 handoff.cpp -o queue
+          for script in gen sharp parallel pm4 packed dual; do python3 "$script.py"; done
+          clang++ -std=c++20 -O3 -pthread -UNDEBUG -include cstddef -I../../gpu/shadps4 dual_guard.cpp -o guard
+          ./guard
+          clang++ -std=c++20 -O3 -pthread -UNDEBUG -include cstddef -I../../gpu/shadps4 dual.cpp tree0.cpp -o bench
+          sed -i 's/(0,1),(0,2),(2,3),(2,4),(0,3),(0,4)/(0,1),(1,2),(1,3),(1,4),(0,2),(0,3),(0,4)/' report.py
           for r in 1 2 3; do
-            ./queue >handoff.csv
-            python3 handoff.py
-            mv handoff.csv "queue-$r.csv"
+            ./bench >raw.csv
+            python3 report.py
+            mv raw.csv "dual-$r.csv"
           done
-          for script in gen sharp parallel pm4 packed; do python3 "$script.py"; done
-          # A840: 66.3 and 65.6 flips/s, 0 worker compiles, 0 pending.
-          # Reuse only direct mode. Leave the generated light cases out.
-          sed -i -e 's/3630/3622/g;s/4925/4905/g;s/light:{0,1}/light:{0}/g' packed.cpp
-          sed -i 's/182487/182350/g;s/2095197/2051000/g' pm4.inc
-          sed -i "s/len(d)==32/len(d)==16/;s/for l in '01'/for l in '0'/" report.py
-          clang++ -std=c++20 -O3 -pthread -UNDEBUG -include cstddef -I../../gpu/shadps4 packed.cpp tree0.cpp -o bench
-          ./bench >raw.csv
-          python3 report.py
       - uses: actions/upload-artifact@v4
         with:
-          name: sensitivity
-          path: |
-            gow3_pc/tests/trees51/queue-*.csv
-            gow3_pc/tests/trees51/raw.csv
+          name: dual
+          path: gow3_pc/tests/trees51/dual-*.csv

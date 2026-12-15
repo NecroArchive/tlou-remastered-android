@@ -200,6 +200,9 @@ final class PortMenu {
                 choice("resolution","Resolução interna",
                     new String[]{"Original (1080p)","1280 × 720","960 × 540","640 × 360"},
                     new String[]{"original","720","540","360"},"original");
+                choice("zerofg","Geração de quadros ZeroFG (experimental)",
+                    new String[]{"Desligado","2×","3×","4×"},
+                    new String[]{"1","2","3","4"},"1");
                 choice("fps_limit","Limite de FPS",
                     new String[]{"30 FPS","60 FPS","120 FPS"},
                     new String[]{"30","60","120"},"60");

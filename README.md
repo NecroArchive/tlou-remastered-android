@@ -1,14 +1,22 @@
-# The Last of Us Remastered — Daedalus Android
+# The Last of Us Remastered Android
 
 An Android adaptation of the PS4 **The Last of Us Remastered**, based on
 [ravencaio's PC port](https://github.com/ravencaio/tlou-remastered-pc).
 The game runs through an ARM64 Bionic runtime, native ARM64 (AOT) CPU compilation and Vulkan rendering.
 
-**Version 0.2.1 · Native ARM64 Android release**
+**Version 0.3.0 · Native ARM64 Android release**
 
 [Português (Brasil)](README.pt-BR.md) · [Release notes](RELEASE_NOTES.md) ·
-[Releases](https://github.com/erickmendes22/tlou-remastered-android/releases) · [Android source](https://github.com/erickmendes22/tlou-remastered-android/tree/perf/tlou-recorder-copy-fast-20261126) ·
+[Releases](https://github.com/erickmendes22/tlou-remastered-android/releases) · [Android source](https://github.com/erickmendes22/tlou-remastered-android/tree/release/tlou-daedalus-030) ·
 [YouTube — @daedalusemulator](https://www.youtube.com/@daedalusemulator)
+
+## New in 0.3.0
+
+In **Video**, select ZeroFG off (default), 2×, 3× or 4× before launching. The HUD shows real FPS followed by frames latched per second by Android, for example `30->90`. Display refresh and GPU load limit the result. Generation can add latency and visual artifacts. If initialization fails, playback continues with real frames.
+
+- Experimental FSR 1 with RCAS, a red/blue channel swap and in-app Turnip downloads. Experimental PanVK supports compatible Mali CSF devices on Android 15 or later.
+- Balanced touch controls with repositioned L1 and simpler item selection, 100–300% volume with peak limiting and revised translations.
+- Faster command handling, copies and GPU readbacks, improved cutscene timing, an ARM64 stack fix and recovery from Vulkan sparse-memory failures.
 
 ## What is included
 
@@ -53,8 +61,8 @@ scene and system configuration. PC benchmarks do not predict Android FPS.
 
 | GPU family | Default bundled driver |
 | --- | --- |
-| Adreno 8xx | Turnip Gen8 V39 Patched |
-| Adreno 7xx / 6xx | Turnip 27.0.0 R2 |
+| Adreno 7xx / 8xx | Turnip Gen 41 Performance |
+| Adreno 6xx | Turnip 27.0.0 R2 |
 
 Driver selection/import remains available in settings. These defaults do not
 constitute validation of every GPU in those families.
@@ -73,11 +81,9 @@ constitute validation of every GPU in those families.
 
 Use the app's save export before uninstalling or clearing its data.
 
-## Status of version 0.2.1
+## Status of version 0.3.0
 
-The CPU backend now requires native ARM64 (AOT) compilation of game version 01.11.
-This update improves UI polish and update handling; gameplay has been demonstrated
-on Android, but a complete playthrough and universal compatibility are not claimed.
+Port testing covered Adreno 750, 830 and 840. ZeroFG still needs device testing.
 
 - Shader compilation can cause pauses, especially on first visits to an area.
 - Selective physics-result synchronization addresses the reported character
@@ -96,11 +102,17 @@ previous execution. Include the device, GPU, driver, game version and settings.
 ## Development
 
 The Android implementation and verified build workflow are in the
-[Android source tree](https://github.com/erickmendes22/tlou-remastered-android/tree/tlou-ui-approval-log32-20261105). See the [Android build guide](android/README.md).
+[Android source tree](https://github.com/erickmendes22/tlou-remastered-android/tree/release/tlou-daedalus-030). See the [Android build guide](android/README.md).
 The repository's historical Windows code remains available; it is not the APK
 build procedure. Documentation changes alone do not require generating an APK.
 
 ## Credits and license
+
+- [ZeroFG 1.3.0](https://github.com/ZeroFGLabs/ZeroFG/tree/f96473f90a7ba2e74ec79ab7419fe55b6d248c68) © 2026 hy300leosquizz and the ZeroFG contributors · GPL-2.0-or-later · unmodified engine, Vulkan integration by Erick Mendes.
+- [StevenMXZ](https://github.com/StevenMXZ/Adreno-Tools-Drivers) · Mesa Turnip / [Turnip Gen 41 Performance](https://github.com/erickmendes22/WinlatorComponents/tree/turnip-v41-a7xx) · erickmendes22.
+- [MineGraph](https://github.com/MineGraph-bilibili/panvk-Android) · Mesa PanVK / [God of War III Android](https://github.com/erickmendes22/gow3_android_daedalus_fork) · Mali, R/B.
+- AMD FidelityFX Super Resolution 1 / RCAS · shadPS4 Vulkan · Bloodborne-Android (AHardwareBuffer) · [inFAMOUS Second Son Android](https://github.com/erickmendes22/iss_android) (HUD).
+
 
 - **Android adaptation:** Erick Mendes / Daedalus Emulator.
 - **PC reference:** [ravencaio/tlou-remastered-pc](https://github.com/ravencaio/tlou-remastered-pc).

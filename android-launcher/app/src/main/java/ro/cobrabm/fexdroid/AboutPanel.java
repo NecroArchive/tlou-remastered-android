@@ -56,6 +56,9 @@ final class AboutPanel {
         row(projects,"Projeto de referência para PC","ravencaio/tlou-remastered-pc",url("https://github.com/ravencaio/tlou-remastered-pc"));
         row(projects,"Bugs e sugestões","GitHub Issues",url("https://github.com/erickmendes22/tlou-remastered-android/issues"));
         LinearLayout credits=card(root,"CRÉDITOS");
+        row(credits,"ZeroFG","hy300leosquizz · ZeroFG contributors (GPL-2.0-or-later)",url("https://github.com/ZeroFGLabs/ZeroFG"));
+        row(credits,"PanVK","MineGraph · Mesa",url("https://github.com/MineGraph-bilibili/panvk-Android"));
+        row(credits,"Turnip Gen 41 Performance","StevenMXZ · erickmendes22",url("https://github.com/erickmendes22/WinlatorComponents"));
         row(credits,"Drivers Vulkan","libadrenotools · Turnip / Mesa",url("https://github.com/bylaws/libadrenotools"));
         LinearLayout data=card(root,"REGISTROS");
         row(data,"Ver logs","TLOU Android",logs);

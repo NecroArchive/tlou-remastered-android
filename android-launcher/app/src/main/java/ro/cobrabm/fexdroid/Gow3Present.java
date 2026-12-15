@@ -15,6 +15,8 @@ public final class Gow3Present {
     private static native String nativeStart(String socketPath);
     private static native void nativeSetSurface(Surface surface);
     private static native long nativeFrames();
+    private static native long nativeLatched();
+    static long latchedIfLoaded() { return used ? nativeLatched() : 0; }
     private static native void nativeSetFullscreen(boolean enabled);
     private static native void nativeShutdown();
     private static native boolean nativeSetAdrenoTurbo(boolean enabled);

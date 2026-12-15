@@ -4,6 +4,7 @@
 #pragma once
 
 #include <deque>
+#include <memory>
 
 #include <condition_variable>
 
@@ -121,6 +122,9 @@ private:
 
     Frontend::WindowSDL& window;
     Instance instance;
+#ifdef __ANDROID__
+    std::unique_ptr<struct ZeroFrameGenerator> frame_generator;
+#endif
     HostPasses::FsrPass fsr_pass;
     HostPasses::FsrPass::Settings fsr_settings{};
     HostPasses::PostProcessingPass::Settings pp_settings{};

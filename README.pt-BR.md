@@ -1,14 +1,22 @@
-# The Last of Us Remastered — Daedalus Android
+# The Last of Us Remastered Android
 
 Adaptação do **The Last of Us Remastered de PS4 para Android**, baseada no
 [port de PC de ravencaio](https://github.com/ravencaio/tlou-remastered-pc), com
 runtime Bionic ARM64, compilação nativa da CPU ARM64 (AOT) e renderização Vulkan.
 
-**Versão 0.2.1 · Port Android ARM64 nativo**
+**Versão 0.3.0 · Port Android ARM64 nativo**
 
 [English](README.md) · [Notas da versão](RELEASE_NOTES.md) ·
-[Releases](https://github.com/erickmendes22/tlou-remastered-android/releases) · [Código Android](https://github.com/erickmendes22/tlou-remastered-android/tree/perf/tlou-recorder-copy-fast-20261126) ·
+[Releases](https://github.com/erickmendes22/tlou-remastered-android/releases) · [Código Android](https://github.com/erickmendes22/tlou-remastered-android/tree/release/tlou-daedalus-030) ·
 [YouTube — @daedalusemulator](https://www.youtube.com/@daedalusemulator)
+
+## Novidades da 0.3.0
+
+Em **Vídeo**, escolha ZeroFG desligado (padrão), 2×, 3× ou 4× antes de iniciar o jogo. O HUD mostra FPS reais e quadros recebidos pelo compositor Android no formato `30->90`. A taxa da tela e a carga da GPU limitam o resultado. Quadros gerados podem introduzir artefatos e latência. O jogo continua sem interpolação se a inicialização falhar.
+
+- FSR 1 com RCAS experimental, inversão de vermelho e azul e download de drivers Turnip. PanVK experimental para Mali CSF compatível no Android 15 ou superior.
+- Controles equilibrados com L1 reposicionado, seletor de itens simplificado, volume de 100% a 300% com limitador de picos e traduções revisadas.
+- Otimizações de comandos, cópias e leituras da GPU, correção de vídeos acelerados e de falhas de pilha ARM64 e recuperação de falhas de memória esparsa Vulkan.
 
 ## Recursos
 
@@ -51,8 +59,8 @@ diretamente ao Android.
 
 | Família da GPU | Driver incluído por padrão |
 | --- | --- |
-| Adreno 8xx | Turnip Gen8 V39 Patched |
-| Adreno 7xx / 6xx | Turnip 27.0.0 R2 |
+| Adreno 7xx / 8xx | Turnip Gen 41 Performance |
+| Adreno 6xx | Turnip 27.0.0 R2 |
 
 É possível selecionar ou importar outro driver nos ajustes. Essa seleção
 padrão não confirma compatibilidade com todos os modelos dessas famílias.
@@ -71,11 +79,9 @@ padrão não confirma compatibilidade com todos os modelos dessas famílias.
 
 Exporte os saves antes de desinstalar o aplicativo ou limpar os dados dele.
 
-## Estado da versão 0.2.1
+## Estado da versão 0.3.0
 
-Esta versão exige compilação nativa ARM64 (AOT) do jogo 01.11.
-A atualização aprimora a interface e a preservação das atualizações do jogo,
-sem afirmar compatibilidade universal ou campanha completa validada.
+Testes do port em Adreno 750, 830 e 840. ZeroFG ainda requer validação em aparelho.
 
 - A compilação de shaders pode causar pausas, principalmente ao entrar em uma
   área pela primeira vez.
@@ -94,8 +100,14 @@ está na execução atual ou na anterior do ZIP.
 
 ## Desenvolvimento, créditos e licença
 
+- [ZeroFG 1.3.0](https://github.com/ZeroFGLabs/ZeroFG/tree/f96473f90a7ba2e74ec79ab7419fe55b6d248c68) © 2026 hy300leosquizz and the ZeroFG contributors · GPL-2.0-or-later · motor sem modificações, integração Vulkan por Erick Mendes.
+- [StevenMXZ](https://github.com/StevenMXZ/Adreno-Tools-Drivers) · Mesa Turnip / [Turnip Gen 41 Performance](https://github.com/erickmendes22/WinlatorComponents/tree/turnip-v41-a7xx) · erickmendes22.
+- [MineGraph](https://github.com/MineGraph-bilibili/panvk-Android) · Mesa PanVK / [God of War III Android](https://github.com/erickmendes22/gow3_android_daedalus_fork) · Mali, R/B.
+- AMD FidelityFX Super Resolution 1 / RCAS · shadPS4 Vulkan · Bloodborne-Android (AHardwareBuffer) · [inFAMOUS Second Son Android](https://github.com/erickmendes22/iss_android) (HUD).
+
+
 O código Android e o fluxo de build estão na
-[árvore de fontes Android](https://github.com/erickmendes22/tlou-remastered-android/tree/tlou-ui-approval-log32-20261105). Consulte o [guia de build](android/README.md).
+[árvore de fontes Android](https://github.com/erickmendes22/tlou-remastered-android/tree/release/tlou-daedalus-030). Consulte o [guia de build](android/README.md).
 Alterações apenas na documentação não exigem gerar outro APK.
 
 Adaptação Android: **Erick Mendes / Daedalus Emulator**. Referência de PC:

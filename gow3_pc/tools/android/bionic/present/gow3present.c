@@ -136,6 +136,8 @@ static struct {
     void (*set_on_complete)(ASurfaceTransaction*, void*, void (*)(void*, ASurfaceTransactionStats*));
     void (*set_on_commit)(ASurfaceTransaction*, void*, void (*)(void*, ASurfaceTransactionStats*)); /* API 31, optional */
     int (*prev_release_fence)(ASurfaceTransactionStats*, ASurfaceControl*);
+    int64_t (*latch_time)(ASurfaceTransactionStats*);
+    void (*desired_time)(ASurfaceTransaction*, int64_t);
     void (*get_controls)(ASurfaceTransactionStats*, ASurfaceControl***, size_t*);
     void (*release_controls)(ASurfaceControl**);
     int ok;
@@ -157,6 +159,8 @@ static void load_api(void) {
     SYM(set_transparency, "ASurfaceTransaction_setBufferTransparency");
     SYM(set_on_complete, "ASurfaceTransaction_setOnComplete");
     SYM(prev_release_fence, "ASurfaceTransactionStats_getPreviousReleaseFenceFd");
+    *(void**)&api.latch_time = dlsym(lib, "ASurfaceTransactionStats_getLatchTime");
+    *(void**)&api.desired_time = dlsym(lib, "ASurfaceTransaction_setDesiredPresentTime");
     SYM(get_controls, "ASurfaceTransactionStats_getASurfaceControls");
     SYM(release_controls, "ASurfaceTransactionStats_releaseASurfaceControls");
 #undef SYM
@@ -195,7 +199,8 @@ static struct {
     uint32_t generation;
     uint32_t count;
     AHardwareBuffer* bufs[GOW3_PRESENT_MAX_BUFFERS];
-    atomic_ullong frames;
+    atomic_ullong frames, latched;
+    int64_t last_latch;
 } S = {.lock = PTHREAD_MUTEX_INITIALIZER, .server_fd = -1, .conn_fd = -1, .last_set = -1, .wake_fd = -1};
 
 /* ---- lock held for everything below unless noted ---- */
@@ -285,6 +290,14 @@ static void on_complete(void* ctx_, ASurfaceTransactionStats* stats) {
     if (n > 0) fence = api.prev_release_fence(stats, controls[0]);
     if (controls) api.release_controls(controls);
     pthread_mutex_lock(&S.lock);
+    /* Count distinct compositor latches, including generated images. */
+    if (n && ctx->session == S.session && S.conn_fd >= 0) {
+        int64_t latch = api.latch_time ? api.latch_time(stats) : 0;
+        if (!api.latch_time || latch > S.last_latch) {
+            S.last_latch = latch;
+            atomic_fetch_add(&S.latched, 1);
+        }
+    }
     if (ctx->index != ~0u && ctx->session == S.session && S.conn_fd >= 0) {
         send_release(ctx->generation, ctx->index, ctx->frame, fence);
     } else if (fence >= 0) {
@@ -355,6 +368,8 @@ static void show_frame(uint32_t generation, uint32_t index, uint64_t frame, uint
         }
     }
     ASurfaceTransaction* t = api.txn_create();
+    if (api.desired_time && (frame & (1ULL << 62)))
+        api.desired_time(t, (int64_t)(frame & ((1ULL << 62) - 1)));
     api.set_buffer(t, S.sc, S.bufs[index], acquire_fd); /* takes the fd */
     api.set_geometry(t, S.sc, &src, &dst, 0);
     api.set_transparency(t, S.sc, ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE);
@@ -436,7 +451,8 @@ static void present_frame(const gow3_present_msg* m, int acquire_fd) {
         if (acquire_fd >= 0) close(acquire_fd);
         return; /* a frame of a set we do not have: nothing to show, nothing to release */
     }
-    atomic_fetch_add(&S.frames, 1);
+    /* High bit marks interpolated frames. Bit 62 marks a monotonic deadline. */
+    if (!(m->frame >> 63)) atomic_fetch_add(&S.frames, 1);
     if (!S.sc || !api.ok) {
         /* No display now (surface lost, app paused): the frame is dropped; its own acquire fence
          * is the release (the game's writes are what the buffer still waits for). */
@@ -658,6 +674,11 @@ JNIEXPORT void JNICALL Java_ro_cobrabm_fexdroid_Gow3Present_nativeSetSurface(JNI
         make_surface_control();
     }
     pthread_mutex_unlock(&S.lock);
+}
+
+JNIEXPORT jlong JNICALL Java_ro_cobrabm_fexdroid_Gow3Present_nativeLatched(JNIEnv* env, jclass cls) {
+    (void)env; (void)cls;
+    return (jlong)atomic_load(&S.latched);
 }
 
 JNIEXPORT jlong JNICALL Java_ro_cobrabm_fexdroid_Gow3Present_nativeFrames(JNIEnv* env, jclass cls) {

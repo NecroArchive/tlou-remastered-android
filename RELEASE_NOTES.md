@@ -1,19 +1,11 @@
-# The Last of Us Remastered — Daedalus Android v0.2.1
+# The Last of Us Remastered Android 0.3.0
 
-## Português (Brasil)
-- ARM64 AOT nativo (Bionic), sem FEX em execução; Vulkan e perfis 1.11 verificados.
-- Correções de sincronização CPU/GPU: EOS por dependência de label, agrupamento EOP limitado, consultas de timeline e fila de gravação Vulkan.
-- Patches opcionais de SSR e LOD de geometria distante, mantendo os anteriores.
-- Removidas as opções experimentais de distância das sombras e diagnóstico de vegetação.
-- Traduções da interface revisadas em dez idiomas.
-- Mantém o identificador de pacote AOTNative v2, certificado de atualização e saves.
-- Ganho de desempenho depende do dispositivo, cena e driver.
+Changes since 0.2.1
 
-## English
-- Native ARM64 AOT (Bionic), no FEX at runtime; Vulkan and verified 1.11 profiles.
-- CPU/GPU ordering improvements: label-specific EOS dependencies, bounded EOP batching, timeline polling and Vulkan recording FIFO.
-- Optional SSR and distant geometry LOD patches; existing patches retained.
-- Removed experimental shadow-distance and vegetation diagnostics options.
-- Reviewed UI translations in ten languages.
-- Retains AOTNative v2 package, update certificate and saves.
-- Performance depends on device, scene and driver.
+- **Performance** — Optimized CPU command processing, Vulkan recording, buffer lookups, copies and GPU readbacks. Short Adreno 750 development tests recorded **2.3–5.8% higher native FPS** in selected scenes. A direct 0.2.1 comparison is unavailable.
+- **Stability** — Fixed an ARM64 stack overflow, added recovery after Vulkan sparse-memory device loss and corrected fast cutscenes.
+- **Graphics** — Added optional ZeroFG 2×/3×/4×, experimental FSR 1 with RCAS and a red/blue channel swap. The HUD shows real FPS followed by displayed FPS (`30->90`).
+- **Drivers** — Automatic Turnip Gen 41 Performance on Adreno 7xx/8xx, dedicated 6xx defaults, in-app Turnip downloads and experimental PanVK for compatible Mali devices.
+- **Controls and audio** — Added a balanced touch layout with easier sprinting and item selection, 100–300% volume with peak limiting, and updated translations in ten languages.
+
+Android testing covered **Adreno 750, 830 and 840**. ZeroFG is off by default and awaits on-device validation.

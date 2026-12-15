@@ -297,6 +297,9 @@ public final class MainActivity extends Activity {
             choice(video,"game_orientation_v3","Orientação da tela",
                 new String[]{"Paisagem","Paisagem invertida","Automática (sensor)"},
                 new String[]{"landscape","reverse","sensor"},"landscape");
+            choice(video,"zerofg","Geração de quadros ZeroFG (experimental)",
+                    new String[]{"Desligado","2×","3×","4×"},
+                    new String[]{"1","2","3","4"},"1");
             choice(video,"fps_limit","Limite de FPS",
                 new String[]{"30 FPS","60 FPS","120 FPS"},
                 new String[]{"30","60","120"},"60");

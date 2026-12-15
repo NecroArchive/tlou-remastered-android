@@ -42,6 +42,9 @@
 #include <system_error>
 #include <vector>
 #include <vk_mem_alloc.h>
+#ifdef __ANDROID__
+#include "tlou_zerofg.h"
+#endif
 #ifdef MemoryBarrier
 #undef MemoryBarrier // gow3: winnt.h macro (through fmt), clashes with vk::MemoryBarrier
 #endif
@@ -972,164 +975,198 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
     ASSERT_MSG(reset_result == vk::Result::eSuccess,
                "Unexpected error resetting present done fence: {}", vk::to_string(reset_result));
 
-    // gow3: the game frame is blitted (letterboxed) straight into the swapchain image.
-    const vk::Image swapchain_image = swapchain.Image();
-    auto& scheduler = present_scheduler;
-    const auto cmdbuf = scheduler.CommandBuffer();
-    // Android compositor owns AHardwareBuffers between frames.
-    const auto acquire_queues = swapchain.AcquireQueues();
-    const auto release_queues = swapchain.ReleaseQueues();
+    // Each synthetic phase owns an AHB acquire/release cycle. Only the final
+    // real submission releases the game frame back to the producer.
+    auto submit = [&](vk::Image source, bool generated, [[maybe_unused]] u64 deadline) {
+        // gow3: the game frame is blitted (letterboxed) straight into the swapchain image.
+        const vk::Image swapchain_image = swapchain.Image();
+        auto& scheduler = present_scheduler;
+        const auto cmdbuf = scheduler.CommandBuffer();
+        // Android compositor owns AHardwareBuffers between frames.
+        const auto acquire_queues = swapchain.AcquireQueues();
+        const auto release_queues = swapchain.ReleaseQueues();
 
-    if (EmulatorSettings.IsVkHostMarkersEnabled()) {
-        cmdbuf.beginDebugUtilsLabelEXT(vk::DebugUtilsLabelEXT{
-            .pLabelName = "Present",
-        });
-    }
+        if (EmulatorSettings.IsVkHostMarkersEnabled()) {
+            cmdbuf.beginDebugUtilsLabelEXT(vk::DebugUtilsLabelEXT{
+                .pLabelName = "Present",
+            });
+        }
 
-    {
-        const vk::Extent2D extent = swapchain.GetExtent();
-        SetExpectedGameSize(s32(extent.width), s32(extent.height));
-        const vk::ImageSubresourceRange color_range{
-            .aspectMask = vk::ImageAspectFlagBits::eColor,
-            .baseMipLevel = 0,
-            .levelCount = 1,
-            .baseArrayLayer = 0,
-            .layerCount = VK_REMAINING_ARRAY_LAYERS,
-        };
-        const std::array pre_barriers{
-            vk::ImageMemoryBarrier{
-                .srcAccessMask = vk::AccessFlagBits::eNone,
-                .dstAccessMask = vk::AccessFlagBits::eTransferWrite,
-                .oldLayout = vk::ImageLayout::eUndefined,
-                .newLayout = vk::ImageLayout::eTransferDstOptimal,
-                .srcQueueFamilyIndex = acquire_queues.first,
-                .dstQueueFamilyIndex = acquire_queues.second,
-                .image = swapchain_image,
-                .subresourceRange = color_range,
-            },
-            vk::ImageMemoryBarrier{
-                .srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite,
-                .dstAccessMask = vk::AccessFlagBits::eTransferRead,
-                .oldLayout = vk::ImageLayout::eGeneral,
-                .newLayout = vk::ImageLayout::eTransferSrcOptimal,
-                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                .image = frame->image,
-                .subresourceRange = color_range,
-            },
-        };
-        cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
-                               vk::PipelineStageFlagBits::eTransfer, vk::DependencyFlagBits::eByRegion,
-                               {}, {}, pre_barriers);
-        const vk::ImageBlit blit =
-            MakeImageBlitFit(frame->width, frame->height, extent.width, extent.height);
+        {
+            const vk::Extent2D extent = swapchain.GetExtent();
+            SetExpectedGameSize(s32(extent.width), s32(extent.height));
+            const vk::ImageSubresourceRange color_range{
+                .aspectMask = vk::ImageAspectFlagBits::eColor,
+                .baseMipLevel = 0,
+                .levelCount = 1,
+                .baseArrayLayer = 0,
+                .layerCount = VK_REMAINING_ARRAY_LAYERS,
+            };
+            const std::array pre_barriers{
+                vk::ImageMemoryBarrier{
+                    .srcAccessMask = vk::AccessFlagBits::eNone,
+                    .dstAccessMask = vk::AccessFlagBits::eTransferWrite,
+                    .oldLayout = vk::ImageLayout::eUndefined,
+                    .newLayout = vk::ImageLayout::eTransferDstOptimal,
+                    .srcQueueFamilyIndex = acquire_queues.first,
+                    .dstQueueFamilyIndex = acquire_queues.second,
+                    .image = swapchain_image,
+                    .subresourceRange = color_range,
+                },
+                vk::ImageMemoryBarrier{
+                    .srcAccessMask = vk::AccessFlagBits::eMemoryWrite,
+                    .dstAccessMask = vk::AccessFlagBits::eTransferRead,
+                    .oldLayout = vk::ImageLayout::eGeneral,
+                    .newLayout = vk::ImageLayout::eTransferSrcOptimal,
+                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                    .image = source,
+                    .subresourceRange = color_range,
+                },
+            };
+            cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+                                   vk::PipelineStageFlagBits::eTransfer, vk::DependencyFlagBits::eByRegion,
+                                   {}, {}, pre_barriers);
+            const vk::ImageBlit blit =
+                MakeImageBlitFit(frame->width, frame->height, extent.width, extent.height);
 #ifdef __ANDROID__
-        // Android Activity is the sole orientation authority. Rotating only
-        // the guest image here inverts it relative to touch controls/HUD and
-        // defeats the landscape/reverse/sensor settings on the proprietary ICD.
-        // The fitted frame is already surrounded by black bars INSIDE the
-        // AHardwareBuffer. Send the actual scene rectangle with its FRAME.
-        // On Android, Fill Screen crops this exact source rectangle before
-        // stretching, instead of stretching the bars too.
-        swapchain.SetPresentContentRect(
-            static_cast<u32>(blit.dstOffsets[0].x), static_cast<u32>(blit.dstOffsets[0].y),
-            static_cast<u32>(blit.dstOffsets[1].x - blit.dstOffsets[0].x),
-            static_cast<u32>(blit.dstOffsets[1].y - blit.dstOffsets[0].y));
+            // Android Activity is the sole orientation authority. Rotating only
+            // the guest image here inverts it relative to touch controls/HUD and
+            // defeats the landscape/reverse/sensor settings on the proprietary ICD.
+            // The fitted frame is already surrounded by black bars INSIDE the
+            // AHardwareBuffer. Send the actual scene rectangle with its FRAME.
+            // On Android, Fill Screen crops this exact source rectangle before
+            // stretching, instead of stretching the bars too.
+            swapchain.SetPresentContentRect(
+                static_cast<u32>(blit.dstOffsets[0].x), static_cast<u32>(blit.dstOffsets[0].y),
+                static_cast<u32>(blit.dstOffsets[1].x - blit.dstOffsets[0].x),
+                static_cast<u32>(blit.dstOffsets[1].y - blit.dstOffsets[0].y));
 #endif
-        // gow3 21 Oct 2026 (GPU worker): GOW3_PRESENT_SKIP_CLEAR=1 clears the swapchain image to
-        // black (the letterbox bars) only when the blit leaves part of it uncovered. The frame is
-        // made at the swapchain's size whenever the aspect ratios match, and the blit then writes
-        // every pixel: the clear was a full-screen write per frame for nothing (integrated GPUs
-        // share their memory bandwidth with the CPU).
-        static const bool skip_clear = [] {
-            const char* env = std::getenv("GOW3_PRESENT_SKIP_CLEAR");
-            return env && env[0] == '1';
-        }();
-        const bool covers_all = blit.dstOffsets[0].x == 0 && blit.dstOffsets[0].y == 0 &&
-                                u32(blit.dstOffsets[1].x) == extent.width &&
-                                u32(blit.dstOffsets[1].y) == extent.height;
-        if (!skip_clear || !covers_all) {
-            const vk::ClearColorValue black{std::array<float, 4>{0.0f, 0.0f, 0.0f, 1.0f}};
-            cmdbuf.clearColorImage(swapchain_image, vk::ImageLayout::eTransferDstOptimal, black,
-                                   color_range);
-            const vk::MemoryBarrier clear_done{
-                .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
-                .dstAccessMask = vk::AccessFlagBits::eTransferWrite,
+            // gow3 21 Oct 2026 (GPU worker): GOW3_PRESENT_SKIP_CLEAR=1 clears the swapchain image to
+            // black (the letterbox bars) only when the blit leaves part of it uncovered. The frame is
+            // made at the swapchain's size whenever the aspect ratios match, and the blit then writes
+            // every pixel: the clear was a full-screen write per frame for nothing (integrated GPUs
+            // share their memory bandwidth with the CPU).
+            static const bool skip_clear = [] {
+                const char* env = std::getenv("GOW3_PRESENT_SKIP_CLEAR");
+                return env && env[0] == '1';
+            }();
+            const bool covers_all = blit.dstOffsets[0].x == 0 && blit.dstOffsets[0].y == 0 &&
+                                    u32(blit.dstOffsets[1].x) == extent.width &&
+                                    u32(blit.dstOffsets[1].y) == extent.height;
+            if (!skip_clear || !covers_all) {
+                const vk::ClearColorValue black{std::array<float, 4>{0.0f, 0.0f, 0.0f, 1.0f}};
+                cmdbuf.clearColorImage(swapchain_image, vk::ImageLayout::eTransferDstOptimal, black,
+                                       color_range);
+                const vk::MemoryBarrier clear_done{
+                    .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+                    .dstAccessMask = vk::AccessFlagBits::eTransferWrite,
+                };
+                cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+                                       vk::PipelineStageFlagBits::eTransfer,
+                                       vk::DependencyFlagBits::eByRegion, clear_done, {}, {});
+            }
+            cmdbuf.blitImage(source, vk::ImageLayout::eTransferSrcOptimal, swapchain_image,
+                             vk::ImageLayout::eTransferDstOptimal, blit, vk::Filter::eLinear);
+            // gow3: the settings menu / FPS counter over the frame, at display resolution.
+            const bool overlay = Gow3Overlay::Visible();
+            const std::array post_barriers{
+                vk::ImageMemoryBarrier{
+                    .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+                    .dstAccessMask = overlay ? vk::AccessFlagBits::eColorAttachmentRead |
+                                                   vk::AccessFlagBits::eColorAttachmentWrite
+                                             : vk::AccessFlagBits::eNone,
+                    .oldLayout = vk::ImageLayout::eTransferDstOptimal,
+                    .newLayout = overlay ? vk::ImageLayout::eColorAttachmentOptimal
+                                         : swapchain.PresentLayout(),
+                    .srcQueueFamilyIndex = overlay ? VK_QUEUE_FAMILY_IGNORED : release_queues.first,
+                    .dstQueueFamilyIndex = overlay ? VK_QUEUE_FAMILY_IGNORED : release_queues.second,
+                    .image = swapchain_image,
+                    .subresourceRange = color_range,
+                },
+                vk::ImageMemoryBarrier{
+                    .srcAccessMask = vk::AccessFlagBits::eTransferRead,
+                    .dstAccessMask = vk::AccessFlagBits::eColorAttachmentWrite,
+                    .oldLayout = vk::ImageLayout::eTransferSrcOptimal,
+                    .newLayout = vk::ImageLayout::eGeneral,
+                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                    .image = source,
+                    .subresourceRange = color_range,
+                },
             };
             cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
-                                   vk::PipelineStageFlagBits::eTransfer,
-                                   vk::DependencyFlagBits::eByRegion, clear_done, {}, {});
+                                   vk::PipelineStageFlagBits::eAllCommands,
+                                   vk::DependencyFlagBits::eByRegion, {}, {}, post_barriers);
+            if (overlay) {
+                Gow3Overlay::Render(cmdbuf, swapchain.ImageView(), extent);
+                const vk::ImageMemoryBarrier to_present{
+                    .srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite,
+                    .dstAccessMask = vk::AccessFlagBits::eNone,
+                    .oldLayout = vk::ImageLayout::eColorAttachmentOptimal,
+                    .newLayout = swapchain.PresentLayout(),
+                    .srcQueueFamilyIndex = release_queues.first,
+                    .dstQueueFamilyIndex = release_queues.second,
+                    .image = swapchain_image,
+                    .subresourceRange = color_range,
+                };
+                cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eColorAttachmentOutput,
+                                       vk::PipelineStageFlagBits::eBottomOfPipe,
+                                       vk::DependencyFlagBits::eByRegion, {}, {}, to_present);
+            }
         }
-        cmdbuf.blitImage(frame->image, vk::ImageLayout::eTransferSrcOptimal, swapchain_image,
-                         vk::ImageLayout::eTransferDstOptimal, blit, vk::Filter::eLinear);
-        // gow3: the settings menu / FPS counter over the frame, at display resolution.
-        const bool overlay = Gow3Overlay::Visible();
-        const std::array post_barriers{
-            vk::ImageMemoryBarrier{
-                .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
-                .dstAccessMask = overlay ? vk::AccessFlagBits::eColorAttachmentRead |
-                                               vk::AccessFlagBits::eColorAttachmentWrite
-                                         : vk::AccessFlagBits::eNone,
-                .oldLayout = vk::ImageLayout::eTransferDstOptimal,
-                .newLayout = overlay ? vk::ImageLayout::eColorAttachmentOptimal
-                                     : swapchain.PresentLayout(),
-                .srcQueueFamilyIndex = overlay ? VK_QUEUE_FAMILY_IGNORED : release_queues.first,
-                .dstQueueFamilyIndex = overlay ? VK_QUEUE_FAMILY_IGNORED : release_queues.second,
-                .image = swapchain_image,
-                .subresourceRange = color_range,
-            },
-            vk::ImageMemoryBarrier{
-                .srcAccessMask = vk::AccessFlagBits::eTransferRead,
-                .dstAccessMask = vk::AccessFlagBits::eColorAttachmentWrite,
-                .oldLayout = vk::ImageLayout::eTransferSrcOptimal,
-                .newLayout = vk::ImageLayout::eGeneral,
-                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                .image = frame->image,
-                .subresourceRange = color_range,
-            },
-        };
-        cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
-                               vk::PipelineStageFlagBits::eAllCommands,
-                               vk::DependencyFlagBits::eByRegion, {}, {}, post_barriers);
-        if (overlay) {
-            Gow3Overlay::Render(cmdbuf, swapchain.ImageView(), extent);
-            const vk::ImageMemoryBarrier to_present{
-                .srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite,
-                .dstAccessMask = vk::AccessFlagBits::eNone,
-                .oldLayout = vk::ImageLayout::eColorAttachmentOptimal,
-                .newLayout = swapchain.PresentLayout(),
-                .srcQueueFamilyIndex = release_queues.first,
-                .dstQueueFamilyIndex = release_queues.second,
-                .image = swapchain_image,
-                .subresourceRange = color_range,
-            };
-            cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eColorAttachmentOutput,
-                                   vk::PipelineStageFlagBits::eBottomOfPipe,
-                                   vk::DependencyFlagBits::eByRegion, {}, {}, to_present);
+        if (EmulatorSettings.IsVkHostMarkersEnabled()) {
+            cmdbuf.endDebugUtilsLabelEXT();
         }
-    }
-    if (EmulatorSettings.IsVkHostMarkersEnabled()) {
-        cmdbuf.endDebugUtilsLabelEXT();
-    }
 
-    // Flush vulkan commands.
+        // Flush vulkan commands.
 
-    SubmitInfo info{};
-    AddImageAcquiredWait(info, swapchain.GetImageAcquiredSemaphore());
-    info.AddWait(frame->ready_semaphore, frame->ready_tick);
-    info.AddSignal(swapchain.GetPresentReadySemaphore());
-    info.AddSignal(frame->present_done);
-    scheduler.Flush(info);
+        SubmitInfo info{};
+        AddImageAcquiredWait(info, swapchain.GetImageAcquiredSemaphore());
+        info.AddWait(frame->ready_semaphore, frame->ready_tick);
+        info.AddSignal(swapchain.GetPresentReadySemaphore());
+        if (!generated) info.AddSignal(frame->present_done);
+        scheduler.Flush(info);
 
-    // Present to swapchain.
-    {
-        std::scoped_lock present_lock{PresentLock(instance)};
-        if (!swapchain.Present() && window.GetWidth() != 0 && window.GetHeight() != 0) {
-            swapchain.Recreate(window.GetWidth(), window.GetHeight());
+        // Present to swapchain.
+        {
+            std::scoped_lock present_lock{PresentLock(instance)};
+#ifdef __ANDROID__
+            const bool shown = swapchain.Present(deadline, generated);
+#else
+            const bool shown = swapchain.Present();
+#endif
+            if (!shown && window.GetWidth() != 0 && window.GetHeight() != 0) {
+                swapchain.Recreate(window.GetWidth(), window.GetHeight());
+            }
+        }
+
+    };
+
+#ifdef __ANDROID__
+    if (!frame_generator) frame_generator = std::make_unique<ZeroFrameGenerator>(instance);
+    auto& fg = *frame_generator;
+    const bool real = !is_reusing_frame && is_game_frame;
+    const unsigned count = fg.Begin(present_scheduler, *frame, swapchain.GetSurfaceFormat().format, real);
+    for (unsigned phase = 1; phase < count; ++phase) {
+        if (!fg.Generate(present_scheduler, phase)) break;
+        submit(vk::Image{fg.output.image}, true, fg.start + (phase - 1) * fg.spacing);
+        if (!swapchain.AcquireNextImage()) {
+            // The real frame could not be shown after an intermediate frame.
+            // Retire its fence in queue order even when the surface disappears.
+            SubmitInfo retire{};
+            retire.AddSignal(frame->present_done);
+            present_scheduler.Flush(retire);
+            fg.history.sequence = 0;
+            free_frame();
+            return;
         }
     }
-
+    if (real && fg.engine && !fg.failed) fg.Remember(present_scheduler.CommandBuffer());
+    submit(frame->image, false, count > 1 ? fg.start + (count - 1) * fg.spacing : 0);
+#else
+    submit(frame->image, false, 0);
+#endif
     free_frame();
     if (!is_reusing_frame && is_game_frame) {
         DebugState.IncFlipFrameNum();

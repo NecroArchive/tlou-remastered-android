@@ -489,3 +489,15 @@ target_link_libraries(fsr4-bench PRIVATE ffx-vulkan::fsr4-v07-vulkan ffx-vulkan:
 endif()
 add_executable(cheat-hook-test ../tests/test_cheat_hook.cpp)
 target_compile_options(cheat-hook-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+
+if(ANDROID)
+    include(FetchContent)
+    get_target_property(ZFG_HEADERS Vulkan::Headers INTERFACE_INCLUDE_DIRECTORIES)
+    set(ZEROFG_VULKAN_HEADERS_DIR "${ZFG_HEADERS}" CACHE PATH "" FORCE)
+    set(ZEROFG_PREBUILT_SHADERS ON CACHE STRING "" FORCE)
+    FetchContent_Declare(zerofg
+        GIT_REPOSITORY https://github.com/ZeroFGLabs/ZeroFG.git
+        GIT_TAG f96473f90a7ba2e74ec79ab7419fe55b6d248c68)
+    FetchContent_MakeAvailable(zerofg)
+    target_link_libraries(gow3gpu PRIVATE zerofg::zerofg)
+endif()

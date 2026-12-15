@@ -73,6 +73,9 @@ public:
         return pipeline_binary_global_key;
     }
 
+    bool SupportsZeroFG() const {
+        return vk13_features.synchronization2 && features.shaderStorageImageExtendedFormats;
+    }
     /// Returns the VMA allocator handle
     VmaAllocator GetAllocator() const {
         return allocator;

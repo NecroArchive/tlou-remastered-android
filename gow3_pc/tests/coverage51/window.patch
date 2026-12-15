@@ -1,0 +1,89 @@
+diff --git a/gow3_pc/gpu/shadps4/core/libraries/videoout/driver.cpp b/gow3_pc/gpu/shadps4/core/libraries/videoout/driver.cpp
+index dec253d..5174c91 100644
+--- a/gow3_pc/gpu/shadps4/core/libraries/videoout/driver.cpp
++++ b/gow3_pc/gpu/shadps4/core/libraries/videoout/driver.cpp
+@@ -37,6 +37,7 @@
+ #include "core/libraries/videoout/videoout_error.h"
+ #include "imgui/renderer/imgui_core.h"
+ #include "video_core/amdgpu/liverpool.h"
++#include "video_core/buffer_cache/tlou_window.h"
+ #include "video_core/renderer_vulkan/vk_presenter.h"
+ #include "video_core/renderer_vulkan/vk_rasterizer.h"
+ #include "video_core/renderer_vulkan/vk_scheduler.h"
+@@ -472,6 +473,7 @@ void VideoOutDriver::Flip(const Request& req) {
+                         delta[0]/1048576.0,delta[1],window,delta[2]/1e6,delta[3]/1e6,
+                         delta[4]/1e6,delta[5]/1e6,delta[6]/1e6,delta[7]/1e6,delta[8]/1e6,
+                         delta[9]/1e6,delta[10]/1e6,delta[11]/1e6);
++            TlouWindow::Report(frames);
+             frames=0;worst=0;start=now;
+         }
+     }
+diff --git a/gow3_pc/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp b/gow3_pc/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
+index b34bb63..8563662 100644
+--- a/gow3_pc/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
++++ b/gow3_pc/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
+@@ -24,6 +24,7 @@
+ #include "common/alignment.h"
+ #include "core/memory.h"
+ #include "video_core/amdgpu/liverpool.h"
++#include "video_core/buffer_cache/tlou_window.h"
+ #include "video_core/amdgpu/pm4_cmds.h"
+ #include "video_core/buffer_cache/buffer.h"
+ #include "video_core/buffer_cache/buffer_cache.h"
+@@ -2634,6 +2635,7 @@ bool BufferCache::PrepareHostWrite(VAddr address, u64 size) {
+ }
+ 
+ bool BufferCache::GpuBytesInFlight(VAddr page) {
++    TlouWindow::Note(TlouWindow::InFlight);
+     std::bitset<4096> covered;
+     if (const auto it = page_writes.find(page >> 12); it != page_writes.end()) {
+         auto* semaphore = scheduler.GetWorkSemaphore();
+@@ -2649,6 +2651,7 @@ bool BufferCache::GpuBytesInFlight(VAddr page) {
+         for (const auto& write : it->second) {
+             // Recorded since the last readback (the next one brings it) or not finished yet.
+             if (write.tick >= last_readback_tick || !semaphore->IsFree(write.tick)) {
++                TlouWindow::Note(write.hi == write.lo + 1 ? TlouWindow::OneByte : TlouWindow::Larger);
+                 for (u32 byte = write.lo; byte < write.hi; ++byte) {
+                     covered.set(byte);
+                 }
+@@ -2659,6 +2662,7 @@ bool BufferCache::GpuBytesInFlight(VAddr page) {
+         for (const auto& [address, size] : readback.pieces) {
+             const VAddr lo = std::max(address, page);
+             const VAddr hi = std::min(address + size, page + 4096);
++            if (lo < hi) TlouWindow::Note(TlouWindow::PendingBytes, hi - lo);
+             for (VAddr byte = lo; byte < hi; ++byte) {
+                 covered.set(byte - page);
+             }
+@@ -2670,6 +2674,7 @@ bool BufferCache::GpuBytesInFlight(VAddr page) {
+             all = covered.test(byte - page);
+         }
+     });
++    if (all) TlouWindow::Note(TlouWindow::InFlightCovered);
+     return all;
+ }
+ 
+@@ -5658,6 +5663,7 @@ bool BufferCache::CopyFinishedGpuPage(VAddr page, bool finished_only) {
+ }
+ 
+ bool BufferCache::FetchOldGpuBytes(VAddr page) {
++    TlouWindow::Note(TlouWindow::FetchEntered);
+     if (!UrgentCopiesEnabled() || !instance.GetCopyQueue() || lazy_pages.contains(page)) {
+         return false;
+     }
+@@ -5672,6 +5678,7 @@ bool BufferCache::FetchOldGpuBytes(VAddr page) {
+         }
+     }
+     // The bytes still in flight (as GpuBytesInFlight counts them); the others are final.
++    TlouWindow::Note(TlouWindow::FetchScanned);
+     std::bitset<4096> covered;
+     if (const auto it = page_writes.find(page >> 12); it != page_writes.end()) {
+         for (const auto& write : it->second) {
+@@ -5704,6 +5711,8 @@ bool BufferCache::FetchOldGpuBytes(VAddr page) {
+             }
+         }
+     });
++    TlouWindow::Note(TlouWindow::FetchPieces, pieces.size());
++    for (const auto& piece : pieces) TlouWindow::Note(TlouWindow::FetchBytes, piece.second);
+     const u64 done = semaphore->KnownGpuTick();
+     if (pieces.empty() || !SideQueueFetch(pieces, done)) {
+         return false;

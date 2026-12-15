@@ -1,0 +1,23 @@
+name: TLOU 51 synthetic SRT and barrier overlap
+on:
+  push:
+    branches: [perf/tlou-51-sharp-20261215]
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          uname -m
+          CXX=clang++ bash gow3_pc/tests/trees51/run.sh > result.txt
+          head -2 result.txt
+          tail -12 result.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: trees51
+          path: result.txt

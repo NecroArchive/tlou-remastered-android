@@ -402,7 +402,7 @@ int Swapchain::ExportPresentReady() {
     return fd; // -1 is possible too: the semaphore was already signaled
 }
 
-bool Swapchain::Present(u64 deadline_ns, bool generated) {
+bool Swapchain::Present(u64 deadline_ns, bool non_game) {
     Gow3Stats::WaitTimer timer{Gow3Stats::present_ns};
     const int fence_fd = ExportPresentReady();
     ++frame_counter;
@@ -413,8 +413,8 @@ bool Swapchain::Present(u64 deadline_ns, bool generated) {
         const u32 sent_extent = crop_pending ? crop_extent : 0;
         crop_pending = false;
         // FRAME/RELEASE cookie is opaque. Reserve the top bits for pacing and HUD.
-        const u64 cookie = deadline_ns ? (deadline_ns | (1ULL << 62) |
-                                          (generated ? (1ULL << 63) : 0)) : frame_counter;
+        const u64 cookie = (deadline_ns ? (deadline_ns | (1ULL << 62)) : frame_counter) |
+                           (non_game ? (1ULL << 63) : 0);
         if (!client.SendFrame(generation, image_index, cookie, width, height,
                               fence_fd, sent_offset, sent_extent)) {
             PeerGone();

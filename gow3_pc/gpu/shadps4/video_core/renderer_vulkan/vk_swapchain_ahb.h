@@ -49,7 +49,7 @@ public:
     /// Takes the next free buffer; false when the buffers must be recreated (0x0 size).
     bool AcquireNextImage();
     /// Hands the current buffer to the app.
-    bool Present(u64 deadline_ns = 0, bool generated = false);
+    bool Present(u64 deadline_ns = 0, bool non_game = false);
     // Crop rectangle of the game image inside the AHB. Vulkan blits the scene
     // to a centred viewport, leaving black bars already inside the buffer.
     // The Android presentation layer can remove those bars for Fill Screen.

@@ -451,7 +451,7 @@ static void present_frame(const gow3_present_msg* m, int acquire_fd) {
         if (acquire_fd >= 0) close(acquire_fd);
         return; /* a frame of a set we do not have: nothing to show, nothing to release */
     }
-    /* High bit marks interpolated frames. Bit 62 marks a monotonic deadline. */
+    /* High bit marks synthetic, loading and repeated frames. Bit 62 marks a monotonic deadline. */
     if (!(m->frame >> 63)) atomic_fetch_add(&S.frames, 1);
     if (!S.sc || !api.ok) {
         /* No display now (surface lost, app paused): the frame is dropped; its own acquire fence

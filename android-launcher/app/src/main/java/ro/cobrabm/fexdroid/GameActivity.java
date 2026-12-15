@@ -138,7 +138,7 @@ public final class GameActivity extends Activity {
         });
         status=new TextView(this);status.setGravity(Gravity.LEFT);
         HudPresentation.style(status,PortSettings.prefs(this));
-        status.setText(HudPresentation.text("full",0,Double.NaN,Double.NaN,true,true));
+        status.setText(HudPresentation.text("full",0,Double.NaN,Double.NaN,true,true,0));
         layout.addView(status,pos(-2,-2,Gravity.TOP|Gravity.LEFT));
         status.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob)->{if(r-l!=or-ol || b-t!=ob-ot)placeHud();});
         final float[] drag=new float[2];

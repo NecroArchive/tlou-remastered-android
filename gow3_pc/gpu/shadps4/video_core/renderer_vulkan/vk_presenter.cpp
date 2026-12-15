@@ -928,7 +928,11 @@ void Presenter::PresentLoadingFrame() {
     present_scheduler.Flush(info);
     {
         std::scoped_lock present_lock{PresentLock(instance)};
+#ifdef __ANDROID__
+        swapchain.Present(0, true);
+#else
         swapchain.Present();
+#endif
     }
     // A few frames a second during start-up: waiting keeps semaphores and the swapchain simple.
     present_scheduler.Finish();
@@ -1132,7 +1136,7 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
         {
             std::scoped_lock present_lock{PresentLock(instance)};
 #ifdef __ANDROID__
-            const bool shown = swapchain.Present(deadline, generated);
+            const bool shown = swapchain.Present(deadline, generated || is_reusing_frame || !is_game_frame);
 #else
             const bool shown = swapchain.Present();
 #endif

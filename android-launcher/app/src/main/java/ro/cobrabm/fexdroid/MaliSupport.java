@@ -12,6 +12,11 @@ final class MaliSupport {
         if(Build.VERSION.SDK_INT<35)return false;
         try{return supported(Build.VERSION.SDK_INT,Build.HARDWARE,Build.SOC_MANUFACTURER,new File("/dev/kgsl-3d0").exists(),new File("/dev/mali0").exists(),BuiltinDrivers.renderer());}catch(Throwable e){return false;}
     }
+    static boolean isPanvk(String file,String label) {
+        String lib=file.toLowerCase(Locale.ROOT);
+        String name=label.toLowerCase(Locale.ROOT);
+        return lib.contains("pan") || name.contains("panvk") || name.contains("panfrost");
+    }
     static void configure(Map<String,String> env) {
         env.put("TLOU_NO_BACKGROUND_WARMUP","1");
         env.put("TLOU_VMA_BLOCK_MIB","128");

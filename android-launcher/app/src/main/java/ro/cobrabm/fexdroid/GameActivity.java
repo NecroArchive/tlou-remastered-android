@@ -470,7 +470,7 @@ public final class GameActivity extends Activity {
                     env.put("GOW3_DENSE_ARENA_PAGE_MB","16");
                     RunLog.write(this,"Recuperação de perda da GPU em bindSparse • arenas densas de 16 MiB");
                 }
-                if(custom.getName().toLowerCase(java.util.Locale.ROOT).contains("pan")) {
+                if(MaliSupport.isPanvk(custom.getName(),PortSettings.prefs(this).getString("driver_name",""))) {
                     if(!MaliSupport.eligible()) throw new IllegalStateException("Unsupported PanVK device");
                     MaliSupport.configure(env);
                     RunLog.write(this,"Experimental PanVK: selected, conservative compatibility profile");
@@ -516,6 +516,7 @@ public final class GameActivity extends Activity {
             RunLog.write(this,"Turnip UBWC compositor hint="+ubwcStatus+
                 " • EGL="+eglRenderer+" • driver="+
                 env.getOrDefault("GOW3_VULKAN_DRIVER","system"));
+            RunLog.write(this,"VideoOut swap R/B="+env.get("GOW3_SWAP_RB"));
             builder.directory(app0);
             builder.redirectErrorStream(true);
             builder.redirectOutput(ProcessBuilder.Redirect.appendTo(logFile));

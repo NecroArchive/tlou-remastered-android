@@ -177,6 +177,9 @@ require_command_regex 'assets/tools[.]zip' unzip -Z -1 "$apk"
 require_command_regex 'assets/runtime-aot/libgow3cpu[.]so' unzip -Z -1 "$apk"
 require_command_regex 'assets/runtime-aot/libbbcpu[.]so' unzip -Z -1 "$apk"
 require_command_regex 'lib/arm64-v8a/libpython3[.]13[.]so' unzip -Z -1 "$apk"
+if [[ -n "${TLOU_TURNIP_PERFORMANCE_ZIP:-}" ]]; then
+  python3 android/bionic/stage_turnip_performance.py "$apk" "$TLOU_TURNIP_PERFORMANCE_ZIP"
+fi
 python3 android/bionic/check_tools_apk.py "$apk"
 # Verify that the actual CPU installed with the APK is the AOT engine, not FEX.
 python3 - "$apk" "$out/aot-backend/libgow3cpu.so" <<'PY'

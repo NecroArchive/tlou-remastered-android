@@ -312,6 +312,8 @@ public final class MainActivity extends Activity {
                 "Correção UBWC do Turnip (tela/DeX)",
                 new String[]{"Automático (somente Adreno 740)","Forçar para Turnip (teste)","Desativado"},
                 new String[]{"auto","on","off"},"auto");
+            toggleSetting(drivers,"swap_rb","Inverter vermelho e azul (R/B)",false);
+            drivers.addView(text(TlouLanguage.t(this,"Corrige cores invertidas ao iniciar o jogo."),12,MUTED));
             toggleSetting(drivers,"gpu_turbo","Adreno Turbo (sem root)",false);
             LinearLayout cpu=card(root,"CPU E DESEMPENHO");
             toggleSetting(cpu,"adpf","ADPF — ajuste dinâmico de desempenho",false);
@@ -344,8 +346,8 @@ public final class MainActivity extends Activity {
                 new String[]{"Verde oliva","Âmbar","Branco","Vermelho","Azul"},
                 new String[]{"olive","amber","white","red","blue"},"olive");
             choice(controls,"control_style","Estilo dos controles",
-                new String[]{"Ação TLOU","PlayStation clássico"},
-                new String[]{"action","classic"},"action");
+                new String[]{"Equilibrado","Ação TLOU","PlayStation clássico"},
+                new String[]{"balanced","action","classic"},TouchControllerOverlay.defaultStyle(this));
             controlSizeSetting(controls);
             controls.addView(text("Para mover botões, abra o menu durante o jogo.",12,MUTED));
             toggleSetting(app,"launch_direct","Entrar direto no jogo",false);
@@ -794,7 +796,7 @@ public final class MainActivity extends Activity {
                         JSONObject j=new JSONObject(new String(Files.readAllBytes(file.toPath()),java.nio.charset.StandardCharsets.UTF_8));
                         return new DriverArchive.Metadata(j.getString("name"),j.getString("libraryName"),j.getInt("minApi"));
                     });
-                    prefs.edit().putString("driver_path",driver.library.getAbsolutePath()).putString("driver_name",driver.name).apply();
+                    prefs.edit().putBoolean(BuiltinDrivers.MIGRATED,true).putString("driver_path",driver.library.getAbsolutePath()).putString("driver_name",BuiltinDrivers.displayName(driver)).apply();
                 } else {
                     File raw=new File(drivers,"raw");if(!raw.isDirectory()&&!raw.mkdirs())throw new IOException("Falha ao criar pasta de drivers");
                     File staged=File.createTempFile("driver-",".so",raw);
@@ -802,7 +804,7 @@ public final class MainActivity extends Activity {
                         try(OutputStream out=new FileOutputStream(staged)){byte[] bytes=new byte[65536];long total=0;int n;while((n=in.read(bytes))!=-1){total+=n;if(total>256L*1024*1024)throw new IOException("Driver grande demais");out.write(bytes,0,n);}}
                         DriverArchive.validateLibrary(staged);
                         Files.write(new File(staged.getPath()+".name").toPath(),name.getBytes(java.nio.charset.StandardCharsets.UTF_8));
-                        prefs.edit().putString("driver_path",staged.getAbsolutePath()).putString("driver_name",name).apply();
+                        prefs.edit().putBoolean(BuiltinDrivers.MIGRATED,true).putString("driver_path",staged.getAbsolutePath()).putString("driver_name",name).apply();
                     }catch(Exception e){Files.deleteIfExists(staged.toPath());throw e;}
                 }
             }catch(DriverArchive.Rejected e){throw new IOException(e.reason==DriverArchive.Reason.NEWER_ANDROID?"Este driver exige uma versão mais recente do Android":"Pacote inválido. Use um driver Vulkan Android ARM64 com meta.json e biblioteca .so.",e);}
@@ -826,8 +828,8 @@ public final class MainActivity extends Activity {
     private void installOnline(OnlineDrivers.Asset asset) {
         task("Downloading Vulkan driver…",()->{
             DriverArchive.Installed drv=OnlineDrivers.install(this,asset);
-            prefs.edit().putString("driver_path",drv.library.getAbsolutePath()).putString("driver_name",drv.name).apply();
-            update("Driver installed: "+drv.name);
+            prefs.edit().putBoolean(BuiltinDrivers.MIGRATED,true).putString("driver_path",drv.library.getAbsolutePath()).putString("driver_name",BuiltinDrivers.displayName(drv)).apply();
+            update("Driver installed: "+BuiltinDrivers.displayName(drv));
         });
     }
     private void installPanvk() {
@@ -844,11 +846,11 @@ public final class MainActivity extends Activity {
         if(dirs!=null)for(File d:dirs)try{
             if(d.getName().equals("raw")){
                 File[] raw=d.listFiles((dir,name)->name.endsWith(".so"));if(raw!=null)for(File f:raw){File n=new File(f.getPath()+".name");names.add(n.isFile()?new String(Files.readAllBytes(n.toPath()),java.nio.charset.StandardCharsets.UTF_8):f.getName());paths.add(f.getAbsolutePath());}
-            }else if(!d.getName().startsWith(".")){DriverArchive.Installed imported=DriverArchive.read(root,d.getName(),Build.VERSION.SDK_INT);names.add(imported.name);paths.add(imported.library.getAbsolutePath());}
+            }else if(!d.getName().startsWith(".")){DriverArchive.Installed imported=DriverArchive.read(root,d.getName(),Build.VERSION.SDK_INT);names.add(BuiltinDrivers.displayName(imported));paths.add(imported.library.getAbsolutePath());}
         }catch(Exception ignored){}
         String current=prefs.getString("driver_path","");int checked=Math.max(0,paths.indexOf(current));
         TlouDialogs.show(this,new AlertDialog.Builder(this).setTitle(TlouLanguage.t(this,"Driver Vulkan")).setSingleChoiceItems(names.toArray(new String[0]),checked,(dialog,index)->{
-            prefs.edit().putString("driver_path",paths.get(index)).putString("driver_name",names.get(index)).apply();refresh();dialog.dismiss();
+            prefs.edit().putBoolean(BuiltinDrivers.MIGRATED,true).putString("driver_path",paths.get(index)).putString("driver_name",names.get(index)).apply();refresh();dialog.dismiss();
         }).setNegativeButton(TlouLanguage.t(this,"Cancelar"),null));
     }
     private File local(Uri uri,boolean tree) throws Exception {

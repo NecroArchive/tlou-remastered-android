@@ -87,4 +87,49 @@ public class TouchControllerSizeTest {
         assertNull(hitAt(1120f,599f)); // floored at 75%
         assertEquals(-10,settings.getInt("control_size",0)); // keep preference intact
     }
+
+    @Test public void balancedLayoutAndLegacyEdits() throws Exception {
+        settings.edit().clear().commit();
+        SharedPreferences legacy=context.getSharedPreferences("tlou_action_touch_v3",Context.MODE_PRIVATE);
+        legacy.edit().clear().commit();
+        assertEquals("balanced",TouchControllerOverlay.defaultStyle(context));
+        for(int width:new int[]{1280,1600,1720}) {
+            for(int size:new int[]{75,100,130}) {
+                settings.edit().putInt("control_size",size).commit();
+                overlay=new TouchControllerOverlay(context,null,false);
+                overlay.layout(0,0,width,720);
+                assertEquals("leftstick",hitAt(162,530));
+                assertEquals("rightstick",hitAt(853,530));
+                assertEquals("l2",hitAt(92,100));
+                assertEquals("r2",hitAt(1188,100));
+                assertEquals("triangle",hitAt(1096,280));
+                assertEquals("circle",hitAt(1204,394));
+                assertEquals("cross",hitAt(1096,508));
+                assertEquals("square",hitAt(988,394));
+                assertEquals("selector_2",hitAt(205,324));
+                assertNull(hitAt(640,360));
+            }
+        }
+        legacy.edit().putFloat("overlay_x_cross",720f).commit();
+        assertEquals("action",TouchControllerOverlay.defaultStyle(context));
+        legacy.edit().clear().commit();
+    }
+
+    @Test public void driversAndSwap() {
+        for(String gpu:new String[]{"Adreno (TM) 750","Adreno 830","Adreno(TM) 840"})
+            assertTrue(BuiltinDrivers.supportsPerformance(gpu));
+        for(String gpu:new String[]{"Adreno 650","Mali-G720","Immortalis-G720",""})
+            assertFalse(BuiltinDrivers.supportsPerformance(gpu));
+        assertTrue(MaliSupport.supported(35,"mt6899","MediaTek",false,true,"Mali-G720 MC7"));
+        assertFalse(MaliSupport.supported(35,"exynos","Samsung",false,true,"Mali-G720"));
+        assertFalse(MaliSupport.supported(34,"mt6899","MediaTek",false,true,"Mali-G720"));
+        assertTrue(MaliSupport.isPanvk("driver-123.so","libvulkan_panfrost.so"));
+        assertFalse(MaliSupport.isPanvk("libvulkan_freedreno.so",BuiltinDrivers.PERFORMANCE_NAME));
+        java.util.Map<String,String> env=new java.util.HashMap<>();
+        for(boolean on:new boolean[]{false,true,false}) {
+            settings.edit().putBoolean("swap_rb",on).commit();
+            PortSettings.environment(context,env);
+            assertEquals(on?"1":"0",env.get("GOW3_SWAP_RB"));
+        }
+    }
 }

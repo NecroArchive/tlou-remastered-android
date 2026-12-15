@@ -37,6 +37,19 @@ final class TouchControllerOverlay extends View {
         {1166,273},{1192,429},{1080,530},{1019,384},
         {146,532},{284,551},{960,551},{830,532},{640,628}
     };
+    // Keep the sight line, subtitles and centre of the display clear.
+    private static final float[][] BALANCED={
+        {92,100},{248,100},{565,75},{715,75},{1032,100},{1188,100},
+        {188,324},{188,324},{188,324},{188,324},
+        {1096,280},{1204,394},{1096,508},{988,394},
+        {162,530},{338,558},{853,324},{853,530},{1096,642}
+    };
+    static String defaultStyle(Context context) {
+        for(String key:context.getSharedPreferences("tlou_action_touch_v3",Context.MODE_PRIVATE).getAll().keySet())
+            if(key.startsWith("overlay_x_") || key.startsWith("overlay_y_"))return "action";
+        return "balanced";
+    }
+    private final boolean balanced;
     private final boolean actionStyle;
     private final PadBridge pad;
     private final SharedPreferences preferences;
@@ -61,9 +74,11 @@ final class TouchControllerOverlay extends View {
 
     TouchControllerOverlay(Context context,PadBridge pad,boolean mouseEnabled) {
         super(context); this.pad=pad; this.mouseEnabled=mouseEnabled;
-        actionStyle=!"classic".equals(PortSettings.prefs(context).getString("control_style","action"));
-        preferences=context.getSharedPreferences(actionStyle?"tlou_action_touch_v3":"gow3",Context.MODE_PRIVATE);
-        float[][] defaults=actionStyle?ACTION_DEFAULT:DEFAULT;
+        String style=PortSettings.prefs(context).getString("control_style",defaultStyle(context));
+        balanced="balanced".equals(style);
+        actionStyle=!"classic".equals(style);
+        preferences=context.getSharedPreferences(balanced?"tlou_balanced_v1":actionStyle?"tlou_action_touch_v3":"gow3",Context.MODE_PRIVATE);
+        float[][] defaults=balanced?BALANCED:actionStyle?ACTION_DEFAULT:DEFAULT;
         for (int i=0;i<NAMES.length;i++) {
             String name=NAMES[i];
             centers.put(name,new PointF(preferences.getFloat("overlay_x_"+name,defaults[i][0]),
@@ -220,7 +235,7 @@ final class TouchControllerOverlay extends View {
     }
     void resetLayout() {
         SharedPreferences.Editor editor=preferences.edit();
-        float[][] defaults=actionStyle?ACTION_DEFAULT:DEFAULT;
+        float[][] defaults=balanced?BALANCED:actionStyle?ACTION_DEFAULT:DEFAULT;
         for (int i=0;i<NAMES.length;i++) {
             String name=NAMES[i]; centers.get(name).set(defaults[i][0],defaults[i][1]);
             editor.remove("overlay_x_"+name).remove("overlay_y_"+name);

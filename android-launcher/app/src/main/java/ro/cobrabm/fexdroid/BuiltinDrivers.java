@@ -22,6 +22,19 @@ final class BuiltinDrivers {
     private static final String ASSET_8XX="drivers/turnip-gen8-v39-patched-a8xx.zip";
     private static final String SHA_8XX="bd457b30f195cf93a334b5302c221b1b5cb59c79c485935decf95d560a38c8a2";
 
+    static final String PERFORMANCE_NAME="Turnip Gen 41 Performance";
+    static final String PERFORMANCE_SHA="d333493a3d6895da72c3074cc9bf77f033bd4ea176e36c0abffeba9865c97ba8";
+    private static final String PERFORMANCE_ASSET="drivers/turnip-gen41-performance.zip";
+    static final String MIGRATED="driver_gen41_performance_selected_v1";
+
+    static boolean supportsPerformance(String gpu) {
+        return gpu!=null && gpu.matches("(?i).*\\badreno(?:\\s*\\(tm\\))?\\s*[- ]?[78][0-9]{2}\\b.*");
+    }
+
+    static String displayName(DriverArchive.Installed driver) {
+        return PERFORMANCE_SHA.equals(driver.id)?PERFORMANCE_NAME:driver.name;
+    }
+
     private BuiltinDrivers() {}
 
     // Query an actual EGL renderer. Build.MODEL and Snapdragon model strings
@@ -77,12 +90,6 @@ final class BuiltinDrivers {
 
     static synchronized void ensureDefault(Context context) throws Exception {
         SharedPreferences p=PortSettings.prefs(context);
-        // Always stage the packaged driver so it appears in the selector,
-        // including when a user explicitly chose the system driver or imported
-        // an older OneUI driver. NEVER overwrite those explicit choices.
-        // Only migrate the previous version that we selected automatically.
-        final boolean selectDefault=!p.contains("driver_path") ||
-                                    isPreviousBundledDefault(context,p);
         final String gpu;
         try { gpu=renderer(); }
         catch(Throwable e) { return; } // unknown GPU: keep system default
@@ -91,9 +98,17 @@ final class BuiltinDrivers {
         boolean a8=name.matches(".*\\b8[0-9]{2}\\b.*");
         boolean a67=name.matches(".*\\b[67][0-9]{2}\\b.*");
         if(!a8 && !a67)return;
-        String asset=a8?ASSET_8XX:ASSET;
-        String digest=a8?SHA_8XX:SHA;
-        String display=a8?"Turnip Gen8 V39 Patched · Adreno 8xx":"Turnip v27.0.0-R2 · Adreno 6xx/7xx";
+        boolean performance=false;
+        if(supportsPerformance(gpu)) {
+            try(InputStream check=context.getAssets().open(PERFORMANCE_ASSET)) {
+                performance=check.read()!=-1;
+            } catch(java.io.FileNotFoundException absent) {
+                android.util.Log.w("TLOU","No Gen 41 asset in this developer build");
+            }
+        }
+        String asset=performance?PERFORMANCE_ASSET:a8?ASSET_8XX:ASSET;
+        String digest=performance?PERFORMANCE_SHA:a8?SHA_8XX:SHA;
+        String display=performance?PERFORMANCE_NAME:a8?"Turnip Gen8 V39 Patched · Adreno 8xx":"Turnip v27.0.0-R2 · Adreno 6xx/7xx";
         File drivers=new File(context.getFilesDir(),"drivers");
         try {
             DriverArchive.Installed installed;
@@ -115,7 +130,12 @@ final class BuiltinDrivers {
             }
             if(!digest.equals(installed.id))
                 throw new IllegalStateException("Bundled Turnip archive digest mismatch");
-            if(selectDefault) {
+            // Apply the new release default once on upgrades as well as fresh installs.
+            // Re-read here so a user choice made during extraction wins.
+            if(performance && !p.getBoolean(MIGRATED,false)) {
+                p.edit().putString("driver_path",installed.library.getAbsolutePath())
+                    .putString("driver_name",display).putBoolean(MIGRATED,true).apply();
+            } else if(!p.contains("driver_path") || isPreviousBundledDefault(context,p)) {
                 p.edit().putString("driver_path",installed.library.getAbsolutePath())
                     .putString("driver_name",display).apply();
             }

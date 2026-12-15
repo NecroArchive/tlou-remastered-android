@@ -1,0 +1,50 @@
+diff --git a/gow3_pc/src/runtime_memory.c b/gow3_pc/src/runtime_memory.c
+index 33a1803..ea858f7 100644
+--- a/gow3_pc/src/runtime_memory.c
++++ b/gow3_pc/src/runtime_memory.c
+@@ -1100,8 +1100,24 @@ int runtime_memory_read_backing(uintptr_t address, void *data, uint64_t size) {
+  * guest view, a page read-protected for an async readback (GOW3_ASYNC_READBACK=1) faulted into a
+  * handler that needs the same locks (a game hung while loading, 16 Oct). An upload copies
+  * CPU-written bytes only, so it never needs to wait for a readback's GPU bytes. */
++/* Only mapped, non-reserved regions enter this index. Never cache a pointer. */
++typedef struct { uint64_t generation; uintptr_t start,end; uint64_t phys; } ClampRange;
++static __thread ClampRange ranges[256];
++static inline ClampRange *clamp_slot(uintptr_t address) {
++    const uintptr_t window=address>>20;
++    return &ranges[(window^(window>>8))&255u];
++}
+ void runtime_memory_copy_backing(uintptr_t address, void *dest, uint64_t size) {
+     unsigned char *out=dest;
++    if (backing_base && !(runtime_disabled_optimizations & 1)) {
++        const ClampRange *r=clamp_slot(address);
++        const uint64_t gen=__atomic_load_n(&table_generation,__ATOMIC_ACQUIRE);
++        if (!(gen&1) && r->generation==gen && address>=r->start &&
++            address<r->end && size<=r->end-address) {
++            memcpy(dest,backing_base+r->phys+(address-r->start),size);
++            return;
++        }
++    }
+     { const void *fast=cached_backing(address,size);
+       if (fast) { memcpy(dest,fast,size); return; } }
+     // A small copy spanning exactly two guest VMAs can use both generation-
+@@ -1236,10 +1252,7 @@ uint64_t runtime_memory_clamp(uintptr_t address, uint64_t size) {
+     // A large arena often supplies dozens of distinct 16 KiB pages. Keep
+     // its exact bounds in a small coarse index, separate from backing data.
+     // Never extend an interval to its bucket boundaries.
+-    typedef struct { uint64_t generation; uintptr_t start,end; } ClampRange;
+-    static __thread ClampRange ranges[256];
+-    const uintptr_t window=address>>20;
+-    ClampRange *r=&ranges[(window^(window>>8))&255u];
++    ClampRange *r=clamp_slot(address);
+     const uint64_t gen=__atomic_load_n(&table_generation,__ATOMIC_ACQUIRE);
+     const int disabled=runtime_disabled_optimizations & 1;
+     const int direct=!disabled && !(gen&1) && r->generation==gen &&
+@@ -1248,7 +1261,7 @@ uint64_t runtime_memory_clamp(uintptr_t address, uint64_t size) {
+     if (!direct && !disabled) {
+         c=cached_region(address);
+         if (c && c->kind!=KIND_RESERVED && c->end-c->start>=65536)
+-            *r=(ClampRange){c->generation,c->start,c->end};
++            *r=(ClampRange){c->generation,c->start,c->end,c->phys};
+     }
+     /* A clamp starting inside a reservation stops at byte zero, even when
+      * the request would span multiple regions. No table walk is needed. */

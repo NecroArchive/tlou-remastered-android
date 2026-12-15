@@ -1,6 +1,7 @@
 name: TLOU 51 page coverage and cumulative CPU parity
 on:
   push:
+    paths: ["gow3_pc/tests/coverage51/bench.cpp", "gow3_pc/tests/coverage51/page.*", "gow3_pc/gpu/shadps4/video_core/buffer_cache/tlou_page_coverage.h"]
     branches: ['perf/tlou-51-coverage-20261215']
 permissions:
   contents: read

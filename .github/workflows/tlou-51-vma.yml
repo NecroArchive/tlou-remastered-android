@@ -1,0 +1,25 @@
+name: TLOU 51 clamp and backing source A-B
+on:
+  push:
+    branches: ['perf/tlou-51-coverage-20261215']
+    paths: ['.github/workflows/tlou-51-vma.yml','gow3_pc/tests/coverage51/vma*']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            gow3_pc/src
+            gow3_pc/tests/coverage51
+      - name: Compare unmodified runtime against isolated VMA patch
+        working-directory: gow3_pc/tests/coverage51
+        run: bash vma.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vma-source-arm64
+          path: gow3_pc/tests/coverage51/vma.csv

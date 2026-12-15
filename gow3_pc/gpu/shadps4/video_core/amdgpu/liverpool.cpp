@@ -2152,7 +2152,11 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 }
                 for (u32 i = 0; i < table.size(); ++i)
                     table[i].pipelined = PipelinedOpcode(static_cast<PM4ItOpcode>(i));
-                return table;
+                static_assert(Regs::NumRegs <= 65536);
+                std::array<Detail::CompactRoute, 256> packed{};
+                for (u32 i = 0; i < table.size(); ++i)
+                    packed[i] = Detail::CompactRoute(table[i]);
+                return packed;
             }();
             const auto& route = routes[static_cast<u8>(opcode)];
 #ifdef __ANDROID__
@@ -2160,17 +2164,17 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
             // Single command-thread writer, no per-packet clock.
             static u32 packets = 0, fast_sets = 0;
             static u64 counts = 0;
-            counts += route.counts;
+            counts += route.Counts();
             if (++packets == (1u << 22)) {
                 std::printf("TLOU graphics PM4: packets=%u sets=%u direct-draws=%u fast-dirty=%u dirty=%d checksum=%d\n",
-                            packets, u32(counts), u32(counts >> 32), fast_sets, dirty_blocks != nullptr, track_checksum);
+                            packets, u32(counts & ((1u << 23) - 1)), u32(counts >> 23), fast_sets, dirty_blocks != nullptr, track_checksum);
                 packets = fast_sets = 0;
                 counts = 0;
             }
 #endif
             // All four SET opcodes are pipelined. Keep ProcessCommands,
             // diagnostics and the checksum path at the same packet boundary.
-            if (route.set && !track_checksum && count >= 2 && count < dcb.size()) {
+            if (route.Set() && !track_checksum && count >= 2 && count < dcb.size()) {
                 const u32 offset = reinterpret_cast<const PM4CmdSetData*>(header)->reg_offset.Value();
                 const u32 words = count - 1;
                 constexpr auto cs_words = sizeof(ComputeProgram) / sizeof(u32);
@@ -2183,8 +2187,8 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                         dcb = NextPacket(dcb, count + 1);
                         continue;
                     }
-                } else if (route.base + offset + words <= Regs::NumRegs) {
-                    const u32 first = route.base + offset;
+                } else if (route.Base() + offset + words <= Regs::NumRegs) {
+                    const u32 first = route.Base() + offset;
                     Detail::CopyRegisterWords(&regs.reg_array[first], dcb.data() + 2, words);
                     if (dirty_blocks) {
                         dirty_blocks->Mark(first, words);
@@ -2199,11 +2203,11 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
             }
             // Only the register switch cases can update the checksum.
             // Leave every signal, marker and guest-visible operation below.
-            if (route.registers || track_checksum) {
+            if (route.Registers() || track_checksum) {
                 ApplyGraphicsRegisterPacket(regs, header, gfx_reg_checksum, dirty_blocks, track_checksum);
             }
             // DmaData to 0x3022C does nothing here (skipped below): no need to wait.
-            if (rasterizer && !route.pipelined &&
+            if (rasterizer && !route.Pipelined() &&
                 !(opcode == PM4ItOpcode::DmaData &&
                   reinterpret_cast<const PM4DmaData*>(header)->dst_addr_lo == 0x3022C)) {
                 rasterizer->DrainDrawPipe(static_cast<u32>(opcode));

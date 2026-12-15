@@ -93,6 +93,14 @@ public final class GameActivity extends Activity {
         File logDir=new File(getFilesDir(),"tlou");
         if(!logDir.isDirectory()&&!logDir.mkdirs())throw new java.io.IOException("Falha ao criar pasta dos logs");
         logFile=RunLog.runtime(this);
+        // Inspect before rotation. A later CPU crash must not hide the previous GPU loss.
+        android.content.SharedPreferences recoveryPrefs=getSharedPreferences("tlou",MODE_PRIVATE);
+        String selectedDriver=recoveryPrefs.getString("driver_path","");
+        if(selectedDriver!=null && !selectedDriver.isEmpty() &&
+                (SparseRecovery.matches(logFile,selectedDriver) ||
+                 SparseRecovery.matches(new File(logDir,"runtime-previous.log"),selectedDriver))) {
+            recoveryPrefs.edit().putString("sparse_loss_driver",selectedDriver).apply();
+        }
         if(logFile.exists()){ File previous=new File(logDir,"runtime-previous.log"); previous.delete(); logFile.renameTo(previous); }
         RunLog.rotateShaderCaptures(this);
         try(FileOutputStream out=new FileOutputStream(logFile)){out.write("TLOU runtime: aguardando inicialização do processo\n".getBytes(StandardCharsets.UTF_8));}
@@ -456,6 +464,12 @@ public final class GameActivity extends Activity {
                 File custom=new File(driver);
                 if(!custom.isFile()) throw new IllegalStateException("Driver selecionado ausente; selecione outro driver no menu");
                 DriverArchive.validateLibrary(custom);
+                if(driver.equals(getSharedPreferences("tlou",MODE_PRIVATE)
+                        .getString("sparse_loss_driver",""))) {
+                    env.put("TLOU_RECOVER_SPARSE_LOSS","1");
+                    env.put("GOW3_DENSE_ARENA_PAGE_MB","16");
+                    RunLog.write(this,"Recuperação de perda da GPU em bindSparse • arenas densas de 16 MiB");
+                }
                 if(custom.getName().toLowerCase(java.util.Locale.ROOT).contains("pan")) {
                     if(!MaliSupport.eligible()) throw new IllegalStateException("Unsupported PanVK device");
                     MaliSupport.configure(env);

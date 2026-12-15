@@ -30,7 +30,7 @@
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/buffer_cache/fault_manager.h"
 #include "video_core/buffer_cache/range_set.h"
-#include "video_core/buffer_cache/tlou_gpu_dirty_memo.h"
+#include "video_core/buffer_cache/tlou_packed_ranges.h"
 #include "video_core/buffer_cache/gpu_range_cache_index.h"
 #include "video_core/buffer_cache/tlou_resident_hit_cache.h"
 #include "video_core/buffer_cache/tlou_readback_watch_gate.h"
@@ -226,7 +226,7 @@ public:
         if (!MayBeGpuWritten(address, size)) {
             return false;
         }
-        // Experimental, disabled by default pending device A/B.
+        // Exact cache only within one 64 KiB guest window.
         if (GpuDirtyMemoEnabled() && size && address < (u64{1} << ADDRESS_SPACE_BITS) &&
             size <= (u64{1} << ADDRESS_SPACE_BITS) - address) {
             return gpu_dirty_memo.query<true>(address, size, gpu_ranges_mutex,
@@ -522,11 +522,11 @@ private:
     std::unique_ptr<std::atomic<u64>[]> gpu_window_bits{new std::atomic<u64>[GpuWindowBits / 64]{}};
     /// gow3: held exclusively while gpu_modified_ranges changes, shared by IsRangeGpuWrittenShared.
     mutable std::shared_mutex gpu_ranges_mutex;
-    Detail::CleanRangeEpoch gpu_dirty_memo;
+    Detail::PackedRanges gpu_dirty_memo;
     static bool GpuDirtyMemoEnabled() {
         static const bool enabled = [] {
             const char* env = std::getenv("GOW3_GPU_DIRTY_MEMO");
-            return env && env[0] == '1';
+            return !env || env[0] != '0';
         }();
         return enabled;
     }

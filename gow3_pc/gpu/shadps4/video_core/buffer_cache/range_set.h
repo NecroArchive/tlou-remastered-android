@@ -113,6 +113,20 @@ struct RangeSet {
         return m_ranges.size();
     }
 
+    bool CleanGap(VAddr a, size_t n, VAddr& lo, VAddr& hi) const {
+        if (!n) {lo=a;hi=a;return true;}
+        auto it=m_ranges.upper_bound(a);
+        lo=0;
+        if(it!=m_ranges.begin()){
+            auto prev=std::prev(it);
+            if(prev->second>a){lo=prev->first;hi=prev->second;return false;}
+            lo=prev->second;
+        }
+        hi=it==m_ranges.end()?~VAddr(0):it->first;
+        if(hi<a+n){lo=it->first;hi=it->second;return false;}
+        return true;
+    }
+
     bool Intersects(VAddr base_address, size_t size) const {
         if (size == 0) {
             return false;

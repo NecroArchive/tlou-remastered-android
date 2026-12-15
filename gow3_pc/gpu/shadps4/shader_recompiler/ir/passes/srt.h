@@ -39,6 +39,13 @@ inline const void* SrtWalkerCode(PFN_SrtWalker walker) {
     return SrtProgramCode(walker.program);
 }
 #endif
+inline const void* SrtWalkerIdentity(PFN_SrtWalker walker) noexcept {
+#ifdef ARCH_X86_64
+    return reinterpret_cast<const void*>(walker);
+#else
+    return walker.program;
+#endif
+}
 PFN_SrtWalker RegisterWalkerCode(const u8* ptr, size_t size);
 
 struct PersistentSrtInfo {

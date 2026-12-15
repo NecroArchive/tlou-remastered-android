@@ -4448,12 +4448,18 @@ const Rasterizer::SrtPlan& Rasterizer::SrtPlanFor(const Shader::Info& info) {
     // gow3 20 Oct 2026 (laptop CPUs): the map lookup on every walk was ~1% of the GPU command
     // thread on a Ryzen 7840HS (NVIDIA GPU and 780M). Plans are never erased and the
     // map's nodes do not move, so a small cache of plan addresses by walker is safe.
-    const void* walker = Shader::SrtWalkerCode(srt.walker_func);
+    const void* walker = Shader::SrtWalkerIdentity(srt.walker_func);
     const auto tag = reinterpret_cast<uintptr_t>(walker) >> 4;
     auto& memo = srt_plan_memo[(tag ^ (tag >> 7)) & (SrtPlanMemoSize - 1)];
     if (memo.first == walker && memo.second) {
         return *memo.second;
     }
+    return SrtPlanMiss(info, walker, memo);
+}
+
+const Rasterizer::SrtPlan& Rasterizer::SrtPlanMiss(const Shader::Info& info,
+        const void* walker, std::pair<const void*, const SrtPlan*>& memo) {
+    const auto& srt = info.srt_info;
     auto [it, inserted] = srt_plans.try_emplace(walker);
     auto& plan = it->second;
     if (!inserted) {

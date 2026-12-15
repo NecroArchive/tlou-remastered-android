@@ -651,6 +651,8 @@ private:
     std::array<std::pair<const void*, const SrtPlan*>, SrtPlanMemoSize> srt_plan_memo{};
     void SyncSrtSlow(const Shader::Info& info, const SrtPlan& plan);
     const SrtPlan& SrtPlanFor(const Shader::Info& info);
+    const SrtPlan& SrtPlanMiss(const Shader::Info& info, const void* walker,
+                              std::pair<const void*, const SrtPlan*>& memo);
     /// Guest address of each plan table for this user data (0: unknown), without downloads.
     void ResolveSrtTables(const SrtPlan& plan, const Shader::Info& info, VAddr* address);
 public:

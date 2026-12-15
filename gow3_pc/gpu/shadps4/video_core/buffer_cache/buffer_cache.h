@@ -30,6 +30,7 @@
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/buffer_cache/fault_manager.h"
 #include "video_core/buffer_cache/range_set.h"
+#include "video_core/buffer_cache/tlou_gpu_dirty_memo.h"
 #include "video_core/buffer_cache/gpu_range_cache_index.h"
 #include "video_core/buffer_cache/tlou_resident_hit_cache.h"
 #include "video_core/buffer_cache/tlou_readback_watch_gate.h"
@@ -224,6 +225,16 @@ public:
     [[nodiscard]] bool IsRangeGpuWrittenShared(VAddr address, u64 size) const {
         if (!MayBeGpuWritten(address, size)) {
             return false;
+        }
+        // Experimental, disabled by default pending device A/B.
+        if (GpuDirtyMemoEnabled() && size && address < (u64{1} << ADDRESS_SPACE_BITS) &&
+            size <= (u64{1} << ADDRESS_SPACE_BITS) - address) {
+            return gpu_dirty_memo.query<true>(address, size, gpu_ranges_mutex,
+                [&](u64& lo, u64& hi) {
+                    VAddr l=0, h=0;
+                    const bool clean=gpu_modified_ranges.CleanGap(address,size,l,h);
+                    lo=l;hi=h;return clean;
+                });
         }
         std::shared_lock lock{gpu_ranges_mutex};
         return gpu_modified_ranges.Intersects(address, size);
@@ -506,6 +517,14 @@ private:
     std::unique_ptr<std::atomic<u64>[]> gpu_window_bits{new std::atomic<u64>[GpuWindowBits / 64]{}};
     /// gow3: held exclusively while gpu_modified_ranges changes, shared by IsRangeGpuWrittenShared.
     mutable std::shared_mutex gpu_ranges_mutex;
+    Detail::CleanRangeEpoch gpu_dirty_memo;
+    static bool GpuDirtyMemoEnabled() {
+        static const bool enabled = [] {
+            const char* env = std::getenv("GOW3_GPU_DIRTY_MEMO");
+            return env && env[0] == '1';
+        }();
+        return enabled;
+    }
     void GpuRangesAdd(VAddr address, u64 size) {
         std::unique_lock lock{gpu_ranges_mutex};
         // gow3 20 Oct 2026 (laptop CPUs): a game may dispatch ~1,300 compute jobs a frame,
@@ -541,6 +560,7 @@ private:
         // Publish all conservative GPU-written windows BEFORE adding the
         // interval to gpu_modified_ranges. Keeping this under its write lock
         // ensures lock-free MayBeGpuWritten never misses a published range.
+        if (GpuDirtyMemoEnabled()) gpu_dirty_memo.before_add(address, size);
         Detail::MarkGpuWriteWindows(gpu_window_bits.get(), GpuWindowBits, address, size);
         gpu_modified_ranges.Add(address, size);
         if (size) {
@@ -597,6 +617,7 @@ private:
     u64 urgent_value = 0;
     void GpuRangesSubtract(VAddr address, u64 size) {
         std::unique_lock lock{gpu_ranges_mutex};
+        if (GpuDirtyMemoEnabled()) gpu_dirty_memo.before_add(address, size);
         gpu_modified_ranges.Subtract(address, size);
         // Cached adds that overlap the subtracted range are no longer whole.
         // The 1 MiB bucket index only returns POSSIBLE overlaps: perform the

@@ -8,7 +8,11 @@ permissions:
   contents: read
 jobs:
   qemu:
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
@@ -20,6 +24,7 @@ jobs:
             gow3_pc/tests
             gow3_pc/gpu/shadps4/shader_recompiler/tlou_user_words.h
       - name: Install ARM64 cross compiler and QEMU user
+        if: runner.arch == 'X64'
         run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends qemu-user g++-aarch64-linux-gnu libc6-dev-arm64-cross
       - name: Compare verified #51 headers with experimental candidate
         shell: bash
@@ -329,18 +334,22 @@ jobs:
           for(int pattern=0;pattern<3;++pattern){Bitmap b{};for(int i=0;i<32;++i)MarkGpuWriteWindows(b.data(),N,r()%(N<<16),64);for(int pass=0;pass<4;++pass){auto t=Clock::now();U sum=0;for(auto q:queries){U addr=(q.addr%(N<<16)),size=pattern==0?64:pattern==1?65536:4*1024*1024;sum+=query(b,addr,size);}auto dt=std::chrono::duration<double,std::nano>(Clock::now()-t).count()/queries.size();printf("bitmap,%d,0,%d,%.3f,%llu\n",pattern,pass,dt,(unsigned long long)sum);}}}
           int main(int argc,char**){if(argc==1)verify();else bench();}
           CPP
-          qemu-aarch64 --version
-          aarch64-linux-gnu-g++ --version
-          aarch64-linux-gnu-g++ -std=c++20 -O3 -static -pthread -UNDEBUG -Iout/qemu/base out/qemu/test.cpp -o out/qemu/base-test
-          aarch64-linux-gnu-g++ -std=c++20 -O3 -static -pthread -UNDEBUG -DCANDIDATE -Iout/qemu/new out/qemu/test.cpp -o out/qemu/new-test
+          if [[ $(uname -m) == aarch64 ]]; then
+            compiler=g++; arm_run=()
+          else
+            compiler=aarch64-linux-gnu-g++; arm_run=(qemu-aarch64 -cpu cortex-a76); qemu-aarch64 --version
+          fi
+          $compiler --version
+          $compiler -std=c++20 -O3 -static -pthread -UNDEBUG -Iout/qemu/base out/qemu/test.cpp -o out/qemu/base-test
+          $compiler -std=c++20 -O3 -static -pthread -UNDEBUG -DCANDIDATE -Iout/qemu/new out/qemu/test.cpp -o out/qemu/new-test
           file out/qemu/{base,new}-test
           for mode in base new; do
-            timeout 150 qemu-aarch64 -cpu cortex-a76 out/qemu/$mode-test | tee out/qemu/$mode-parity.txt
+            timeout 150 "${arm_run[@]}" out/qemu/$mode-test | tee out/qemu/$mode-parity.txt
           done
           for i in 1 2 3; do
             if ((i%2)); then modes="base new"; else modes="new base"; fi
             for mode in $modes; do
-              timeout 100 qemu-aarch64 -cpu cortex-a76 out/qemu/$mode-test bench > out/qemu/$mode-$i.csv
+              timeout 100 "${arm_run[@]}" out/qemu/$mode-test bench > out/qemu/$mode-$i.csv
             done
           done
           cat > out/qemu/report.py <<'PY'
@@ -479,12 +488,12 @@ jobs:
           for mode in base new; do
             flags=()
             if [[ $mode == new ]]; then flags=(-DCANDIDATE); fi
-            aarch64-linux-gnu-g++ -std=c++20 -O3 -static -pthread -D__ANDROID__ -UNDEBUG "${flags[@]}" -Iout/qemu/$mode out/qemu/combined.cpp -o out/qemu/$mode-combined
+            $compiler -std=c++20 -O3 -static -pthread -D__ANDROID__ -UNDEBUG "${flags[@]}" -Iout/qemu/$mode out/qemu/combined.cpp -o out/qemu/$mode-combined
           done
           for i in 1 2 3; do
             if ((i%2)); then modes="base new"; else modes="new base"; fi
             for mode in $modes; do
-              timeout 120 qemu-aarch64 -cpu cortex-a76 out/qemu/$mode-combined > out/qemu/$mode-combined-$i.txt
+              timeout 120 "${arm_run[@]}" out/qemu/$mode-combined > out/qemu/$mode-combined-$i.txt
             done
           done
           python3 - <<'PY'
@@ -504,7 +513,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: tlou-qemu-validation-v3
+          name: tlou-qemu-validation-v3-${{ matrix.runner }}
           path: |
             out/qemu/*.csv
             out/qemu/*.txt

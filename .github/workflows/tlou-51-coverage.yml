@@ -21,6 +21,12 @@ jobs:
             gow3_pc/tests/coverage51
       - if: runner.arch == 'X64'
         run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends qemu-user g++-aarch64-linux-gnu libc6-dev-arm64-cross
+      - name: Check page logic under ASan and UBSan
+        if: runner.arch == 'X64'
+        working-directory: gow3_pc/tests/coverage51
+        run: |
+          g++ -std=c++20 -O1 -I../../gpu/shadps4 -fsanitize=address,undefined -fno-sanitize-recover=all page.cpp -o sanitizer
+          ./sanitizer > /dev/null
       - name: Compare same sequence in five modes
         working-directory: gow3_pc/tests/coverage51
         shell: bash

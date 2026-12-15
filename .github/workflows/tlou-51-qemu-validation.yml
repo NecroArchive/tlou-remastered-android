@@ -17,6 +17,8 @@ jobs:
           sparse-checkout: |
             gow3_pc/gpu/shadps4/video_core/buffer_cache
             gow3_pc/gpu/shadps4/video_core/renderer_vulkan
+            gow3_pc/tests
+            gow3_pc/gpu/shadps4/shader_recompiler/tlou_user_words.h
       - name: Install ARM64 cross compiler and QEMU user
         run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends qemu-user g++-aarch64-linux-gnu libc6-dev-arm64-cross
       - name: Compare verified #51 headers with experimental candidate
@@ -230,6 +232,65 @@ jobs:
                       return slot >= first;
                   });''')
           PY
+          cat >> out/qemu/optimize.py <<'PY'
+          
+          # v3: walk exact cyclic order directly, with no callback on candidates
+          # before the hint until the suffix has been exhausted.
+          replace(G,'''    template <class Fn>
+              void ForCandidates''','''    template<class Pred>
+              std::size_t FirstCyclic(std::size_t count, std::size_t hint,
+                                      std::uint64_t address, std::uint64_t size,
+                                      Pred&& pred) const {
+                  const auto mask = BucketMask(address, size);
+                  if (!mask) return count;
+                  const auto& first = bucket_slots[std::countr_zero(mask)];
+                  const auto extra_mask = mask & (mask - 1);
+                  const auto get = [&](std::size_t i) {
+                      auto bits = first[i];
+                      for (auto extra = extra_mask; extra; extra &= extra - 1)
+                          bits |= bucket_slots[std::countr_zero(extra)][i];
+                      return bits;
+                  };
+                  const auto scan = [&](std::size_t word, std::uint64_t bits) {
+                      while (bits) {
+                          const auto slot = word * 64 + std::countr_zero(bits);
+                          if (slot < count && pred(slot)) return slot;
+                          bits &= bits - 1;
+                      }
+                      return count;
+                  };
+                  const auto word = hint >> 6;
+                  const auto shift = hint & 63;
+                  const auto initial = get(word);
+                  auto result = scan(word, initial & (UINT64_MAX << shift));
+                  if (result != count) return result;
+                  for (std::size_t i = word + 1; i < (count + 63) / 64; ++i) {
+                      result = scan(i, get(i));
+                      if (result != count) return result;
+                  }
+                  for (std::size_t i = 0; i < word; ++i) {
+                      result = scan(i, get(i));
+                      if (result != count) return result;
+                  }
+                  return scan(word, initial & ((std::uint64_t{1} << shift) - 1));
+              }
+          
+              template <class Fn>
+              void ForCandidates''')
+          replace(P,'''        std::uint32_t best = count;
+                  index.AnyPrefix(writes.size(), begin, Span(begin, end), [&](std::size_t slot) {
+                      if (slot >= count || (slot < first && best != count)) return false;
+                      const auto& write = writes[slot];
+                      if (begin > write.end || write.begin > end) return false;
+                      best = static_cast<std::uint32_t>(slot);
+                      return slot >= first;
+                  });''','''        const auto best = static_cast<std::uint32_t>(
+                      index.FirstCyclic(writes.size(), first, begin, Span(begin, end),
+                          [&](std::size_t slot) {
+                              const auto& w = writes[slot];
+                              return begin <= w.end && w.begin <= end;
+                          }));''')
+          PY
           python3 out/qemu/optimize.py out/qemu/new
           cat > out/qemu/test.cpp <<'CPP'
           #include <algorithm>
@@ -300,12 +361,153 @@ jobs:
            print(*k,round(a,3),round(b,3),round((a-b)/a*100,2),True,sep=",")
           PY
           python3 out/qemu/report.py | tee out/qemu/summary.txt
+          # Use the production wait helper, with ARM yield instructions on Linux/QEMU.
+          for mode in base new; do
+            cp "$src/video_core/renderer_vulkan/tlou_host_copy_wait.h" "out/qemu/$mode/video_core/renderer_vulkan/"
+            cp "$src/video_core/renderer_vulkan/tlou_command_hot.h" "out/qemu/$mode/video_core/renderer_vulkan/"
+          done
+          cat > out/qemu/combined.cpp <<'CPP'
+          #include <array>
+          #include <atomic>
+          #include <cassert>
+          #include <chrono>
+          #include <cstdint>
+          #include <cstdio>
+          #include <cstring>
+          #include <random>
+          #include <thread>
+          #include <vector>
+          #include "video_core/renderer_vulkan/tlou_host_copy_wait.h"
+          #include "video_core/renderer_vulkan/tlou_command_hot.h"
+          #include "video_core/renderer_vulkan/tlou_pending_write_index.h"
+          using U=std::uint64_t;
+          using namespace Vulkan::Detail;
+          using namespace std::chrono;
+          struct Node {int parent; unsigned offset,extent; bool dynamic;};
+          struct W {U begin,end,position;};
+          using Index=PendingWriteIndex<W>;
+          struct Cmd { unsigned plan,table,dirty; U addr; };
+          struct World {
+              std::array<U,4096> tables{};
+              std::array<std::atomic<U>,64> bitmap{};
+              std::array<std::array<Node,3>,128> plans{};
+              std::array<unsigned,128> lengths{};
+              std::vector<Cmd> trace;
+              explicit World(int count,int locality,int dirty) {
+                  std::mt19937 r(20161215+locality+dirty);
+                  for(unsigned i=0;i<tables.size();++i) tables[i]=reinterpret_cast<U>(&tables[(i+17)%tables.size()]);
+                  for(unsigned i=0;i<plans.size();++i){
+                      lengths[i]=1+i%3;
+                      for(unsigned j=0;j<3;++j)plans[i][j]={j?int(j-1):-1,0,8,false};
+                  }
+                  for(int i=0;i<count;++i)trace.push_back({r()%128,(r()%100<locality)?r()%8:r()%4096,r()%100<unsigned(dirty),U(r()%4096)<<16});
+              }
+          };
+          bool query(World& w,U a,U n){
+          #ifdef CANDIDATE
+              return VideoCore::Detail::AnyGpuWriteWindows(w.bitmap.data(),4096,a,n);
+          #else
+              if(!n)return false;
+              const U f=a>>16,l=(a+n-1)>>16;if(l>=4096)return true;
+              for(U b=f;b<=l;++b)if(w.bitmap[b>>6].load(std::memory_order_relaxed)&(1ull<<(b&63)))return true;
+              return false;
+          #endif
+          }
+          // No GPU simulation credit: only executed CPU operations, actual
+          // sequence acquire/release and actual copy bytes. Delays are not invented.
+          struct Batch {unsigned end; U seq;};
+          static U frame(World& w,int light,int ncmd,int nfence,int ncopy,int repeat) {
+              std::atomic<U> complete{0},publish{0},ack{0};
+              std::array<Batch,64> batches{};
+              std::array<std::array<unsigned char,256>,64> source{},dest{};
+              std::array<unsigned char,256> ref{};
+              for(unsigned i=0;i<64;++i)for(unsigned j=0;j<256;++j)source[i][j]=i+j;
+              U checksum=0;Index idx;std::vector<W> pending;pending.reserve(256);
+              std::thread rec([&]{
+                  for(U seq=1;seq<=U(nfence*repeat);++seq){
+                      auto p=publish.load(std::memory_order_acquire);
+                      while(p<seq){publish.wait(p,std::memory_order_acquire);p=publish.load(std::memory_order_acquire);}
+                      const auto b=batches[seq%64];assert(b.seq==seq);
+                      for(int j=0;j<ncopy;++j){auto k=(b.end+j)%64;std::memcpy(dest[k].data(),source[k].data(),256);}
+                      complete.store(seq,std::memory_order_release);complete.notify_all();
+                  }
+              });
+              for(int rep=0;rep<repeat;++rep){
+                  pending.clear();idx.Rebuild(pending);
+                  unsigned cursor=0;
+                  for(int f=0;f<nfence;++f){
+                      const U seq=rep*nfence+f+1;
+                      const unsigned end=w.trace.size()*(f+1)/nfence;
+                      batches[seq%64]={end,seq};
+                      publish.store(seq,std::memory_order_release);publish.notify_one();
+                      for(;cursor<end;++cursor){
+                          const auto c=w.trace[cursor];
+                          U root=reinterpret_cast<U>(&w.tables[c.table]);
+                          const auto nodes=std::span<const Node>{w.plans[c.plan].data(),w.lengths[c.plan]};
+                          checksum+=CleanSrt(nodes,std::as_bytes(std::span{&root,1}),
+                              [&](U a,U n){const U base=reinterpret_cast<U>(w.tables.data());return a>=base&&a+n<=base+sizeof(w.tables);},
+                              [&](U a,U n){return c.dirty && query(w,c.addr,n);});
+                          if(light && cursor%7==0){
+                              if(pending.size()>=192){pending.erase(pending.begin(),pending.begin()+128);idx.Rebuild(pending);}
+                              pending.push_back({c.addr,c.addr+64,U(cursor)});idx.Append(pending);
+                              if(idx.CanQuery(pending.size()))checksum+=idx.FirstOverlap(pending, cursor%pending.size(),c.addr,c.addr+64).value_or(0);
+                          }
+                          if(cursor%9==0)VideoCore::Detail::MarkGpuWriteWindows(w.bitmap.data(),4096,c.addr,64);
+                          checksum+=query(w,c.addr,64);
+                      }
+                      WaitForHostCopySequence(complete,seq,true);
+                      for(int j=0;j<ncopy;++j){auto k=(end+j)%64;assert(dest[k]==source[k]);checksum+=dest[k][0];}
+                  }
+              }
+              rec.join();return checksum;
+          }
+          int main(){
+              // Number of SRT calls/frame derived from stable #51 logs. Number of
+              // writes, table shape and locality are controlled sensitivities.
+              for(int light:{0,1})for(int locality:{50,90,99})for(int dirty:{0,5,30}){
+                  const int srt=light?2621:4910,cmd=light?1814:3635,fences=light?2:7;
+                  for(int p=0;p<5;++p){
+                      World w(srt,locality,dirty);
+                      auto t=steady_clock::now();
+                      auto sum=frame(w,light,cmd,fences,16,16);
+                      double ms=duration<double,std::milli>(steady_clock::now()-t).count()/16;
+                      printf("mixed,%d,%d,%d,%d,%.6f,%llu\n",light,locality,dirty,p,ms,(unsigned long long)sum);
+                  }
+              }
+          }
+          CPP
+          for mode in base new; do
+            flags=()
+            if [[ $mode == new ]]; then flags=(-DCANDIDATE); fi
+            aarch64-linux-gnu-g++ -std=c++20 -O3 -static -pthread -D__ANDROID__ -UNDEBUG "${flags[@]}" -Iout/qemu/$mode out/qemu/combined.cpp -o out/qemu/$mode-combined
+          done
+          for i in 1 2 3; do
+            if ((i%2)); then modes="base new"; else modes="new base"; fi
+            for mode in $modes; do
+              timeout 120 qemu-aarch64 -cpu cortex-a76 out/qemu/$mode-combined > out/qemu/$mode-combined-$i.txt
+            done
+          done
+          python3 - <<'PY'
+          import glob,statistics,collections
+          v=collections.defaultdict(list);c=collections.defaultdict(set)
+          for f in glob.glob("out/qemu/*-combined-*.txt"):
+            mode=f.split("/")[-1].split("-")[0]
+            for l in open(f):
+              _,light,locality,dirty,p,ms,check=l.strip().split(",")
+              if p=="0": continue
+              k=(light,locality,dirty); v[mode,k].append(float(ms));c[k].add(check)
+          for k in sorted(c):
+            assert len(c[k])==1,(k,c[k])
+            a=statistics.median(v["base",k]);b=statistics.median(v["new",k])
+            print("combined",*k,round(a,6),round(b,6),round(a-b,6),round(100*(a-b)/a,2),sep=",")
+          PY
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: tlou-qemu-validation-v2
+          name: tlou-qemu-validation-v3
           path: |
             out/qemu/*.csv
             out/qemu/*.txt
             out/qemu/*.py
             out/qemu/test.cpp
+            out/qemu/combined.cpp

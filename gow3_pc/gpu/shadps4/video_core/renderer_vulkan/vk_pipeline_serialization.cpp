@@ -1303,6 +1303,7 @@ void PipelineCache::WarmUp(const std::function<void(u32, u32)>& progress) {
         pool->Wait(report);
         warmup_pool = nullptr;
         // Every slot was reserved by the loaders; the ones whose build failed stay out.
+        recent_graphics.Clear();
         for (auto& [key, pipeline] : warmup_graphics) {
             graphics_pipelines[key] = std::move(pipeline);
         }
@@ -1912,6 +1913,12 @@ bool Info::Deserialize(Serialization::Archive& ar) {
 
     info.Read(this, sizeof(Shader::InfoPersistent));
     info.Read(flattened_ud_buf);
+    if (buffers.size() > NUM_BUFFERS || images.size() > NUM_IMAGES ||
+        samplers.size() > NUM_SAMPLERS) return false;
+    // Older caches wrote padding in place of contiguous_words.
+    for (auto& desc : buffers) desc.sharp_fetch.PlanFetch();
+    for (auto& desc : images) desc.sharp_fetch.PlanFetch();
+    for (auto& desc : samplers) desc.sharp_fetch.PlanFetch();
 
     return srt_info.Deserialize(ar);
 }

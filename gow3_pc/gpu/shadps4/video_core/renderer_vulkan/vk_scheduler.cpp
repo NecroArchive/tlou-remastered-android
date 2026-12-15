@@ -435,11 +435,11 @@ void Scheduler::KickRecording(bool force) {
 #ifdef __ANDROID__
         // Publish an outstanding copy at a safe draw boundary before the
         // guest fence. Do not create extra chunks if the recorder is busy.
-        static const bool early_copy = tlou_aot_cortex_render_enabled();
-        if (record_chunk->PublicationSize() < 8 * 1024 ||
+        // Give short copy batches a head start at a safe boundary on
+        // every Android GPU. Keep the exact fence sequence and busy guard.
+        if (record_chunk->PublicationSize() < 4 * 1024 ||
             host_copies_done.load(std::memory_order_acquire) >= host_copies_issued ||
-            recorder_outstanding.load(std::memory_order_acquire) ||
-            !early_copy)
+            recorder_outstanding.load(std::memory_order_acquire))
             return;
 #else
         return;

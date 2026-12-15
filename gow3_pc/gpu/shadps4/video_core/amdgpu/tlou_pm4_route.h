@@ -5,7 +5,9 @@
 namespace AmdGpu::Detail {
 struct Pm4Route {
     std::uint32_t base{};
-    bool set{}, draw{};
+    bool set{}, draw{}, registers{}, pipelined{};
+    // 2^22 packets per report. The two fields cannot carry.
+    std::uint64_t counts{};
 };
 // The opcode field is exactly eight bits. A single lookup supplies both
 // the register bank and the counters, even when checksums require replay.
@@ -19,6 +21,10 @@ constexpr auto Pm4Routes() {
     t[unsigned(Op::DrawIndex2)].draw = true;
     t[unsigned(Op::DrawIndexAuto)].draw = true;
     t[unsigned(Op::DrawIndexOffset2)].draw = true;
+    for (auto& r : t) {
+        r.registers = r.set || r.draw;
+        r.counts = std::uint64_t(r.set) | (std::uint64_t(r.draw) << 32);
+    }
     return t;
 }
 }

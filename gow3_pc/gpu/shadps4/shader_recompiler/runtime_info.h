@@ -4,6 +4,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cstring>
 #include <span>
 #include "common/types.h"
 #include "shader_recompiler/frontend/tessellation.h"
@@ -236,7 +237,11 @@ struct HwFragmentRuntimeInfo {
     bool motion_vectors{false};
 
     bool operator==(const HwFragmentRuntimeInfo& other) const noexcept {
-        return std::ranges::equal(color_buffers, other.color_buffers) &&
+        // Equal object representations imply equal integral fields. Padding
+        // differences must still go through the field-wise comparison.
+        return (std::memcmp(color_buffers.data(), other.color_buffers.data(),
+                            sizeof(PsColorBuffer) * color_buffers.size()) == 0 ||
+                std::ranges::equal(color_buffers, other.color_buffers)) &&
                en_flags == other.en_flags && addr_flags == other.addr_flags &&
                num_inputs == other.num_inputs && z_export_format == other.z_export_format &&
                num_samples == other.num_samples && mrtz_mask == other.mrtz_mask &&
@@ -244,8 +249,9 @@ struct HwFragmentRuntimeInfo {
                dual_source_blending == other.dual_source_blending &&
                clip_distance_emulation == other.clip_distance_emulation &&
                motion_vectors == other.motion_vectors &&
-               std::ranges::equal(inputs.begin(), inputs.begin() + num_inputs, other.inputs.begin(),
-                                  other.inputs.begin() + num_inputs);
+               (std::memcmp(inputs.data(), other.inputs.data(), num_inputs * sizeof(PsInput)) == 0 ||
+                std::ranges::equal(inputs.begin(), inputs.begin() + num_inputs, other.inputs.begin(),
+                                   other.inputs.begin() + num_inputs));
     }
 };
 

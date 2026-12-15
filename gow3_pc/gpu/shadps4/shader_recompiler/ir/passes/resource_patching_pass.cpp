@@ -198,6 +198,7 @@ SharpFetch<T> ConstructSharpFetch(const SharpReference& sharp) {
             sharp_fetch.load_mask |= (1 << i);
         }
     }
+    sharp_fetch.PlanFetch();
     return sharp_fetch;
 }
 

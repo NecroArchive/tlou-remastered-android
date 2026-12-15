@@ -3,6 +3,7 @@
 
 #include "video_core/tlou_render_policy.h"
 #include <format>
+#include <bit>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
@@ -1283,6 +1284,22 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
         const bool valid_key = RefreshGraphicsKey(sel);
         sync_compile = false; // same post-call state as the legacy SyncReset
         if (valid_key) {
+            auto& recent = recent_graphics.Slot(sel.graphics_key);
+            const bool matched = recent && recent->GetGraphicsKey() == sel.graphics_key;
+#ifdef __ANDROID__
+            static thread_local u32 probes = 0, hits = 0;
+            hits += matched;
+            if (++probes == 262144) {
+                std::printf("TLOU graphics exact lookup: probes=%u hits=%u\n", probes, hits);
+                hits = probes = 0;
+            }
+#endif
+            if (matched) {
+                const auto* hit = recent->Failed() ? nullptr : recent;
+                if (hit) hit->last_use = scheduler.CurrentTick();
+                NoteWarmupOrder();
+                return hit;
+            }
             if (const auto found = graphics_pipelines.find(sel.graphics_key);
                 found != graphics_pipelines.end() && found->second) {
                 // Failed cached pipelines return null, exactly as the full
@@ -1290,6 +1307,8 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
                 const GraphicsPipeline* pipeline =
                     found->second->Failed() ? nullptr : found->second.get();
                 if (pipeline) {
+                    // Admit only exact map-key copies, including padding.
+                    if (pipeline->GetGraphicsKey() == sel.graphics_key) recent = pipeline;
                     pipeline->last_use = scheduler.CurrentTick();
                 }
                 NoteWarmupOrder();
@@ -1637,7 +1656,7 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
     // Only potentially animated G-buffer draws may use the extra motion attachment. The
     // ordinary stage variant is needed first to inspect the vertex shader's resources.
     bool motion_possible = false;
-    {
+    if (Shader::MotionVectors::positions_address != 0) {
         u32 bound = 0;
         for (s32 cb = 0; cb < AmdGpu::NUM_COLOR_BUFFERS && !skip_cb_binding; ++cb) {
             bound += (regs.color_buffers[cb] && regs.color_target_mask.GetMask(cb)) ? 1 : 0;
@@ -1657,9 +1676,12 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
     sel.motion = false;
 
     // First pass to fill render target information needed by shader recompiler
-    for (s32 cb = 0; cb < AmdGpu::NUM_COLOR_BUFFERS && !skip_cb_binding; ++cb) {
+    // Consume nonempty RGBA nibbles in the same attachment order.
+    for (u32 targets = skip_cb_binding ? 0u : regs.color_target_mask.raw; targets;) {
+        const u32 cb = std::countr_zero(targets) / 4;
+        targets &= ~(0xfu << (cb * 4));
         const auto& col_buf = regs.color_buffers[cb];
-        if (!col_buf || !regs.color_target_mask.GetMask(cb)) {
+        if (!col_buf) {
             // No attachment bound or writing to it is disabled.
             continue;
         }
@@ -2494,6 +2516,7 @@ std::optional<vk::ShaderModule> PipelineCache::ReplaceShader(vk::ShaderModule mo
         for (auto& key : pipeline_keys) {
             if (std::holds_alternative<GraphicsPipelineKey>(key)) {
                 auto& graphics_key = std::get<GraphicsPipelineKey>(key);
+                recent_graphics.Clear();
                 graphics_pipelines.erase(graphics_key);
             } else if (std::holds_alternative<ComputePipelineKey>(key)) {
                 auto& compute_key = std::get<ComputePipelineKey>(key);

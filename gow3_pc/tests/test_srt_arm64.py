@@ -69,6 +69,12 @@ class Arm64Srt(unittest.TestCase):
     def test_dynamic_pointer_and_multiple_roots(self):
         self.execute([MAGIC,USER,2,IMM,3,SUB,DYN_PUSH,COPY,2,16,IMM,8,DYN_PUSH,COPY,3,17,POP,POP,PUSH,0,COPY,1,18,POP,END])
 
+    def test_contiguous_and_partial_runs(self):
+        for src,dst,n in [(0,16,4),(2,18,6),(3,17,7),(4,32,32),(252,252,4),(254,254,2)]:
+            ops=[v for i in range(n) for v in (COPY,src+i,dst+i)]
+            self.execute([MAGIC,PUSH,0,*ops,POP,END])
+        self.execute([MAGIC,PUSH,0,COPY,0,20,COPY,1,21,COPY|0x80000000,2,22,COPY,3,23,POP,END])
+
     def test_malformed_cache_programs(self):
         for program in [[],[MAGIC],[MAGIC,POP,END],[MAGIC,IMM,1,END],[MAGIC,PUSH,0,END],[MAGIC,USER,16,NOT,DYN_COPY,16,END],[MAGIC,999,END],[MAGIC,PUSH,0,COPY],[MAGIC,END,END]]:
             with self.subTest(program=program): self.assertEqual(self.result(program),{})

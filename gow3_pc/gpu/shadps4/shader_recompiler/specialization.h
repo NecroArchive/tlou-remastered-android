@@ -197,6 +197,14 @@ struct StageSpecialization {
                 continue; // exactly as ForEachSharp's empty specialization
             }
             current_has_binding = true;
+            // For a linear unformatted buffer only these three fields
+            // participate in BufferSpecialization::operator==.
+            if (!desc.is_formatted && !sharp.swizzle_enable) {
+                const auto& saved = buffers[i];
+                if (saved.is_formatted || saved.swizzle_enable ||
+                    saved.stride != sharp.GetStride()) return false;
+                continue;
+            }
             BufferSpecialization fresh{};
             fresh.stride = sharp.GetStride();
             fresh.is_formatted = desc.is_formatted;
@@ -250,6 +258,14 @@ struct StageSpecialization {
             const auto sharp = desc.GetSharp(current, flat);
             if (!sharp) continue;
             fresh_bits.set(binding);
+            // For a linear unformatted buffer only these three fields
+            // participate in BufferSpecialization::operator==.
+            if (!desc.is_formatted && !sharp.swizzle_enable) {
+                const auto& saved = buffers[i];
+                if (saved.is_formatted || saved.swizzle_enable ||
+                    saved.stride != sharp.GetStride()) return false;
+                continue;
+            }
             BufferSpecialization fresh{};
             fresh.stride = sharp.GetStride();
             fresh.is_formatted = desc.is_formatted;

@@ -765,7 +765,7 @@ bool SkipIbDrain() {
 /// gow3: packets the GPU command thread handles while the draw recording thread may still
 /// work on earlier draws (register state, draws it hands over, nested buffers). Every other
 /// packet first waits for that thread to run dry (Rasterizer::DrainDrawPipe).
-bool PipelinedOpcode(PM4ItOpcode opcode) {
+constexpr bool PipelinedOpcode(PM4ItOpcode opcode) {
     switch (opcode) {
     case PM4ItOpcode::Nop:
     case PM4ItOpcode::ContextControl:
@@ -2143,18 +2143,29 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
             const u32 count = header->type3.NumWords();
             const PM4ItOpcode opcode = header->type3.opcode;
             g_gfx_opcode.store(static_cast<u32>(opcode), std::memory_order_relaxed);
-            static constexpr auto routes = Detail::Pm4Routes<PM4ItOpcode, Regs>();
-            const auto route = routes[static_cast<u8>(opcode)];
+            static constexpr auto routes = [] {
+                auto table = Detail::Pm4Routes<PM4ItOpcode, Regs>();
+                for (const auto op : {PM4ItOpcode::ClearState, PM4ItOpcode::IndexType,
+                                      PM4ItOpcode::NumInstances, PM4ItOpcode::IndexBase,
+                                      PM4ItOpcode::IndexBufferSize, PM4ItOpcode::EventWrite}) {
+                    table[static_cast<u8>(op)].registers = true;
+                }
+                for (u32 i = 0; i < table.size(); ++i)
+                    table[i].pipelined = PipelinedOpcode(static_cast<PM4ItOpcode>(i));
+                return table;
+            }();
+            const auto& route = routes[static_cast<u8>(opcode)];
 #ifdef __ANDROID__
             // Report the actual graphics packet mix alongside the shader counters.
             // Single command-thread writer, no per-packet clock.
-            static u32 packets = 0, sets = 0, draws = 0, fast_sets = 0;
-            sets += route.set;
-            draws += route.draw;
+            static u32 packets = 0, fast_sets = 0;
+            static u64 counts = 0;
+            counts += route.counts;
             if (++packets == (1u << 22)) {
                 std::printf("TLOU graphics PM4: packets=%u sets=%u direct-draws=%u fast-dirty=%u dirty=%d checksum=%d\n",
-                            packets, sets, draws, fast_sets, dirty_blocks != nullptr, track_checksum);
-                packets = sets = draws = fast_sets = 0;
+                            packets, u32(counts), u32(counts >> 32), fast_sets, dirty_blocks != nullptr, track_checksum);
+                packets = fast_sets = 0;
+                counts = 0;
             }
 #endif
             // All four SET opcodes are pipelined. Keep ProcessCommands,
@@ -2186,9 +2197,13 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     continue;
                 }
             }
-            ApplyGraphicsRegisterPacket(regs, header, gfx_reg_checksum, dirty_blocks, track_checksum);
+            // Only the register switch cases can update the checksum.
+            // Leave every signal, marker and guest-visible operation below.
+            if (route.registers || track_checksum) {
+                ApplyGraphicsRegisterPacket(regs, header, gfx_reg_checksum, dirty_blocks, track_checksum);
+            }
             // DmaData to 0x3022C does nothing here (skipped below): no need to wait.
-            if (rasterizer && !PipelinedOpcode(opcode) &&
+            if (rasterizer && !route.pipelined &&
                 !(opcode == PM4ItOpcode::DmaData &&
                   reinterpret_cast<const PM4DmaData*>(header)->dst_addr_lo == 0x3022C)) {
                 rasterizer->DrainDrawPipe(static_cast<u32>(opcode));

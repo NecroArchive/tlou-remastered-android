@@ -32,6 +32,22 @@ struct SharpFetch {
     std::array<u32, N> immediates;
     std::array<SharpLocation, N> offsets;
     u8 load_mask;
+    // Derived solely from immutable descriptor metadata. Occupies an old
+    // padding byte, recomputed on cache import, never holds guest data.
+    u8 contiguous_words{};
+
+    void PlanFetch() {
+        contiguous_words = 0;
+        if constexpr (N == 8) {
+            if (SharpRun<8>(offsets.data(), load_mask)) {
+                contiguous_words = 8;
+                return;
+            }
+        }
+        if constexpr (N >= 4) {
+            if (SharpRun<4>(offsets.data(), load_mask)) contiguous_words = 4;
+        }
+    }
 
     bool operator==(const SharpFetch&) const = default;
 
@@ -41,7 +57,7 @@ struct SharpFetch {
         // Full buffer/sampler or image descriptors only. Partial masks
         // and scattered locations keep the original immediate-word rules.
         if constexpr (num_dwords == 4 || num_dwords == 8) {
-            if (SharpRun<num_dwords>(offsets.data(), load_mask)) {
+            if (contiguous_words >= num_dwords) {
                 std::memcpy(out, flatbuf + offsets[0], num_dwords * sizeof(u32));
                 return true;
             }
@@ -61,6 +77,10 @@ struct SharpFetch {
         return true;
     }
 };
+
+static_assert(sizeof(SharpFetch<AmdGpu::Buffer>) == 28);
+static_assert(sizeof(SharpFetch<AmdGpu::Image>) == 52);
+static_assert(sizeof(SharpFetch<AmdGpu::Sampler>) == 28);
 
 enum class SharpFetchPostOp : u8 {
     None,

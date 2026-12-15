@@ -53,6 +53,25 @@ inline std::vector<std::uint32_t> Compile(std::span<const std::uint32_t> program
             emit(0x910003ffu | (Frame << 10)); emit(0xd65f03c0u);
             return out;
         }
+        // Guest tables and the private flat output are disjoint. Combine
+        // only consecutive, non-zeroed, immediate pairs/quads with scaled
+        // offsets. No padding reads, no dynamic or parent dependencies.
+        if (word == OpCopyImm && program.size() - pc >= 5) {
+            const U32 src = program[pc], dst = program[pc + 1];
+            const auto follows = [&](U32 i) {
+                return program[pc + 3*i - 1] == OpCopyImm &&
+                       program[pc + 3*i] == src + i && program[pc + 3*i + 1] == dst + i;
+            };
+            if (((src | dst) & 1u) == 0 && src < 4096 && dst < 4096 && follows(1)) {
+                const bool quad = ((src | dst) & 3u) == 0 && program.size() - pc >= 11 &&
+                                  follows(2) && follows(3);
+                const U32 scale = quad ? 2u : 1u;
+                emit((quad ? 0x3dc00040u : 0xfd400040u) | ((src >> scale) << 10));
+                emit((quad ? 0x3d800020u : 0xfd000020u) | ((dst >> scale) << 10));
+                pc += quad ? 11 : 5;
+                continue;
+            }
+        }
         if (op == OpPushImm || op == OpPushDyn || op == OpCopyImm || op == OpCopyDyn) {
             const bool push = op == OpPushImm || op == OpPushDyn;
             const bool dynamic = op == OpPushDyn || op == OpCopyDyn;
@@ -76,7 +95,11 @@ inline std::vector<std::uint32_t> Compile(std::span<const std::uint32_t> program
             }
             if (push) {
                 if (depth == MaxDepth) return {};
-                emit(0xf90003e2u | (depth++ << 10));
+                // Leaf walker, x0 retains user_data. Keep shallow parents
+                // in caller-saved x9..x15. Deep trees retain spill slots.
+                if (depth >= 8) emit(0xf90003e2u | (depth << 10));
+                else if (depth) emit(0xaa0203e0u | (8 + depth));
+                ++depth;
                 if (zero) {
                     emit(0xd2800002u); // mov x2,#0
                 } else {
@@ -106,7 +129,9 @@ inline std::vector<std::uint32_t> Compile(std::span<const std::uint32_t> program
             }
         } else if (op == OpPop) {
             if (!depth) return {};
-            emit(0xf94003e2u | (--depth << 10));
+            --depth;
+            if (depth >= 8) emit(0xf94003e2u | (depth << 10));
+            else emit(0xaa0003e2u | ((depth ? 8 + depth : 0) << 16));
         } else if (op == OpImm || op == OpFlat || op == OpUserData) {
             if (count == MaxValues) return {};
             const U32 value = next();

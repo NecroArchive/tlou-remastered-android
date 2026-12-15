@@ -1,0 +1,114 @@
+diff --git a/gow3_pc/gpu/shadps4/video_core/buffer_cache/buffer_cache.h b/gow3_pc/gpu/shadps4/video_core/buffer_cache/buffer_cache.h
+index f73beb4..e18f74e 100644
+--- a/gow3_pc/gpu/shadps4/video_core/buffer_cache/buffer_cache.h
++++ b/gow3_pc/gpu/shadps4/video_core/buffer_cache/buffer_cache.h
+@@ -512,6 +512,7 @@ private:
+     int UseArenaForStatic(VAddr device_addr, u32 size);
+     Buffer gds_buffer;
+     RangeSet gpu_modified_ranges;
++    RangeSet::Spare detached_gpu_node;
+     /// gow3: 64 KiB windows of the 40-bit guest address space a GPU write ever reached.
+     static constexpr u64 GpuWindowBits = u64(1) << 24;
+     std::unique_ptr<std::atomic<u64>[]> gpu_window_bits{new std::atomic<u64>[GpuWindowBits / 64]{}};
+@@ -560,9 +561,10 @@ private:
+         // Publish all conservative GPU-written windows BEFORE adding the
+         // interval to gpu_modified_ranges. Keeping this under its write lock
+         // ensures lock-free MayBeGpuWritten never misses a published range.
+-        if (GpuDirtyMemoEnabled()) gpu_dirty_memo.before_add(address, size);
+         Detail::MarkGpuWriteWindows(gpu_window_bits.get(), GpuWindowBits, address, size);
+-        gpu_modified_ranges.Add(address, size);
++        gpu_modified_ranges.AddReusing(address, size, detached_gpu_node, [&] {
++            if (GpuDirtyMemoEnabled()) gpu_dirty_memo.before_add(address, size);
++        });
+         if (size) {
+             NoteGpuWriteWindows(address, size);
+         }
+@@ -617,8 +619,9 @@ private:
+     u64 urgent_value = 0;
+     void GpuRangesSubtract(VAddr address, u64 size) {
+         std::unique_lock lock{gpu_ranges_mutex};
+-        if (GpuDirtyMemoEnabled()) gpu_dirty_memo.before_add(address, size);
+-        gpu_modified_ranges.Subtract(address, size);
++        gpu_modified_ranges.SubtractReusing(address, size, detached_gpu_node, [&] {
++            if (GpuDirtyMemoEnabled()) gpu_dirty_memo.before_add(address, size);
++        });
+         // Cached adds that overlap the subtracted range are no longer whole.
+         // The 1 MiB bucket index only returns POSSIBLE overlaps: perform the
+         // original exact interval check, then remove the slot from all its
+diff --git a/gow3_pc/gpu/shadps4/video_core/buffer_cache/range_set.h b/gow3_pc/gpu/shadps4/video_core/buffer_cache/range_set.h
+index e2baf51..66ee3d4 100644
+--- a/gow3_pc/gpu/shadps4/video_core/buffer_cache/range_set.h
++++ b/gow3_pc/gpu/shadps4/video_core/buffer_cache/range_set.h
+@@ -37,6 +37,72 @@ struct RangeSet {
+     explicit RangeSet() = default;
+     ~RangeSet() = default;
+ 
++    // Single detached node owned by the buffer cache under gpu_ranges_mutex.
++    // No iterator, range proof or timestamp survives in this scratch space.
++    using Spare = std::map<VAddr,VAddr>::node_type;
++    template<class Notify>
++    void AddReusing(VAddr a, size_t n, Spare& spare, Notify notify) {
++        if (!n) return;
++        VAddr b = a+n;
++        auto it = m_ranges.upper_bound(a);
++        if (it != m_ranges.begin()) {
++            auto prev = std::prev(it);
++            if (prev->second >= a) {
++                if (prev->second >= b) return;
++                notify();
++                while (it != m_ranges.end() && it->first <= b) {
++                    b = std::max(b,it->second);
++                    it = m_ranges.erase(it);
++                }
++                prev->second = b;
++                return;
++            }
++        }
++        notify();
++        while (it != m_ranges.end() && it->first <= b) {
++            b = std::max(b,it->second);
++            if (!spare) spare = m_ranges.extract(it++);
++            else it = m_ranges.erase(it);
++        }
++        if (!spare) m_ranges.emplace_hint(it,a,b);
++        else {
++            spare.key()=a;
++            spare.mapped()=b;
++            m_ranges.insert(it,std::move(spare));
++        }
++    }
++
++    template<class Notify>
++    void SubtractReusing(VAddr a, size_t n, Spare& spare, Notify notify) {
++        if (!n || m_ranges.empty()) return;
++        const VAddr b=a+n;
++        auto it=FirstEndingAfter(a);
++        if (it==m_ranges.end() || it->first>=b) return;
++        notify();
++        while (it!=m_ranges.end() && it->first<b) {
++            const VAddr end=it->second;
++            if (it->first<a) {
++                it->second=a;
++                ++it;
++                if (end>b) {
++                    if (!spare) m_ranges.emplace_hint(it,b,end);
++                    else {
++                        spare.key()=b;
++                        spare.mapped()=end;
++                        m_ranges.insert(it,std::move(spare));
++                    }
++                    break;
++                }
++            } else if (end>b) {
++                auto node=m_ranges.extract(it++);
++                node.key()=b;
++                m_ranges.insert(it,std::move(node));
++                break;
++            } else if (!spare) spare=m_ranges.extract(it++);
++            else it=m_ranges.erase(it);
++        }
++    }
++
+     void Add(VAddr base_address, size_t size) {
+         if (size == 0) {
+             return;

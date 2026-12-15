@@ -1,0 +1,33 @@
+name: TLOU 51 exact set and real range index CPU validation
+on:
+  push:
+    branches: ['perf/tlou-51-coverage-20261215']
+    paths: ['.github/workflows/tlou-51-reuse.yml', 'gow3_pc/tests/coverage51/reuse.*']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            gow3_pc/gpu/shadps4/video_core
+            gow3_pc/tests/coverage51
+      - name: Test counters and compare mutation schedules
+        working-directory: gow3_pc/tests/coverage51
+        run: |
+          set -euo pipefail
+          (cd ../../.. && git apply --check gow3_pc/tests/coverage51/reuse.patch)
+          g++ -O2 -std=c++20 -pthread test_window.cpp -o check
+          ./check
+          python3 reuse.py
+          g++ -std=c++20 -O3 -pthread -I../../gpu/shadps4 reuse.cpp -o reuse
+          ./reuse > reuse.csv
+          python3 report.py reuse.csv
+      - uses: actions/upload-artifact@v4
+        with:
+          name: reuse-arm64
+          path: gow3_pc/tests/coverage51/reuse.csv

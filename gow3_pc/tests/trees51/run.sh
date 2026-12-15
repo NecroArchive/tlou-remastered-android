@@ -1,6 +1,8 @@
 set -eu
 cd "$(dirname "$0")"
 python3 gen.py
-${CXX:-g++} -std=c++20 -O3 -pthread -UNDEBUG -include cstddef -I../../gpu/shadps4 bench.cpp tree*.cpp -o bench
+python3 sharp.py
+python3 parallel.py
+${CXX:-g++} -std=c++20 -O3 -pthread -UNDEBUG -include cstddef -I../../gpu/shadps4 parallel.cpp tree0.cpp -o bench
 ./bench | tee raw.csv
 python3 report.py

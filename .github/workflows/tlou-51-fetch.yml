@@ -16,7 +16,7 @@ jobs:
           sparse-checkout: |
             gow3_pc/gpu/shadps4/video_core
             gow3_pc/tests/coverage51
-      - name: Compare sparse and dense old-byte extraction
+      - name: Compare with identical compiled SRT code and zero control
         working-directory: gow3_pc/tests/coverage51
         run: |
           set -euo pipefail
@@ -24,7 +24,7 @@ jobs:
           g++ -O2 -std=c++20 -pthread test_window.cpp -o check
           ./check
           python3 fetch.py
-          g++ -std=c++20 -O3 -pthread -I../../gpu/shadps4 only_fetch.cpp -o fetch
+          g++ -std=c++20 -O3 -pthread -I../../gpu/shadps4 paired.cpp -o fetch
           ./fetch > fetch.csv
           python3 report.py fetch.csv
       - uses: actions/upload-artifact@v4

@@ -10,6 +10,9 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+// Notify VideoOut even at native resolution, when no scale is needed.
+void tlou_movie_presented(void);
+
 // A capacity-checked downscale uses the existing game-owned decoded frame buffer rather than
 // reserving more guest flexible memory. No overflow, no growing source, no zero byte capacity.
 static inline int gow3_movie_can_scale_in_place(uint32_t src_width, uint32_t src_height,

@@ -2,6 +2,11 @@
  * Structures, sizes and the resource estimate follow shadPS4's videodec (GPL-2.0-or-later);
  * pictures larger than the game's frame buffer are an error code instead of an overflow. */
 #include "runtime.h"
+#include "tlou_movie_clock.h"
+#ifdef __ANDROID__
+#include <errno.h>
+#include <time.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -51,7 +56,9 @@ typedef struct { uint64_t this_size; void *au_data; uint64_t au_size, pts_data, 
 _Static_assert(sizeof(ConfigInfo)==40 && sizeof(ResourceInfo)==56 && sizeof(Ctrl)==24 && sizeof(FrameBuffer)==24 &&
                sizeof(PictureInfo)==112 && sizeof(InputData)==48,"Videodec guest layouts");
 
-typedef struct { AVCodecContext *codec; AVPacket *packet; AVFrame *frame, *nv12; struct SwsContext *sws; } Decoder;
+typedef struct { AVCodecContext *codec; AVPacket *packet; AVFrame *frame, *nv12; struct SwsContext *sws;
+    TlouMovieClock clock;
+} Decoder;
 
 static uint32_t align(uint32_t value, uint32_t to) { return (value+to-1)&~(to-1); }
 
@@ -176,6 +183,31 @@ static int32_t picture(Decoder *d, FrameBuffer *buffer, PictureInfo *info) {
     info->pts_data=(uint64_t)d->frame->pts;
     info->attached_data=(uint64_t)(uintptr_t)d->frame->opaque;
     memset(&info->codec,0,sizeof(info->codec));
+    const AVRational rate=d->codec->framerate;
+    if (tlou_movie_rate_valid(rate.num,rate.den)) {
+        info->codec.avc.num_units_in_tick=(uint32_t)rate.den;
+        info->codec.avc.time_scale=2u*(uint32_t)rate.num;
+    }
+#ifdef __ANDROID__
+    // Throttle only the MovieDecodeThread returning a valid picture. Never
+    // stall the renderer, audio output, or a packet returning EAGAIN.
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC,&ts)==0) {
+        const uint64_t now=(uint64_t)ts.tv_sec*1000000000u+ts.tv_nsec;
+        const uint64_t target=tlou_movie_deadline(&d->clock,now,rate.num,rate.den);
+        if (target>now) {
+            ts.tv_sec=(time_t)(target/1000000000u);
+            ts.tv_nsec=(long)(target%1000000000u);
+            while (clock_nanosleep(CLOCK_MONOTONIC,TIMER_ABSTIME,&ts,NULL)==EINTR) {}
+        }
+        if (d->clock.frames==1 || d->clock.frames%300==0)
+            printf("TLOU movie clock: AVC=%d/%d pace=%d/%d frame=%llu pts=%llu wait-us=%llu\n",
+                   rate.num,rate.den,d->clock.num,d->clock.den,
+                   (unsigned long long)d->clock.frames,(unsigned long long)info->pts_data,
+                   (unsigned long long)((target-now)/1000));
+    }
+    tlou_movie_presented();
+#endif
     info->codec.avc.colour_primaries=(uint8_t)d->frame->color_primaries;
     info->codec.avc.crop_right=pitch-shown_width;
     info->codec.avc.crop_bottom=rows-shown_height;
@@ -206,7 +238,7 @@ static ABI int32_t videodec_decode(Ctrl *ctrl, const InputData *input, FrameBuff
     d->packet->pts=(int64_t)input->pts_data; d->packet->dts=(int64_t)input->dts_data;
     d->packet->opaque=(void *)(uintptr_t)input->attached_data;
     int sent=avcodec_send_packet(d->codec,d->packet);
-    if (sent==AVERROR_EOF) { avcodec_flush_buffers(d->codec); sent=avcodec_send_packet(d->codec,d->packet); } /* after a flush */
+    if (sent==AVERROR_EOF) { d->clock=(TlouMovieClock){0}; avcodec_flush_buffers(d->codec); sent=avcodec_send_packet(d->codec,d->packet); } /* after a flush */
     d->packet->data=NULL; d->packet->size=0;
     return sent<0 ? ERR_API_FAIL : receive(d,buffer,info);
 }
@@ -221,7 +253,9 @@ static ABI int32_t videodec_flush(Ctrl *ctrl, FrameBuffer *buffer, PictureInfo *
 static ABI int32_t videodec_reset(Ctrl *ctrl) {
     if (!ctrl) return ERR_ARGUMENT_POINTER;
     if (!ctrl->handle) return ERR_HANDLE;
-    avcodec_flush_buffers(((Decoder *)ctrl->handle)->codec);
+    Decoder *d=ctrl->handle;
+    avcodec_flush_buffers(d->codec);
+    d->clock=(TlouMovieClock){0};
     return 0;
 }
 static ABI int32_t videodec_delete(Ctrl *ctrl) {

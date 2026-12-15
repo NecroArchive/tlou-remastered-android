@@ -11,6 +11,7 @@
 #define UNREACHABLE() std::abort()
 
 
+#include "../gow3_movie_bridge.h"
 #include "videodec2.h"
 #include "videodec2_impl.h"
 #include "videodec_error.h"
@@ -317,4 +318,12 @@ extern "C" uintptr_t runtime_videodec2_resolve(const char* name) {
     if (!std::strcmp(name,"kjrLbcyhEiw#libSceVideodec2")) return (uintptr_t)sceVideodec2GetAvcPictureInfo;
     if (!std::strcmp(name,"7M+1UFqWOAI#libSceVideodec2")) return (uintptr_t)sceVideodec2GetHevcPictureInfo;
     return 0;
+}
+
+// The Android C decoder bypasses sceVideodec2Decode. Share its activity
+// marker with the existing VideoOut fast-vblank movie path.
+extern "C" void tlou_movie_presented(void) {
+    Libraries::Videodec2::last_movie_frame_ns.store(
+        std::chrono::steady_clock::now().time_since_epoch().count(),
+        std::memory_order_relaxed);
 }

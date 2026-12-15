@@ -15,7 +15,7 @@ jobs:
       - run: |
           uname -m
           CXX=clang++ bash gow3_pc/tests/trees51/run.sh > result.txt
-          head -2 result.txt
+          head -3 result.txt
           tail -12 result.txt
       - uses: actions/upload-artifact@v4
         with:

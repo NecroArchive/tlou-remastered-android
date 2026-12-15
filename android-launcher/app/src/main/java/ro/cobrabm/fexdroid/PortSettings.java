@@ -223,6 +223,7 @@ final class PortSettings {
         env.put("GOW3_VBLANK_HZ",unlocked?"0":"60");
         env.put("GOW3_VSYNC",unlocked?"0":p.getBoolean("vsync",true)?"1":"0");
         env.put("GOW3_FPS_LIMIT",fpsLimit(context));
+        env.put("TLOU_AUDIO_PERCENT",p.getString("audio_percent","200"));
         env.put("GOW3_SWAP_RB",p.getBoolean("swap_rb",false)?"1":"0");
     }
 

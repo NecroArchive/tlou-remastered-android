@@ -5,6 +5,8 @@ test_dir=$(mktemp -d)
 trap 'rm -rf "$test_dir"' EXIT
 cc -std=c11 -O2 -Wall -Wextra -Werror gow3_pc/tests/test_tlou_movie_clock.c -o "$test_dir/movie_clock"
 "$test_dir/movie_clock"
+cc -std=c11 -O2 -Wall -Wextra -Werror gow3_pc/tests/test_tlou_audio_gain.c -o "$test_dir/audio_gain"
+"$test_dir/audio_gain"
 python3 gow3_pc/tests/test_draw_workers.py
 python3 gow3_pc/tests/test_android_save_choice.py
 cc -std=c11 -O2 -Wall -Wextra -Werror -pthread -DGOW3_ANDROID_CHOICES_TEST \

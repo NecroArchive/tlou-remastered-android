@@ -306,7 +306,7 @@ public final class MainActivity extends Activity {
             driverInfo=text("",12,MUTED);drivers.addView(driverInfo);
             add(drivers,"Selecionar driver Vulkan",false,this::selectDriver);
             add(drivers,"Importar driver ZIP ou SO",false,()->pickFile(PICK_DRIVER));
-            add(drivers,"Download Turnip (StevenMXZ)",false,this::downloadTurnip);
+            add(drivers,"Baixar Turnip (StevenMXZ)",false,this::downloadTurnip);
             if (MaliSupport.eligible()) add(drivers,"PanVK (Mali experimental)",false,this::installPanvk);
             choice(drivers,"turnip_ubwc_hint_mode",
                 "Correção UBWC do Turnip (tela/DeX)",
@@ -327,6 +327,11 @@ public final class MainActivity extends Activity {
                 ()->withAccess(this::buildSelectedAot));
             LinearLayout app=card(root,"IDIOMA E INTERFACE");
             languageChoice(app);
+            LinearLayout audio=card(root,"ÁUDIO");
+            choice(audio,"audio_percent","Volume do jogo",
+                new String[]{"100%","150%","200%","250%","300%"},
+                new String[]{"100","150","200","250","300"},"200");
+            audio.addView(text("100% mantém o volume original. A mudança vale ao iniciar o jogo.",12,MUTED));
             LinearLayout controls=card(root,"CONTROLES E HUD");
             toggleSetting(controls,"hud_visible","Mostrar FPS",true);
             choice(controls,"hud_mode","Estilo do HUD",
@@ -814,7 +819,7 @@ public final class MainActivity extends Activity {
     private void downloadTurnip() {
         task("Consultando releases Turnip…",()->{
             java.util.List<OnlineDrivers.Asset> assets=OnlineDrivers.turnipAssets();
-            if(assets.isEmpty()) throw new IOException("No compatible Turnip ZIP found");
+            if(assets.isEmpty()) throw new IOException(TlouLanguage.t(this,"Nenhum ZIP Turnip compatível encontrado."));
             runOnUiThread(()->{
                 if(isFinishing()) return;
                 String[] names=assets.stream().map(a->a.name).toArray(String[]::new);
@@ -826,18 +831,18 @@ public final class MainActivity extends Activity {
         });
     }
     private void installOnline(OnlineDrivers.Asset asset) {
-        task("Downloading Vulkan driver…",()->{
+        task("Baixando driver Vulkan…",()->{
             DriverArchive.Installed drv=OnlineDrivers.install(this,asset);
             prefs.edit().putBoolean(BuiltinDrivers.MIGRATED,true).putString("driver_path",drv.library.getAbsolutePath()).putString("driver_name",BuiltinDrivers.displayName(drv)).apply();
-            update("Driver installed: "+BuiltinDrivers.displayName(drv));
+            update(TlouLanguage.t(this,"Driver instalado")+" • "+BuiltinDrivers.displayName(drv));
         });
     }
     private void installPanvk() {
         if(!MaliSupport.eligible()) return;
         TlouDialogs.show(this,new AlertDialog.Builder(this)
-            .setTitle("Experimental PanVK (Mali)")
-            .setMessage("Android 15+ / Mali CSF. Experimental; graphics and stability are not guaranteed.")
-            .setPositiveButton("Download PanVK", (d,w)->installOnline(OnlineDrivers.PANVK))
+            .setTitle(TlouLanguage.t(this,"PanVK (Mali experimental)"))
+            .setMessage(TlouLanguage.t(this,"Requer Android 15 ou superior e Mali CSF. Pode haver falhas gráficas ou travamentos."))
+            .setPositiveButton(TlouLanguage.t(this,"Baixar PanVK"), (d,w)->installOnline(OnlineDrivers.PANVK))
             .setNegativeButton(TlouLanguage.t(this,"Cancelar"),null));
     }
     private void selectDriver() {

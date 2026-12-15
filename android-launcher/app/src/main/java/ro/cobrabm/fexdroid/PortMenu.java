@@ -204,6 +204,8 @@ final class PortMenu {
                     new String[]{"30 FPS","60 FPS","120 FPS"},
                     new String[]{"30","60","120"},"60");
                 toggle("vsync","VSync",true);
+                toggle("swap_rb","Inverter vermelho e azul (R/B)",false);
+                note("Corrige cores invertidas ao iniciar o jogo.");
                 break;
             case "patches":
                 heading("PATCHES");
@@ -226,6 +228,10 @@ final class PortMenu {
             case "settings":
                 heading("AJUSTES");
                 language();
+                choice("audio_percent","Volume do jogo",
+                    new String[]{"100%","150%","200%","250%","300%"},
+                    new String[]{"100","150","200","250","300"},"200");
+                note("100% mantém o volume original. A mudança vale ao iniciar o jogo.");
                 toggle("gpu_turbo","Adreno Turbo (sem root)",false);
                 toggle("adpf","ADPF — ajuste dinâmico de desempenho",false);
                 toggle("launch_direct","Entrar direto no jogo",false);

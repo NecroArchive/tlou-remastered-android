@@ -39,10 +39,10 @@ final class TouchControllerOverlay extends View {
     };
     // Keep the sight line, subtitles and centre of the display clear.
     private static final float[][] BALANCED={
-        {92,100},{248,100},{565,75},{715,75},{1032,100},{1188,100},
-        {188,324},{188,324},{188,324},{188,324},
-        {1096,280},{1204,394},{1096,508},{988,394},
-        {162,530},{338,558},{853,324},{853,530},{1096,642}
+        {92,100},{950,530},{565,75},{715,75},{1032,100},{1188,100},
+        {166,242},{166,242},{166,242},{166,242},
+        {1096,252},{1204,370},{1096,488},{988,370},
+        {162,530},{338,558},{758,324},{758,530},{1120,642}
     };
     static String defaultStyle(Context context) {
         for(String key:context.getSharedPreferences("tlou_action_touch_v3",Context.MODE_PRIVATE).getAll().keySet())
@@ -129,10 +129,10 @@ final class TouchControllerOverlay extends View {
         if(actionStyle) {
             PointF p=selectorCenter();
             float dx=(displayX(x)-p.x)/selectorSize(),dy=(y-p.y)/selectorSize();
-            if(Math.abs(dx)<=150 && Math.abs(dy)<=27) {
+            if(Math.abs(dx)<=(balanced?118:150) && Math.abs(dy)<=27) {
                 if(editing)return "dpad";
-                if(dx< -118)return "selector_left";
-                if(dx>118)return "selector_right";
+                if(!balanced && dx< -118)return "selector_left";
+                if(!balanced && dx>118)return "selector_right";
                 return "selector_"+Math.min(3,Math.max(0,(int)((dx+118)/59)));
             }
         }
@@ -339,6 +339,11 @@ final class TouchControllerOverlay extends View {
         c.drawRoundRect(p.x-halfWidth,p.y-halfHeight,p.x+halfWidth,p.y+halfHeight,corner,corner,paint);
         paint.setStyle(Paint.Style.FILL); paint.setTypeface(Typeface.DEFAULT_BOLD);
         paint.setColor(themeColor()); paint.setTextSize(19*size); paint.setTextAlign(Paint.Align.CENTER);
+        if ("shake".equals(name)) {
+            label=TlouLanguage.t(getContext(),label);
+            float textWidth=paint.measureText(label);
+            if(textWidth>halfWidth*1.85f)paint.setTextSize(paint.getTextSize()*halfWidth*1.85f/textWidth);
+        }
         c.drawText(label,p.x,p.y-(paint.ascent()+paint.descent())/2,paint);
     }
     private void drawStick(Canvas c,String name) {
@@ -561,7 +566,7 @@ final class TouchControllerOverlay extends View {
         }
     }
     // Selector is a visual replacement for the four native directional keys.
-    // Left/right arrows preserve menu navigation and long-gun/handgun access.
+    // Only the legacy action preset adds arrows outside the four item buttons.
     private static final String[] DPAD_DIRECTIONS={"up","right","down","left"};
     private static final String[] SELECTOR_ICONS={"pistol","brick","bottle","medkit"};
     static String selectorDirection(String key) {
@@ -575,17 +580,18 @@ final class TouchControllerOverlay extends View {
     }
     private float selectorSize(){return Math.min(controlSize(),1.15f);}
     private PointF selectorCenter(){
-        PointF p=visibleDpadCenter();float half=150*selectorSize()+5;
+        PointF p=visibleDpadCenter();float half=(balanced?120:150)*selectorSize()+5;
         float edge=(getWidth()/Math.max(scale(),.001f)-1280)/2f;
         p.x=Math.max(-edge+half,Math.min(1280+edge-half,p.x));return p;
     }
     private void actionDpad(Canvas c){
         PointF p=selectorCenter();float s=selectorSize();
         c.save();c.translate(p.x,p.y);c.scale(s,s);
+        float half=balanced?120:150,corner=balanced?11:27;
         paint.setStyle(Paint.Style.FILL);paint.setColor(0x99131e07);
-        c.drawRoundRect(-150,-27,150,27,27,27,paint);
+        c.drawRoundRect(-half,-27,half,27,corner,corner,paint);
         paint.setStyle(Paint.Style.STROKE);paint.setColor(themeColor());paint.setStrokeWidth(1.6f);
-        c.drawRoundRect(-150,-27,150,27,27,27,paint);
+        c.drawRoundRect(-half,-27,half,27,corner,corner,paint);
         for(int i=0;i<4;i++){
             float x=-118+i*59+29.5f;boolean down=false;
             for(int k=0;k<controls.size();k++)if(("selector_"+i).equals(controls.valueAt(k)))down=true;
@@ -595,9 +601,11 @@ final class TouchControllerOverlay extends View {
             c.drawRoundRect(x-28,-24,x+28,24,9,9,paint);
             drawMask(c,SELECTOR_ICONS[i],x,0,19);
         }
-        paint.setStyle(Paint.Style.STROKE);paint.setColor(themeColor());paint.setStrokeWidth(3);
-        c.drawLine(-129,-7,-136,0,paint);c.drawLine(-136,0,-129,7,paint);
-        c.drawLine(129,-7,136,0,paint);c.drawLine(136,0,129,7,paint);
+        if(!balanced) {
+            paint.setStyle(Paint.Style.STROKE);paint.setColor(themeColor());paint.setStrokeWidth(3);
+            c.drawLine(-129,-7,-136,0,paint);c.drawLine(-136,0,-129,7,paint);
+            c.drawLine(129,-7,136,0,paint);c.drawLine(136,0,129,7,paint);
+        }
         c.restore();
     }
     private void actionStick(Canvas c,String name) {
@@ -651,7 +659,7 @@ final class TouchControllerOverlay extends View {
             paint.setStyle(Paint.Style.FILL); paint.setTextSize(20);
             paint.setTextAlign(Paint.Align.CENTER);
             paint.setColor(themeColor());
-            c.drawText("CONCLUIR",640,36-(paint.ascent()+paint.descent())/2,paint);
+            c.drawText(TlouLanguage.t(getContext(),"CONCLUIR"),640,36-(paint.ascent()+paint.descent())/2,paint);
         }
         c.restore();
     }

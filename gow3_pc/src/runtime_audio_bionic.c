@@ -101,6 +101,7 @@ static void sink_close(Port *p) { if (p->stream) SDL_DestroyAudioStream(p->strea
 static int sink_queued(Port *p) { return SDL_GetAudioStreamQueued(p->stream); }
 static void sink_put(Port *p, const void *data, int bytes) { SDL_PutAudioStreamData(p->stream,data,bytes); }
 #else
+#include "tlou_audio_gain.h"
 #define MIX_FRAMES 512
 static int fifo_fd=-1;
 static int audio_backend(void) {
@@ -136,6 +137,9 @@ static void frame_to_stereo(const Port *p, const unsigned char *in, int *l, int 
 }
 static void *mixer_thread(void *arg) {
     (void)arg;
+    const int percent=tlou_audio_percent(getenv("TLOU_AUDIO_PERCENT"));
+    float gain=percent*0.01f;
+    printf("TLOU audio: stereo gain %d%%, peak limiter %s\n",percent,percent==100?"off":"linked");
     int16_t out[MIX_FRAMES*2];
     static int32_t acc[MIX_FRAMES*2];
     unsigned char frame[8*4];
@@ -156,7 +160,7 @@ static void *mixer_thread(void *arg) {
             pthread_mutex_unlock(&p->ring_lock);
         }
         pthread_mutex_unlock(&table_lock);
-        for (int i=0;i<MIX_FRAMES*2;++i) out[i]=(int16_t)(acc[i]>32767 ? 32767 : acc[i]<-32768 ? -32768 : acc[i]);
+        tlou_audio_output(acc,out,MIX_FRAMES,percent,&gain);
         const unsigned char *at=(const unsigned char *)out; size_t left=sizeof out;
         while (left) {
             ssize_t n=write(fifo_fd,at,left);

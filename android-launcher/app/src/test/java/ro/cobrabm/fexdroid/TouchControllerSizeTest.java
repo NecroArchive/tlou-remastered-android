@@ -99,14 +99,23 @@ public class TouchControllerSizeTest {
                 overlay=new TouchControllerOverlay(context,null,false);
                 overlay.layout(0,0,width,720);
                 assertEquals("leftstick",hitAt(162,530));
-                assertEquals("rightstick",hitAt(853,530));
+                assertEquals("rightstick",hitAt(758,530));
                 assertEquals("l2",hitAt(92,100));
+                assertEquals("l1",hitAt(950,530));
+                assertNull(hitAt(248,100));
+                assertEquals("shake",hitAt(1120,642));
                 assertEquals("r2",hitAt(1188,100));
-                assertEquals("triangle",hitAt(1096,280));
-                assertEquals("circle",hitAt(1204,394));
-                assertEquals("cross",hitAt(1096,508));
-                assertEquals("square",hitAt(988,394));
-                assertEquals("selector_2",hitAt(205,324));
+                assertEquals("triangle",hitAt(1096,252));
+                assertEquals("circle",hitAt(1204,370));
+                assertEquals("cross",hitAt(1096,488));
+                assertEquals("square",hitAt(988,370));
+                assertEquals("selector_2",hitAt(181,242));
+                assertNull(hitAt(110,352));
+                assertNull(hitAt(222,352));
+                for(int i=0;i<4;i++) {
+                    float x=166f+(i-1.5f)*59f*Math.min(size/100f,1.15f)*1280f/width;
+                    assertEquals("selector_"+i,hitAt(x,242));
+                }
                 assertNull(hitAt(640,360));
             }
         }

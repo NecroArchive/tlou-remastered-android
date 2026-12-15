@@ -1,0 +1,313 @@
+name: TLOU 51 cumulative exact mutation notification (no APK)
+on:
+  push:
+    branches: ['perf/tlou-51-qemu-validation-20261215']
+    paths: ['.github/workflows/tlou-51-cumulative-mutations.yml']
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: f7374e9db9955fe2175f8e4ea15a54924d32ad8f
+          path: base
+          persist-credentials: false
+          sparse-checkout: |
+            gow3_pc/gpu/shadps4/video_core/renderer_vulkan
+      - uses: actions/checkout@v4
+        with:
+          ref: a421cb1b519642514bcc9d3c793820a31c626109
+          path: retained
+          persist-credentials: false
+          sparse-checkout: |
+            gow3_pc/gpu/shadps4/video_core/buffer_cache
+            gow3_pc/gpu/shadps4/video_core/renderer_vulkan
+      - if: runner.arch == 'X64'
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends qemu-user g++-aarch64-linux-gnu libc6-dev-arm64-cross
+      - name: Compare original, retained, retained plus exact mutation
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p out/mutation
+          base=base/gow3_pc/gpu/shadps4
+          src=retained/gow3_pc/gpu/shadps4
+          sed 's/namespace Vulkan::Detail/namespace OldVulkan::Detail/g' "$base/video_core/renderer_vulkan/tlou_command_hot.h" > out/mutation/old_command_hot.h
+          cat > out/mutation/patch.py <<'PY'
+          from pathlib import Path
+          p=Path('retained/gow3_pc/gpu/shadps4/video_core/buffer_cache')
+          f=p/'range_set.h'
+          s=f.read_text()
+          # Retain old methods verbatim; add change-notification methods for GPU range set only.
+          start=s.index('    void Add(VAddr base_address, size_t size) {')
+          end=s.index('    void Subtract(VAddr base_address, size_t size) {',start)
+          a=s[start:end]
+          a=a.replace('    void Add(VAddr base_address, size_t size) {','    template<class Notify>\n    void AddNotify(VAddr base_address, size_t size, Notify&& notify) {',1)
+          a=a.replace('                while (it != m_ranges.end() && it->first <= end) {','                notify();\n                while (it != m_ranges.end() && it->first <= end) {',1)
+          pos=a.index('        while (it != m_ranges.end() && it->first <= end) {',a.index('                prev->second = end;'))
+          a=a[:pos]+'        notify();\n'+a[pos:]
+          b='''    // Notify only when the exact set changes. Trim in place when possible;
+              // split allocates one node, a right-only trim reuses the existing node.
+              template<class Notify>
+              void SubtractNotify(VAddr start, size_t size, Notify&& notify) {
+                  if (!size || m_ranges.empty()) return;
+                  const VAddr end = start + size;
+                  auto it = FirstEndingAfter(start);
+                  if (it == m_ranges.end() || it->first >= end) return;
+                  notify();
+                  while (it != m_ranges.end() && it->first < end) {
+                      const VAddr lo = it->first, hi = it->second;
+                      if (lo < start) {
+                          it->second = start;
+                          ++it;
+                          if (hi > end) {
+                              m_ranges.emplace_hint(it, end, hi);
+                              break;
+                          }
+                      } else if (hi > end) {
+                          auto old = it++;
+                          auto node = m_ranges.extract(old);
+                          node.key() = end;
+                          m_ranges.insert(it, std::move(node));
+                          break;
+                      } else {
+                          it = m_ranges.erase(it);
+                      }
+                  }
+              }
+          
+          '''
+          s=s[:end]+a+b+s[end:]
+          f.write_text(s)
+          # Invalidation must be inside the existing writer lock and before the actual mutation.
+          f=p/'buffer_cache.h';s=f.read_text()
+          def replace(a,b):
+           global s
+           assert s.count(a)==1,(a,s.count(a))
+           s=s.replace(a,b)
+          replace('''        if (GpuDirtyMemoEnabled()) gpu_dirty_memo.before_add(address, size);
+                  Detail::MarkGpuWriteWindows(gpu_window_bits.get(), GpuWindowBits, address, size);
+                  gpu_modified_ranges.Add(address, size);''','''        Detail::MarkGpuWriteWindows(gpu_window_bits.get(), GpuWindowBits, address, size);
+                  if (GpuDirtyMemoEnabled()) {
+                      gpu_modified_ranges.AddNotify(address, size, [&] {
+                          gpu_dirty_memo.before_add(address, size);
+                      });
+                  } else {
+                      gpu_modified_ranges.Add(address, size);
+                  }''')
+          replace('''        if (GpuDirtyMemoEnabled()) gpu_dirty_memo.before_add(address, size);
+                  gpu_modified_ranges.Subtract(address, size);''','''        if (GpuDirtyMemoEnabled()) {
+                      gpu_modified_ranges.SubtractNotify(address, size, [&] {
+                          gpu_dirty_memo.before_add(address, size);
+                      });
+                  } else {
+                      gpu_modified_ranges.Subtract(address, size);
+                  }''')
+          f.write_text(s)
+          # Both old and new methods are tested in exactly the production RangeSet definition.
+          s=(p/'range_set.h').read_text()
+          body=s[s.index('struct RangeSet {'):s.index('// gow3 26 Oct 2026: RangeMap')]
+          Path('out/mutation/range.h').write_text('#pragma once\n#include <map>\n#include <algorithm>\n#include <iterator>\n#include <utility>\n#include <cstdint>\nnamespace VideoCore { using VAddr=std::uint64_t;\n'+body+'}\n')
+          PY
+          python3 out/mutation/patch.py
+          git -C retained diff --check
+          git -C retained diff > out/mutation/increment.patch
+          cat > out/mutation/bench.cpp <<'CPP'
+          #include <algorithm>
+          #include <array>
+          #include <atomic>
+          #include <cassert>
+          #include <chrono>
+          #include <cstdint>
+          #include <cstdio>
+          #include <cstring>
+          #include <memory>
+          #include <mutex>
+          #include <random>
+          #include <shared_mutex>
+          #include <span>
+          #include <thread>
+          #include <unordered_map>
+          #include <vector>
+          #include "range.h"
+          #include "old_command_hot.h"
+          #include "video_core/renderer_vulkan/tlou_command_hot.h"
+          #include "video_core/buffer_cache/tlou_gpu_dirty_memo.h"
+          using U=std::uint64_t;
+          using Range=VideoCore::RangeSet;
+          using Memo=VideoCore::Detail::CleanRangeEpoch;
+          using Intervals=std::vector<std::pair<U,U>>;
+          Intervals contents(const Range& r){Intervals v;r.ForEach([&](U a,U b){v.emplace_back(a,b);});return v;}
+          void verify(){
+           std::mt19937_64 rng(5812);
+           Range a,b;std::array<bool,2048> bits{};
+           for(unsigned i=0;i<200000;++i){
+            U x=rng()%bits.size(),n=std::min<U>(rng()%512,bits.size()-x);
+            bool add=(rng()&1)!=0,changed=false;unsigned notified=0;
+            for(U j=x;j<x+n;++j){changed|=bits[j]!=add;bits[j]=add;}
+            if(add){a.Add(x,n);b.AddNotify(x,n,[&]{++notified;});}
+            else{a.Subtract(x,n);b.SubtractNotify(x,n,[&]{++notified;});}
+            assert(notified==unsigned(changed));assert(contents(a)==contents(b));
+            U q=rng()%bits.size(),z=std::min<U>(rng()%512,bits.size()-q);
+            bool expected=std::any_of(bits.begin()+q,bits.begin()+q+z,[](bool x){return x;});
+            assert(b.Intersects(q,z)==expected);
+           }
+           puts("mutation parity=200000; exact notifications, split, trim, erase, no-op");
+          }
+          struct Node{int parent;unsigned offset,extent;bool dynamic;};
+          struct Program{std::vector<unsigned> words;std::vector<Node> plan;};
+          [[gnu::noinline]] const void* ProgramCode(const Program* p){return p->words.data();}
+          using Plan=std::vector<Node>;
+          struct Cache{
+           std::unordered_map<const void*,Plan> map;
+           std::array<std::pair<const void*,const Plan*>,2048> memo{};
+           [[gnu::noinline]] const Plan& miss(const Program* p,const void* k,std::pair<const void*,const Plan*>& m){
+            auto [it,fresh]=map.try_emplace(k);if(fresh)it->second=p->plan;m={k,&it->second};return it->second;
+           }
+           template<bool opt>const Plan& get(const Program* p){
+            const void* k=opt?static_cast<const void*>(p):ProgramCode(p);
+            auto tag=reinterpret_cast<std::uintptr_t>(k)>>4;auto& m=memo[(tag^(tag>>7))&2047];
+            if(m.first==k&&m.second)return *m.second;
+            return miss(p,k,m);
+           }
+          };
+          struct World{
+           Range ranges;std::shared_mutex lock;Memo memo;
+           std::array<std::atomic<U>,64> ever{};
+           template<int mode>void add(U a,U n){
+            std::unique_lock g(lock);
+            if(!n)return;
+            if constexpr(mode==1)memo.before_add(a,n);
+            for(U p=a>>16;p<=((a+n-1)>>16);++p){
+             auto& w=ever[(p&4095)>>6];U bit=1ULL<<(p&63);
+             if(!(w.load(std::memory_order_relaxed)&bit))w.fetch_or(bit,std::memory_order_relaxed);
+            }
+            if constexpr(mode==2)ranges.AddNotify(a,n,[&]{memo.before_add(a,n);});
+            else ranges.Add(a,n);
+           }
+           template<int mode>void sub(U a,U n){
+            std::unique_lock g(lock);
+            if constexpr(mode==1)memo.before_add(a,n);
+            if constexpr(mode==2)ranges.SubtractNotify(a,n,[&]{memo.before_add(a,n);});
+            else ranges.Subtract(a,n);
+           }
+           template<int mode>bool dirty(U a,U n){
+            if(!n)return false;
+            bool may=false;
+            for(U p=a>>16;p<=((a+n-1)>>16);++p)may|=bool(ever[(p&4095)>>6].load(std::memory_order_relaxed)&(1ULL<<(p&63)));
+            if(!may)return false;
+            if constexpr(mode!=0)return memo.query<true>(a,n,lock,[&](U& l,U& h){return ranges.CleanGap(a,n,l,h);});
+            else{std::shared_lock g(lock);return ranges.Intersects(a,n);}
+           }
+          };
+          template<int mode>void verify_memo(){
+           World w;std::mt19937_64 r(481);
+           for(unsigned i=0;i<200000;++i){
+            U a=(r()%4096)*65536+(r()%1024)*64,n=1+r()%16384;
+            if(i%3==0)w.add<mode>(a,n);else if(i%3==1)w.sub<mode>(a,n);
+            U q=i%2?a:(r()%4096)*65536+(r()%1024)*64,s=1+r()%4096;
+            bool expected=w.dirty<0>(q,s);
+            assert(w.dirty<mode>(q,s)==expected);assert(w.dirty<mode>(q,s)==expected);
+           }
+           World x;constexpr U a=65536+64;
+           x.add<mode>(65536,8);std::atomic<unsigned> ready{0},ack{~0u};
+           std::thread writer([&]{
+            for(unsigned i=1;i<=8000;++i){
+             while(ack.load(std::memory_order_acquire)!=2*i-2)std::this_thread::yield();
+             x.add<mode>(a,8);x.add<mode>(a,8);ready.store(2*i-1,std::memory_order_release);
+             while(ack.load(std::memory_order_acquire)!=2*i-1)std::this_thread::yield();
+             x.sub<mode>(a,8);x.sub<mode>(a,8);ready.store(2*i,std::memory_order_release);
+            }
+           });
+           for(unsigned i=1;i<=8000;++i){
+            assert(!x.dirty<mode>(a,8));assert(!x.dirty<mode>(a,8));ack.store(2*i-2,std::memory_order_release);
+            while(ready.load(std::memory_order_acquire)!=2*i-1)std::this_thread::yield();
+            assert(x.dirty<mode>(a,8));assert(x.dirty<mode>(a,8));ack.store(2*i-1,std::memory_order_release);
+            while(ready.load(std::memory_order_acquire)!=2*i)std::this_thread::yield();
+            assert(!x.dirty<mode>(a,8));
+           }
+           writer.join();
+           printf("memo mode=%d parity=400000 queries + 40000 ordered queries\n",mode);
+          }
+          struct Event{unsigned p,root;U addr,size;unsigned mut;};
+          template<int mode>double run(const std::vector<std::unique_ptr<Program>>& progs,const std::vector<Event>& ev,std::array<U,4096>& tables,unsigned reps,U& digest,unsigned coverage,unsigned occupancy){
+           World w;Cache cache;
+           for(U p=0;p<4096;++p)if((p*17)%100<coverage)w.add<mode>(p*65536,occupancy==100?65536:64);
+           for(U p=0;p<4096;++p)if((p*17)%100<coverage&&((p*37+13)%100>=occupancy))w.sub<mode>(p*65536,65536);
+           auto begin=std::chrono::steady_clock::now();U sum=0;
+           for(unsigned i=0;i<reps;++i)for(auto e:ev){
+            if(e.mut==1){w.add<mode>(e.addr,e.size);w.sub<mode>(e.addr,e.size);}
+            if(e.mut==2){w.add<mode>(e.addr,e.size);w.add<mode>(e.addr,e.size);}
+            if(e.mut==3){w.sub<mode>(e.addr,e.size);w.sub<mode>(e.addr,e.size);}
+            auto& plan=cache.get<(mode!=0)>(progs[e.p].get());
+            U root=reinterpret_cast<U>(&tables[e.root]);
+            auto mapped=[&](U a,U n){U lo=reinterpret_cast<U>(tables.data());return a>=lo&&a+n<=lo+sizeof(tables);};
+            auto dirty=[&](U a,U n){U lo=reinterpret_cast<U>(tables.data());return w.dirty<mode>(((a-lo)/8)*65536+e.addr%65536,n);};
+            bool clean;
+            if constexpr(mode==0)clean=OldVulkan::Detail::CleanSrt(plan,std::as_bytes(std::span{&root,1}),mapped,dirty);
+            else clean=Vulkan::Detail::CleanSrt(plan,std::as_bytes(std::span{&root,1}),mapped,dirty);
+            sum+=clean+plan.size();
+           }
+           auto end=std::chrono::steady_clock::now();
+           w.ranges.ForEach([&](U a,U b){sum+=a^b;});digest=sum;
+           return std::chrono::duration<double,std::milli>(end-begin).count()/reps;
+          }
+          int main(){
+           verify();verify_memo<1>();verify_memo<2>();
+           std::mt19937 r(3141);std::array<U,4096> tables{};
+           for(unsigned i=0;i<4096;++i)tables[i]=reinterpret_cast<U>(&tables[(i+1)%4096]);
+           for(int light:{0,1})for(unsigned locality:{0u,95u})for(unsigned writes:{64u,256u})for(unsigned coverage:{25u,100u})for(unsigned occupancy:{25u,100u}){
+            std::vector<std::unique_ptr<Program>> progs;
+            for(unsigned i=0;i<634;++i){auto p=std::make_unique<Program>();p->words.resize(8+r()%64);
+             unsigned n=r()%2?1:2+r()%6;for(unsigned j=0;j<n;++j)p->plan.push_back({j?int(j-1):-1,0,8,false});progs.push_back(std::move(p));}
+            unsigned count=light?2621:4910;std::vector<Event> ev;
+            for(unsigned i=0;i<count;++i){unsigned root=r()%100<locality?r()%16:r()%4096;
+             U page=r()%100<locality?r()%16:r()%4096;
+             unsigned mut=i%std::max(1u,count/writes)==0?1+r()%3:0;
+             ev.push_back({unsigned(r()%634),root,page*65536+(r()%3?128:0),64+64*(r()%4),mut});}
+            for(int p=0;p<7;++p){U expected=0;
+             for(int j=0;j<3;++j){int mode=(p+j)%3;U check=0;
+              double ms=mode==0?run<0>(progs,ev,tables,12,check,coverage,occupancy):mode==1?run<1>(progs,ev,tables,12,check,coverage,occupancy):run<2>(progs,ev,tables,12,check,coverage,occupancy);
+              if(j==0)expected=check;else assert(expected==check);
+              printf("mutation,%d,%u,%u,%u,%u,%d,%d,%.6f,%llu\n",light,locality,writes,coverage,occupancy,p,mode,ms,(unsigned long long)check);}
+            }
+           }
+          }
+          CPP
+          if [[ "$(uname -m)" == aarch64 ]]; then
+            g++ -std=c++20 -O3 -pthread -UNDEBUG -I"$src" out/mutation/bench.cpp -o out/mutation/bench
+            timeout 240 out/mutation/bench > out/mutation/result.csv
+          else
+            aarch64-linux-gnu-g++ -std=c++20 -O3 -pthread -static -UNDEBUG -I"$src" out/mutation/bench.cpp -o out/mutation/bench
+            timeout 240 qemu-aarch64 -cpu cortex-a76 out/mutation/bench > out/mutation/result.csv
+          fi
+          cat > out/mutation/report.py <<'PY'
+          import collections,statistics
+          v=collections.defaultdict(list)
+          for l in open('out/mutation/result.csv'):
+           if not l.startswith('mutation,'): print(l.rstrip());continue
+           _,light,loc,writes,cov,dirty,p,mode,ms,check=l.rstrip().split(',')
+           if p=='0':continue
+           k=(int(light),int(loc),int(writes),int(cov),int(dirty))
+           v[k,int(mode)].append(float(ms))
+          for k in sorted({k for k,m in v}):
+           a,b,c=[statistics.median(v[k,m]) for m in range(3)]
+           print('mutation-result',*k,*[round(x,6) for x in (a,b,c,a-b,a-c,b-c)],sep=',')
+          PY
+          python3 out/mutation/report.py | tee out/mutation/summary.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cumulative-mutations-${{ matrix.runner }}
+          path: |
+            out/mutation/*.csv
+            out/mutation/*.txt
+            out/mutation/*.patch
+            out/mutation/*.cpp
+            out/mutation/*.py

@@ -2,7 +2,7 @@ name: TLOU 51 Bionic source validation without packaging
 on:
   push:
     branches: ['perf/tlou-51-coverage-20261215']
-    paths: ['.github/workflows/tlou-51-objects.yml', 'gow3_pc/tests/coverage51/window.*']
+    paths: ['.github/workflows/tlou-51-objects.yml', 'gow3_pc/tests/coverage51/window.*', 'gow3_pc/tests/coverage51/target_wait.*']
 permissions:
   contents: read
   actions: read
@@ -24,6 +24,11 @@ jobs:
           cp gow3_pc/tests/coverage51/window.h gow3_pc/gpu/shadps4/video_core/buffer_cache/tlou_window.h
           git apply --check gow3_pc/tests/coverage51/window.patch
           git apply gow3_pc/tests/coverage51/window.patch
+          cp gow3_pc/tests/coverage51/target_wait.h gow3_pc/gpu/shadps4/video_core/renderer_vulkan/
+          git apply --check gow3_pc/tests/coverage51/target_wait.patch
+          git apply gow3_pc/tests/coverage51/target_wait.patch
+          g++ -std=c++20 -O3 -I gow3_pc/gpu/shadps4 -pthread gow3_pc/tests/coverage51/test_target.cpp -o /tmp/target
+          /tmp/target
       - uses: android-actions/setup-android@v3
         with:
           packages: 'platform-tools platforms;android-35 build-tools;35.0.0 ndk;29.0.14206865'
@@ -55,4 +60,4 @@ jobs:
           bash android/bionic/build_deps.sh
           bash android/bionic/build_gpu.sh --configure-only
           root=CMakeFiles/gow3gpu.dir/shadps4
-          ninja -j3 -C out/android-bionic/gpu "$root"/{video_core/buffer_cache/buffer_cache,video_core/renderer_vulkan/vk_rasterizer,core/libraries/videoout/driver}.cpp.o
+          ninja -j3 -C out/android-bionic/gpu "$root"/{video_core/buffer_cache/buffer_cache,video_core/renderer_vulkan/vk_rasterizer,video_core/renderer_vulkan/vk_scheduler,core/libraries/videoout/driver}.cpp.o

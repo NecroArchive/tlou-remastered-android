@@ -1,0 +1,94 @@
+diff --git a/gow3_pc/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp b/gow3_pc/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp
+index a501097..3e583c6 100644
+--- a/gow3_pc/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp
++++ b/gow3_pc/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp
+@@ -238,7 +238,8 @@ static u64 OrderNs(OrderClock::duration duration) {
+ }
+ 
+ static void NoteOrderWait(int kind, OrderClock::time_point start, OrderClock::time_point now,
+-                          std::source_location copy_caller = {}, u64 publish_ns = 0) {
++                          std::source_location copy_caller = {}, u64 publish_ns = 0,
++                          TlouTarget::Parts parts = {}) {
+     // Distinguish the four actual ordering costs without enabling the full
+     // per-task profiler, taking its global lock, or resolving stack symbols.
+     static const bool detailed=std::getenv("GOW3_PROFILE")!=nullptr;
+@@ -246,6 +247,7 @@ static void NoteOrderWait(int kind, OrderClock::time_point start, OrderClock::ti
+         struct CopyWait {
+             std::source_location caller;
+             u64 calls{}, ns{}, publish_ns{};
++            TlouTarget::Parts split{};
+         };
+         struct Totals {
+             std::array<u64,4> calls{}, ns{};
+@@ -267,6 +269,10 @@ static void NoteOrderWait(int kind, OrderClock::time_point start, OrderClock::ti
+             ++entry.calls;
+             entry.ns += elapsed;
+             entry.publish_ns += publish_ns;
++            entry.split.before += parts.before;
++            entry.split.callback += parts.callback;
++            entry.split.tail += parts.tail;
++            entry.split.unknown += parts.unknown;
+         }
+         if(now-totals.last>=std::chrono::seconds(5)) {
+             std::printf("TLOU host order (5 s per-thread): signal=%llu/%.2fms recorder=%llu/%.2fms copy-worker=%llu/%.2fms chained=%llu/%.2fms\n",
+@@ -285,6 +291,11 @@ static void NoteOrderWait(int kind, OrderClock::time_point start, OrderClock::ti
+                             static_cast<unsigned>(site.caller.line()),
+                             static_cast<unsigned long long>(site.calls), site.ns / 1e6,
+                             site.publish_ns / 1e6, (site.ns - site.publish_ns) / 1e6);
++                std::printf("TLOU final copy site %.*s:%u before-ms=%.3f callback-ms=%.3f "
++                            "tail-ms=%.3f unknown-ms=%.3f\n",static_cast<int>(file.size()),
++                            file.data(),static_cast<unsigned>(site.caller.line()),
++                            site.split.before/1e6,site.split.callback/1e6,
++                            site.split.tail/1e6,site.split.unknown/1e6);
+             };
+             for (const auto& site : totals.copy_sites) print_copy_site(site);
+             print_copy_site(totals.other_copies);
+@@ -388,6 +399,8 @@ void Scheduler::WaitHostCopies(std::source_location caller) {
+     if (host_copies_done.load(std::memory_order_acquire) < host_copies_issued) {
+         Gow3Stats::host_copy_waits.fetch_add(1, std::memory_order_relaxed);
+         const bool profile = OrderWaitStatsEnabled();
++        const auto target = host_copies_issued;
++        const bool sampled = profile && target_probe.Arm(target);
+         const auto start = OrderClock::now();
+         KickRecording(true);
+         const auto published = profile ? OrderClock::now() : start;
+@@ -403,7 +416,9 @@ void Scheduler::WaitHostCopies(std::source_location caller) {
+         const auto now = OrderClock::now();
+         Gow3Stats::host_copies_wait_ns.fetch_add(OrderNs(now - start), std::memory_order_relaxed);
+         if (profile) {
+-            NoteOrderWait(1, start, now, caller, OrderNs(published - start));
++            auto parts = sampled ? target_probe.Take(target,TlouTarget::Ns(published),TlouTarget::Ns(now))
++                                 : TlouTarget::Parts{0,0,0,OrderNs(now-published)};
++            NoteOrderWait(1, start, now, caller, OrderNs(published - start), parts);
+         }
+     }
+     // gow3 20 Oct 2026 (idle CPU): nothing on the copy threads and nothing batched by this
+diff --git a/gow3_pc/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.h b/gow3_pc/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.h
+index e17d9a7..8c49ae4 100644
+--- a/gow3_pc/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.h
++++ b/gow3_pc/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.h
+@@ -25,6 +25,7 @@
+ #include "gow3_toggles.h"
+ #include "video_core/renderer_vulkan/tlou_command_hot.h"
+ #include "video_core/renderer_vulkan/tlou_host_copy_batch.h"
++#include "video_core/renderer_vulkan/target_wait.h"
+ #include "common/assert.h"
+ #include "common/interval_set.h"
+ #include "common/unique_function.h"
+@@ -1090,7 +1091,7 @@ public:
+     void RecordHostCopy(Func&& copy) {
+         Record([copy = std::forward<Func>(copy), this,
+                 seq = ++host_copies_issued](vk::CommandBuffer) {
+-            copy();
++            target_probe.Record(seq, copy);
+             host_copies_done.store(seq, std::memory_order_release);
+             host_copies_done.notify_all();
+         });
+@@ -1274,6 +1275,7 @@ private:
+     bool recorder_sleeping = false; ///< waiting on recorder_cv (guarded by recorder_mutex)
+     bool direct_mode = false; ///< the command buffer is recorded on the caller's thread
+     bool checkpoint_callers = false; ///< GOW3_GPU_CHECKPOINTS=2: marks CommandBuffer() callers
++    TlouTarget::Probe target_probe;
+     u64 host_copies_issued = 0;
+     std::atomic<u64> host_copies_done{0};
+     std::atomic<u64> guest_write_epoch{0};

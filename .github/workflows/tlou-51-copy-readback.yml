@@ -1,0 +1,236 @@
+name: TLOU #51 copy publication and readback race (no APK)
+on:
+  push:
+    branches: ['perf/tlou-51-qemu-validation-20261215']
+    paths: ['.github/workflows/tlou-51-copy-readback.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  copy:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            gow3_pc/gpu/shadps4/video_core/renderer_vulkan
+            gow3_pc/gpu/shadps4/video_core/amdgpu
+      - if: runner.arch == 'X64'
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends qemu-user g++-aarch64-linux-gnu libc6-dev-arm64-cross
+      - name: Test exact sequence and copy publication thresholds
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p out/copy
+          src=gow3_pc/gpu/shadps4
+          cat > "$src/video_core/renderer_vulkan/tlou_copy_readback_policy.h" <<'EOF'
+          // Experimental policy, used at the existing safe KickRecording boundary.
+          // No copy grouping, no changes to guest ordering or completion counters.
+          #pragma once
+          #include <cstddef>
+          #include <cstdint>
+          namespace Vulkan::Detail {
+          inline bool ShouldPublishCopyChunk(std::size_t bytes, std::uint64_t issued,
+                std::uint64_t done, bool outstanding, std::size_t threshold) noexcept {
+              return bytes>=threshold && done<issued && !outstanding;
+          }
+          inline bool ShouldParkReadback(bool pending,bool new_work,bool stopping) noexcept {
+              return pending && !new_work && !stopping;
+          }
+          }
+          EOF
+          cat > out/copy/patch.py <<'PY'
+          from pathlib import Path
+          import hashlib
+          p=Path('gow3_pc/gpu/shadps4/video_core/renderer_vulkan')
+          s=p/'vk_scheduler.cpp'
+          l=Path('gow3_pc/gpu/shadps4/video_core/amdgpu/liverpool.cpp')
+          for file,sha in [(s,'a501097776c8a47ac806c6915eee81c5e338b88a'),(l,'ecef9576980279764e16a8d75fd7937431c0fdd2')]:
+           b=file.read_bytes(); assert hashlib.sha1(f'blob {len(b)}\0'.encode()+b).hexdigest()==sha,file
+          def replace(file,a,b):
+           st=file.read_text();assert st.count(a)==1,(file,a,st.count(a));file.write_text(st.replace(a,b))
+          replace(s,'''        if (record_chunk->PublicationSize() < 4 * 1024 ||
+                      host_copies_done.load(std::memory_order_acquire) >= host_copies_issued ||
+                      recorder_outstanding.load(std::memory_order_acquire))
+                      return;''','''        // Diagnostic A/B. Default retains #51. Do not publish more
+                  // chunks while the recorder is busy, or weaken fence ordering.
+                  static const auto threshold = [] {
+                      const char* e = std::getenv("TLOU_COPY_PUBLISH_BYTES");
+                      const auto v = e ? std::atoi(e) : 4096;
+                      return v == 1024 || v == 2048 || v == 4096 || v == 8192 ? v : 4096;
+                  }();
+                  if (!Detail::ShouldPublishCopyChunk(record_chunk->PublicationSize(), host_copies_issued,
+                          host_copies_done.load(std::memory_order_acquire),
+                          recorder_outstanding.load(std::memory_order_acquire), threshold))
+                      return;''')
+          s.write_text('#include "video_core/renderer_vulkan/tlou_copy_readback_policy.h"\n'+s.read_text())
+          replace(l,'''                if (rasterizer->GetBufferCache().HasDeferredSignals()) {
+                              if (wake) {''','''                if (Vulkan::Detail::ShouldParkReadback(
+                                  rasterizer->GetBufferCache().HasDeferredSignals(),
+                                  num_commands || num_submits || submit_done, stoken.stop_requested())) {
+                              if (wake) {''')
+          replace(l,'''                        submit_cv.wait_for(lk, std::chrono::milliseconds{1});''','''                        submit_cv.wait_for(lk, std::chrono::milliseconds{1},
+                                      [this, &stoken] {
+                                          return num_commands || num_submits || submit_done || stoken.stop_requested();
+                                      });''')
+          l.write_text('#include "video_core/renderer_vulkan/tlou_copy_readback_policy.h"\n'+l.read_text())
+          PY
+          python3 out/copy/patch.py
+          git diff --check
+          git diff -- "$src/video_core/renderer_vulkan/vk_scheduler.cpp" "$src/video_core/amdgpu/liverpool.cpp" > out/copy/scheduler-readback.patch
+          cp "$src/video_core/renderer_vulkan/tlou_copy_readback_policy.h" out/copy/
+          cat > out/copy/copy.cpp <<'CPP'
+          #include <algorithm>
+          #include <array>
+          #include <atomic>
+          #include <cassert>
+          #include <chrono>
+          #include <condition_variable>
+          #include <cstdint>
+          #include <cstdio>
+          #include <cstring>
+          #include <deque>
+          #include <mutex>
+          #include <random>
+          #include <thread>
+          #include <vector>
+          #include "video_core/renderer_vulkan/tlou_copy_readback_policy.h"
+          #include "video_core/renderer_vulkan/tlou_host_copy_wait.h"
+          using namespace Vulkan::Detail;
+          using U=std::uint64_t;
+          using namespace std::chrono;
+          struct Command {unsigned bytes,work,copy_slot,copy_bytes;U seq;};
+          struct Result {double ms,wait; U chunks,check;};
+          static U burn(U seed,unsigned work) {
+              for(unsigned i=0;i<work;++i)seed=(seed*6364136223846793005ull+1442695040888963407ull)^(seed>>27);
+              return seed;
+          }
+          Result run(unsigned light,unsigned locality,unsigned cost,unsigned threshold,unsigned reps){
+              const unsigned count=light?1814:3635, fences=light?2:7, copy_n=light?15:18;
+              std::vector<Command> cmd;cmd.reserve(count);
+              std::mt19937 rng(42+light+locality);
+              for(unsigned i=0;i<count;++i) {
+                  unsigned bytes=64+(rng()%4)*64;
+                  bool copy=(i%(count/copy_n)==0);
+                  cmd.push_back({bytes,8+rng()%24,rng()%64,copy?256u*(1+rng()%8):0u,0});
+              }
+              std::array<std::array<unsigned char,2048>,64> src{},dst{};
+              for(unsigned i=0;i<64;++i)for(unsigned j=0;j<2048;++j)src[i][j]=i*31+j;
+              std::mutex lock;
+              std::condition_variable cv;
+              std::deque<std::vector<Command>> queue;
+              std::atomic<U> done{0}, finished{0};
+              std::atomic<bool> outstanding{false};
+              U issued=0,producer=1,consumer=1,chunks=0,submitted=0;
+              bool stop=false;
+              std::thread recorder([&]{
+                  while(true){
+                      std::vector<Command> batch;
+                      {std::unique_lock lk(lock);cv.wait(lk,[&]{return stop||!queue.empty();});if(queue.empty()&&stop)break;batch=std::move(queue.front());queue.pop_front();}
+                      for(auto c:batch){
+                          consumer=burn(consumer,c.work*cost);
+                          if(c.copy_bytes){std::memcpy(dst[c.copy_slot].data(),src[c.copy_slot].data(),c.copy_bytes);done.store(c.seq,std::memory_order_release);done.notify_all();}
+                      }
+                      {std::unique_lock lk(lock);++finished;if(queue.empty())outstanding.store(false,std::memory_order_release);}
+                  }
+              });
+              std::vector<Command> local;local.reserve(256);
+              unsigned bytes=0;
+              auto publish=[&]{
+                  if(local.empty())return;
+                  {std::scoped_lock lk(lock);queue.push_back(std::move(local));outstanding.store(true,std::memory_order_release);}
+                  local={};local.reserve(256);bytes=0;++chunks;++submitted;cv.notify_one();
+              };
+              double waits=0;
+              const auto start=steady_clock::now();
+              for(unsigned frame=0;frame<reps;++frame){
+                  for(unsigned i=0;i<count;++i){
+                      Command c=cmd[i];if(c.copy_bytes)c.seq=++issued;
+                      producer=burn(producer,c.work*(locality==0?1:3));
+                      bytes+=c.bytes;local.push_back(c);
+                      if(bytes>=32768||ShouldPublishCopyChunk(bytes,issued,done.load(std::memory_order_acquire),outstanding.load(std::memory_order_acquire),threshold))publish();
+                      if((i+1)%(count/fences)==0||i+1==count){
+                          const auto t=steady_clock::now();if(done.load(std::memory_order_acquire)<issued){publish();WaitForHostCopySequence(done,issued,true);}waits+=duration<double,std::milli>(steady_clock::now()-t).count();
+                      }
+                  }
+                  publish();
+              }
+              {std::scoped_lock lk(lock);stop=true;}cv.notify_one();recorder.join();
+              assert(done.load()==issued&&finished.load()==submitted);
+              for(auto c:cmd)if(c.copy_bytes)assert(std::equal(dst[c.copy_slot].begin(),dst[c.copy_slot].begin()+c.copy_bytes,src[c.copy_slot].begin()));
+              return {duration<double,std::milli>(steady_clock::now()-start).count()/reps,waits/reps,chunks,consumer^producer};
+          }
+          static void verify_readback(){
+              unsigned checks=0;
+              for(unsigned mask=0;mask<8;++mask)assert(ShouldParkReadback(mask&1,mask&2,mask&4)==(mask==1));
+              // Force arrival after servicing starts but before the waiter reacquires
+              // the mutex. Must process ready work immediately even without callback.
+              for(int i=0;i<200;++i){
+                  std::mutex m;std::condition_variable cv;
+                  bool work=false,servicing=false;
+                  std::thread producer([&]{std::unique_lock lk(m);cv.wait(lk,[&]{return servicing;});work=true;cv.notify_all();});
+                  {std::unique_lock lk(m);servicing=true;cv.notify_all();cv.wait(lk,[&]{return work;});}
+                  producer.join();
+                  std::unique_lock lk(m);
+                  assert(!ShouldParkReadback(true,work,false));++checks;
+              }
+              printf("readback predicate: %u pre-wait-arrival checks passed; no GPU speed claim\n",checks);
+          }
+          int main(){
+              verify_readback();
+              for(unsigned light:{0,1})for(unsigned loc:{0,1})for(unsigned cost:{1,3,8}){
+                  U expected=0;
+                  for(unsigned pair=0;pair<8;++pair)for(unsigned j=0;j<4;++j){
+                      unsigned thresholds[]={4096,2048,1024,8192};
+                      unsigned threshold=thresholds[(pair%2?3-j:j)];
+                      auto r=run(light,loc,cost,threshold,20);
+                      if(pair==0&&j==0)expected=r.check;else assert(expected==r.check);
+                      printf("copy,%u,%u,%u,%u,%u,%.6f,%.6f,%llu,%llu\n",light,loc,cost,pair,threshold,r.ms,r.wait,(unsigned long long)r.chunks,(unsigned long long)r.check);
+                  }
+              }
+          }
+          CPP
+          if [[ "$(uname -m)" == aarch64 ]]; then
+            g++ -O3 -std=c++20 -pthread -UNDEBUG -DTLOU_TEST_ARM_POLL -I"$src" out/copy/copy.cpp -o out/copy/bench
+            timeout 150 out/copy/bench > out/copy/copy.csv
+          else
+            aarch64-linux-gnu-g++ -O3 -std=c++20 -pthread -static -UNDEBUG -D__ANDROID__ -I"$src" out/copy/copy.cpp -o out/copy/bench
+            timeout 150 qemu-aarch64 -cpu cortex-a76 out/copy/bench > out/copy/copy.csv
+          fi
+          cat > out/copy/report.py <<'PY'
+          import statistics,collections
+          rows=collections.defaultdict(list); checks=collections.defaultdict(set)
+          for line in open("out/copy/copy.csv"):
+           if not line.startswith("copy,"): print(line.rstrip()); continue
+           _,light,loc,cost,pair,th,ms,w,ch,c=line.rstrip().split(",")
+           if pair=="0":continue
+           k=(int(light),int(loc),int(cost))
+           rows[k,int(th)].append((float(ms),float(w),int(ch)));checks[k].add(c)
+          for k in sorted(checks):
+           assert len(checks[k])==1
+           base=statistics.median(x[0] for x in rows[k,4096])
+           print("scenario",*k,"base",round(base,6))
+           for th in (1024,2048,8192):
+            curr=statistics.median(x[0] for x in rows[k,th])
+            wait=statistics.median(x[1] for x in rows[k,th])
+            chunks=statistics.median(x[2] for x in rows[k,th])
+            print("threshold",th,"delta",round(base-curr,6),"wait",round(wait,6),"chunks",chunks)
+          PY
+          python3 out/copy/report.py | tee out/copy/summary.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: copy-readback-${{ matrix.runner }}
+          path: |
+            out/copy/*.csv
+            out/copy/*.txt
+            out/copy/*.cpp
+            out/copy/*.h
+            out/copy/*.patch
+            out/copy/*.py

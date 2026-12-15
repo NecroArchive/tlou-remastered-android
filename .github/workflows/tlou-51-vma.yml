@@ -18,7 +18,7 @@ jobs:
             gow3_pc/tests/coverage51
       - name: Compare unmodified runtime against isolated VMA patch
         working-directory: gow3_pc/tests/coverage51
-        run: bash vma.sh
+        run: PATCH=vma2.patch bash vma.sh
       - uses: actions/upload-artifact@v4
         with:
           name: vma-source-arm64

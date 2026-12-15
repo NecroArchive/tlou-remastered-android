@@ -5,7 +5,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 cp "$src/runtime_memory.c" "$tmp/"
 for i in 0 1;do
-  if [[ $i == 1 ]];then patch -s -d "$tmp" -p3 < vma.patch;fi
+  if [[ $i == 1 ]];then patch -s -d "$tmp" -p3 < "${PATCH:-vma.patch}";fi
   ${CC:-gcc} -O3 -ffunction-sections -fdata-sections -I"$tmp" -I"$src" -c vma.c -o "$tmp/$i.o"
   ${OBJCOPY:-objcopy} --redefine-sym run=run$i --redefine-sym validate=validate$i "$tmp/$i.o"
   ${OBJCOPY:-objcopy} --keep-global-symbol=run$i --keep-global-symbol=validate$i "$tmp/$i.o"

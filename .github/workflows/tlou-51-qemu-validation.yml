@@ -1,0 +1,216 @@
+name: TLOU #51 candidate QEMU ARM64 (no APK)
+on:
+  push:
+    branches: ['perf/tlou-51-qemu-validation-20261215']
+    paths: ['.github/workflows/tlou-51-qemu-validation.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  qemu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            gow3_pc/gpu/shadps4/video_core/buffer_cache
+            gow3_pc/gpu/shadps4/video_core/renderer_vulkan
+      - name: Install ARM64 cross compiler and QEMU user
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends qemu-user g++-aarch64-linux-gnu libc6-dev-arm64-cross
+      - name: Compare verified #51 headers with experimental candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p out/qemu/base/video_core/{buffer_cache,renderer_vulkan}
+          src=gow3_pc/gpu/shadps4
+          for p in video_core/buffer_cache/gpu_range_cache_index.h video_core/renderer_vulkan/tlou_pending_write_index.h; do
+            cp "$src/$p" "out/qemu/base/$p"
+          done
+          test "$(git hash-object out/qemu/base/video_core/buffer_cache/gpu_range_cache_index.h)" = 580057a3e4cb3c46b2220530ea2d1a7187b529c8
+          test "$(git hash-object out/qemu/base/video_core/renderer_vulkan/tlou_pending_write_index.h)" = 292e66091e37d650dc9fe57b251cf102fe85453b
+          cp -r out/qemu/base out/qemu/new
+          cat > out/qemu/optimize.py <<'PY'
+          from pathlib import Path
+          import sys
+          root=Path(sys.argv[1])
+          G=root/'video_core/buffer_cache/gpu_range_cache_index.h'
+          P=root/'video_core/renderer_vulkan/tlou_pending_write_index.h'
+          def replace(f,old,new):
+           s=f.read_text()
+           assert s.count(old)==1,(f,s.count(old))
+           f.write_text(s.replace(old,new))
+          replace(G,'''    for (std::uint64_t w = first; w <= last; ++w) {
+                  auto& word = words[w >> 6];
+                  const std::uint64_t bit = std::uint64_t{1} << (w & 63);
+                  if (!(word.load(std::memory_order_relaxed) & bit)) {
+                      word.fetch_or(bit, std::memory_order_relaxed);
+                  }
+              }
+          }''','''    if (last - first < 4) {
+                  for (std::uint64_t w = first; w <= last; ++w) {
+                      auto& word = words[w >> 6];
+                      const auto bit = std::uint64_t{1} << (w & 63);
+                      if (!(word.load(std::memory_order_relaxed) & bit))
+                          word.fetch_or(bit, std::memory_order_relaxed);
+                  }
+                  return;
+              }
+              for (std::uint64_t i = first >> 6; i <= (last >> 6); ++i) {
+                  const auto lo = i == (first >> 6) ? first & 63 : 0;
+                  const auto hi = i == (last >> 6) ? last & 63 : 63;
+                  const auto mask = (UINT64_MAX << lo) & (UINT64_MAX >> (63 - hi));
+                  auto& word = words[i];
+                  if ((word.load(std::memory_order_relaxed) & mask) != mask)
+                      word.fetch_or(mask, std::memory_order_relaxed);
+              }
+          }
+          inline bool AnyGpuWriteWindows(const std::atomic<std::uint64_t>* words,
+                                         std::uint64_t window_bits,
+                                         std::uint64_t address,
+                                         std::uint64_t size) noexcept {
+              if (!size) return false;
+              if (size - 1 > UINT64_MAX - address) return true;
+              const auto first = address >> 16;
+              const auto last = (address + size - 1) >> 16;
+              if (last >= window_bits) return true;
+              if (last - first < 4) {
+                  for (auto w = first; w <= last; ++w)
+                      if (words[w >> 6].load(std::memory_order_relaxed) & (std::uint64_t{1} << (w & 63)))
+                          return true;
+                  return false;
+              }
+              if ((first >> 6) == (last >> 6)) {
+                  const auto mask = (UINT64_MAX << (first & 63)) &
+                                    (UINT64_MAX >> (63 - (last & 63)));
+                  return (words[first >> 6].load(std::memory_order_relaxed) & mask) != 0;
+              }
+              if (words[first >> 6].load(std::memory_order_relaxed) & (UINT64_MAX << (first & 63)))
+                  return true;
+              for (auto i = (first >> 6) + 1; i < (last >> 6); ++i)
+                  if (words[i].load(std::memory_order_relaxed)) return true;
+              return (words[last >> 6].load(std::memory_order_relaxed) &
+                      (UINT64_MAX >> (63 - (last & 63)))) != 0;
+          }''')
+          replace(G,'''    template <class Fn>
+              void ForCandidates''','''    template <class Pred>
+              bool AnyPrefix(std::size_t count, std::uint64_t address, std::uint64_t size,
+                             Pred&& pred) const {
+                  const auto mask = BucketMask(address, size);
+                  if (!mask) return false;
+                  const auto& first = bucket_slots[std::countr_zero(mask)];
+                  for (std::size_t word = 0; word < (count + 63) / 64; ++word) {
+                      auto bits = first[word];
+                      for (auto extra = mask & (mask - 1); extra; extra &= extra - 1)
+                          bits |= bucket_slots[std::countr_zero(extra)][word];
+                      while (bits) {
+                          if (pred(word * 64 + std::countr_zero(bits))) return true;
+                          bits &= bits - 1;
+                      }
+                  }
+                  return false;
+              }
+          
+              template <class Fn>
+              void ForCandidates''')
+          replace(P,'''        bool found = false;
+                  index.VisitPrefix(writes.size(), begin, Span(begin, end), [&](std::size_t slot) {
+                      if (found || slot >= writes.size()) return;
+                      const Write& write = writes[slot];
+                      if (begin < write.end && write.begin < end && live(write)) {
+                          found = true;
+                      }
+                  });
+                  return found;''','''        return index.AnyPrefix(writes.size(), begin, Span(begin, end),
+                      [&](std::size_t slot) {
+                          if (slot >= writes.size()) return false;
+                          const auto& write = writes[slot];
+                          return begin < write.end && write.begin < end && live(write);
+                      });''')
+          replace(G,'''        Words candidates{};
+                  const auto mask = BucketMask(address, size);
+                  for (std::uint64_t bits = mask; bits; bits &= bits - 1) {''','''        const auto mask = BucketMask(address, size);
+                  if (!mask) return;
+                  Words candidates = bucket_slots[std::countr_zero(mask)];
+                  for (std::uint64_t bits = mask & (mask - 1); bits; bits &= bits - 1) {''')
+          PY
+          python3 out/qemu/optimize.py out/qemu/new
+          cat > out/qemu/test.cpp <<'CPP'
+          #include <algorithm>
+          #include <array>
+          #include <atomic>
+          #include <cassert>
+          #include <chrono>
+          #include <cstdint>
+          #include <cstdio>
+          #include <random>
+          #include <thread>
+          #include <vector>
+          #include "video_core/renderer_vulkan/tlou_pending_write_index.h"
+          using U=std::uint64_t; using W=std::uint32_t;
+          struct Write {U begin,end,position;};
+          using Index=Vulkan::Detail::PendingWriteIndex<Write>;
+          using namespace VideoCore::Detail;
+          static constexpr U N=4096;
+          using Bitmap=std::array<std::atomic<U>,N/64>;
+          static bool oldquery(const Bitmap& b,U addr,U size){if(!size)return false; if(size-1>UINT64_MAX-addr)return true;const auto first=addr>>16,last=(addr+size-1)>>16;if(last>=N)return true;for(U w=first;w<=last;++w)if(b[w>>6].load(std::memory_order_relaxed)&(1ull<<(w&63)))return true;return false;}
+          static void oldmark(Bitmap& b,U addr,U size){if(!size)return;const U first=addr>>16;if(first>=N)return;const U end=size-1>UINT64_MAX-addr?UINT64_MAX:addr+size-1;const U last=std::min(end>>16,N-1);for(U w=first;w<=last;++w){auto& word=b[w>>6];U bit=1ull<<(w&63);if(!(word.load(std::memory_order_relaxed)&bit))word.fetch_or(bit,std::memory_order_relaxed);}}
+          static bool query(const Bitmap& b,U addr,U size){
+          #ifdef CANDIDATE
+          return AnyGpuWriteWindows(b.data(),N,addr,size);
+          #else
+          return oldquery(b,addr,size);
+          #endif
+          }
+          static Write gen(std::mt19937_64& rng,int pattern){U page=pattern==0?rng()%2048:pattern==1?rng()%32:rng()%4;U a=(page<<16)+(rng()%4096)*4;U sz=(rng()%2?64:4096)+rng()%64;return{a,a+sz,rng()%256};}
+          static void verify(){std::mt19937_64 r(314159);unsigned checks=0;Index idx;std::vector<Write>w;for(int k=0;k<15000;++k){const auto op=r()%10;if(op<2){w.resize(r()%2200);for(auto& x:w)x=gen(r,k%3);idx.Rebuild(w);}else if(op<5){w.push_back(gen(r,k%3));idx.Append(w);}else if(op<7&&!w.empty()){size_t i=r()%w.size();w[i]=gen(r,k%3);idx.Set(i,w[i]);}else if(op<8&&!w.empty()){w.erase(w.begin(),w.begin()+r()%w.size());idx.Rebuild(w);}for(int q=0;q<15;++q){auto x=gen(r,k%3);if(q%3==0&&!w.empty())x=w[r()%w.size()];if(q%7==0)x.end=x.begin;if(q%11==0)x.end=x.begin+65536;W hint=r()%(w.size()+30);std::optional<W> expected;if(idx.CanQuery(w.size())){auto h=hint<w.size()?hint:0;for(size_t i=0;i<w.size();++i){auto j=(h+i)%w.size();if(x.begin<=w[j].end&&w[j].begin<=x.end){expected=j;break;}}}assert(expected==idx.FirstOverlap(w,hint,x.begin,x.end));bool live=false;if(idx.CanQueryLive(w.size())&&x.end>x.begin)for(auto& y:w)if(x.begin<y.end&&y.begin<x.end&&y.position>128){live=true;break;}assert(idx.AnyLiveOverlap(w,x.begin,x.end,[](auto& y){return y.position>128;})==live);checks+=2;}}
+          for(int k=0;k<10000;++k){Bitmap a{},b{};for(int j=0;j<8;++j){U addr=r()%(N<<16),size=r()%((j%3==0?64:2)<<16);if(j==0&&k%13==0){addr=UINT64_MAX-(r()%65536);size=UINT64_MAX;}if(j==1&&k%7==0)size=0;oldmark(a,addr,size);MarkGpuWriteWindows(b.data(),N,addr,size);for(size_t i=0;i<a.size();++i)assert(a[i].load()==b[i].load());for(int q=0;q<4;++q){U qa=r()%((N+2)<<16),qs=r()%((q%2?128:2)<<16);if(q==0&&k%11==0)qa=UINT64_MAX-100;assert(oldquery(a,qa,qs)==query(b,qa,qs));++checks;}}}
+          for(int k=0;k<200;++k){Bitmap a{},ref{};std::array<std::vector<std::pair<U,U>>,4> ranges;for(auto& v:ranges)for(int i=0;i<200;++i){U addr=r()%(N<<16),sz=r()%(8<<16);v.emplace_back(addr,sz);oldmark(ref,addr,sz);}std::array<std::jthread,4> threads;for(int i=0;i<4;++i)threads[i]=std::jthread([&,i]{for(auto [x,y]:ranges[i])MarkGpuWriteWindows(a.data(),N,x,y);});for(auto& t:threads)t.join();for(size_t i=0;i<a.size();++i){assert(a[i].load()==ref[i].load());++checks;}}
+          for(int batch=0;batch<2000;++batch){GpuRangeCacheIndex<512> ix;std::array<U,512> masks{};for(size_t i=0;i<masks.size();++i){U a=r()%(512ull<<20),sz=(r()%8+1)*65536;ix.Replace(i,a,sz);masks[i]=decltype(ix)::BucketMask(a,sz);}for(int q=0;q<20;++q){U a=r()%(512ull<<20),sz=(r()%32+1)*65536;const U m=decltype(ix)::BucketMask(a,sz);std::vector<size_t> expect,got;for(size_t i=0;i<masks.size();++i)if(masks[i]&m)expect.push_back(i);ix.ForCandidates(a,sz,[&](size_t i){got.push_back(i);ix.Clear(i);masks[i]=0;});assert(got==expect);++checks;}}
+          printf("parity_checks=%u concurrent_batches=200 mutation_batches=2000\n",checks);}
+          static void bench(){std::mt19937_64 r(1234);constexpr int K=40000;struct Q{U addr,size;W hint;};std::vector<Q> queries;queries.reserve(K);for(int i=0;i<K;++i){auto x=gen(r,i%3);queries.push_back({x.begin,x.end-x.begin,W(r()%300)});}using Clock=std::chrono::steady_clock;for(int pattern=0;pattern<3;++pattern)for(int n:{32,64,128,512,2048}){Index idx;std::vector<Write>w;for(int i=0;i<n;++i)w.push_back(gen(r,pattern));idx.Rebuild(w);for(int pass=0;pass<4;++pass){auto t=Clock::now();U sum=0;for(auto q:queries){auto found=idx.FirstOverlap(w,q.hint,q.addr,q.addr+q.size);sum+=found?*found+1:0;if(n>=128)sum+=idx.AnyLiveOverlap(w,q.addr,q.addr+q.size,[](auto& y){return y.position>128;});}auto dt=std::chrono::duration<double,std::nano>(Clock::now()-t).count()/queries.size();printf("index,%d,%d,%d,%.3f,%llu\n",pattern,n,pass,dt,(unsigned long long)sum);}}
+          for(int pattern=0;pattern<3;++pattern){Bitmap b{};for(int i=0;i<32;++i)MarkGpuWriteWindows(b.data(),N,r()%(N<<16),64);for(int pass=0;pass<4;++pass){auto t=Clock::now();U sum=0;for(auto q:queries){U addr=(q.addr%(N<<16)),size=pattern==0?64:pattern==1?65536:4*1024*1024;sum+=query(b,addr,size);}auto dt=std::chrono::duration<double,std::nano>(Clock::now()-t).count()/queries.size();printf("bitmap,%d,0,%d,%.3f,%llu\n",pattern,pass,dt,(unsigned long long)sum);}}}
+          int main(int argc,char**){if(argc==1)verify();else bench();}
+          CPP
+          qemu-aarch64 --version
+          aarch64-linux-gnu-g++ --version
+          aarch64-linux-gnu-g++ -std=c++20 -O3 -static -pthread -UNDEBUG -Iout/qemu/base out/qemu/test.cpp -o out/qemu/base-test
+          aarch64-linux-gnu-g++ -std=c++20 -O3 -static -pthread -UNDEBUG -DCANDIDATE -Iout/qemu/new out/qemu/test.cpp -o out/qemu/new-test
+          file out/qemu/{base,new}-test
+          for mode in base new; do
+            timeout 150 qemu-aarch64 -cpu cortex-a76 out/qemu/$mode-test | tee out/qemu/$mode-parity.txt
+          done
+          for i in 1 2 3; do
+            if ((i%2)); then modes="base new"; else modes="new base"; fi
+            for mode in $modes; do
+              timeout 100 qemu-aarch64 -cpu cortex-a76 out/qemu/$mode-test bench > out/qemu/$mode-$i.csv
+            done
+          done
+          cat > out/qemu/report.py <<'PY'
+          import csv,glob,statistics,collections
+          values=collections.defaultdict(list)
+          checks=collections.defaultdict(set)
+          for f in glob.glob("out/qemu/*.csv"):
+           label=f.split("/")[-1].split("-")[0]
+           for phase,pattern,count,pas,ns,check in csv.reader(open(f)):
+            if pas=="0": continue
+            k=(phase,int(pattern),int(count))
+            values[label,k].append(float(ns))
+            checks[k].add(check)
+          print("phase,pattern,count,base_ns,candidate_ns,relative_percent,checksum_match")
+          for k in sorted(checks):
+           assert len(checks[k])==1,(k,checks[k])
+           a=statistics.median(values["base",k]);b=statistics.median(values["new",k])
+           print(*k,round(a,3),round(b,3),round((a-b)/a*100,2),True,sep=",")
+          PY
+          python3 out/qemu/report.py | tee out/qemu/summary.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: tlou-qemu-validation
+          path: |
+            out/qemu/*.csv
+            out/qemu/*.txt
+            out/qemu/*.py
+            out/qemu/test.cpp

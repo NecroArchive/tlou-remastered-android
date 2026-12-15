@@ -1,0 +1,680 @@
+name: TLOU 51 cumulative SRT + dirty + exact program and compute caches (no APK)
+on:
+  push:
+    branches: ['perf/tlou-51-qemu-validation-20261215']
+    paths: ['.github/workflows/tlou-51-cumulative-lookup.yml']
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            gow3_pc/gpu/shadps4/video_core/renderer_vulkan
+            gow3_pc/gpu/shadps4/shader_recompiler/ir/passes
+            gow3_pc/gpu/shadps4/video_core/buffer_cache
+      - if: runner.arch == 'X64'
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends qemu-user g++-aarch64-linux-gnu libc6-dev-arm64-cross robin-map-dev
+      - if: runner.arch == 'ARM64'
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends robin-map-dev
+      - name: Run combined parity and cost comparison
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p out/srt
+          src=gow3_pc/gpu/shadps4
+          sed 's/namespace Vulkan::Detail/namespace OldVulkan::Detail/g' "$src/video_core/renderer_vulkan/tlou_command_hot.h" > out/srt/old_command_hot.h
+          cat > out/srt/patch.py <<'PY'
+          from pathlib import Path
+          import hashlib
+          p=Path('gow3_pc/gpu/shadps4')
+          files={
+           'shader_recompiler/ir/passes/srt.h':'d607c0dff2466c412baf0e86320f92e5d6f8630e',
+           'video_core/renderer_vulkan/vk_rasterizer.h':'985addb5bd3368257c035a1e328f70604b48732c',
+           'video_core/renderer_vulkan/vk_rasterizer.cpp':'31ceade37d887cee43a0a71b0c03ce7067260988',
+           'video_core/renderer_vulkan/tlou_command_hot.h':'afc7efc50bd4896fb158eddf67fd6f280232eda3'}
+          for f,h in files.items():
+           b=(p/f).read_bytes();assert hashlib.sha1(f'blob {len(b)}\0'.encode()+b).hexdigest()==h,f
+          def rep(f,a,b):
+           f=p/f;s=f.read_text();assert s.count(a)==1,(f,a);f.write_text(s.replace(a,b))
+          # Program lifetime is permanent: RegisterWalkerCode retains unique_ptrs in
+          # a process-static vector and words are not resized after registration.
+          # Identity avoids the out-of-line SrtProgramCode() call on every memo hit.
+          rep('shader_recompiler/ir/passes/srt.h','''PFN_SrtWalker RegisterWalkerCode(const u8* ptr, size_t size);''','''inline const void* SrtWalkerIdentity(PFN_SrtWalker walker) noexcept {
+          #ifdef ARCH_X86_64
+              return reinterpret_cast<const void*>(walker);
+          #else
+              return walker.program;
+          #endif
+          }
+          PFN_SrtWalker RegisterWalkerCode(const u8* ptr, size_t size);''')
+          rep('video_core/renderer_vulkan/vk_rasterizer.h','''    const SrtPlan& SrtPlanFor(const Shader::Info& info);''','''    const SrtPlan& SrtPlanFor(const Shader::Info& info);
+              const SrtPlan& SrtPlanMiss(const Shader::Info& info, const void* walker,
+                                        std::pair<const void*, const SrtPlan*>& memo);''')
+          rep('video_core/renderer_vulkan/vk_rasterizer.cpp','''    const void* walker = Shader::SrtWalkerCode(srt.walker_func);
+              const auto tag = reinterpret_cast<uintptr_t>(walker) >> 4;
+              auto& memo = srt_plan_memo[(tag ^ (tag >> 7)) & (SrtPlanMemoSize - 1)];
+              if (memo.first == walker && memo.second) {
+                  return *memo.second;
+              }
+              auto [it, inserted] = srt_plans.try_emplace(walker);''','''    const void* walker = Shader::SrtWalkerIdentity(srt.walker_func);
+              const auto tag = reinterpret_cast<uintptr_t>(walker) >> 4;
+              auto& memo = srt_plan_memo[(tag ^ (tag >> 7)) & (SrtPlanMemoSize - 1)];
+              if (memo.first == walker && memo.second) {
+                  return *memo.second;
+              }
+              return SrtPlanMiss(info, walker, memo);
+          }
+          
+          const Rasterizer::SrtPlan& Rasterizer::SrtPlanMiss(const Shader::Info& info,
+                  const void* walker, std::pair<const void*, const SrtPlan*>& memo) {
+              const auto& srt = info.srt_info;
+              auto [it, inserted] = srt_plans.try_emplace(walker);''')
+          # For a single node the generic walker need not initialize stack tables
+          # or do parent addressing. Preserve dynamic/bounds/dirty checks exactly.
+          rep('video_core/renderer_vulkan/tlou_command_hot.h','''    std::uint64_t tables[16];
+              if (nodes.size() > 16) return false;''','''    if (nodes.size() == 1) {
+                  const auto& n = nodes[0];
+                  if (n.dynamic) return true;
+                  if (n.parent >= 0) return false;
+                  if (std::size_t(n.offset) + sizeof(std::uint64_t) > user.size()) return true;
+                  std::uint64_t v;
+                  std::memcpy(&v, user.data() + n.offset, sizeof(v));
+                  v &= 0xffffffffffffULL;
+                  return !v || !n.extent || !written(v, n.extent);
+              }
+              std::uint64_t tables[16];
+              if (nodes.size() > 16) return false;''')
+          PY
+          python3 out/srt/patch.py
+          git diff --check
+          git diff > out/srt/srt.patch
+          python3 - <<'PY'
+          from pathlib import Path
+          s=Path('gow3_pc/gpu/shadps4/video_core/buffer_cache/range_set.h').read_text()
+          body=s[s.index('struct RangeSet {'):s.index('// gow3 26 Oct 2026: RangeMap')]
+          body=body.replace('    bool Intersects(VAddr base_address, size_t size) const {','''    bool CleanGap(VAddr a, size_t n, VAddr& lo, VAddr& hi) const {
+                  if (!n) {lo=a;hi=a;return true;}
+                  auto it=m_ranges.upper_bound(a);
+                  lo=0;
+                  if(it!=m_ranges.begin()){
+                      auto prev=std::prev(it);
+                      if(prev->second>a){lo=prev->first;hi=prev->second;return false;}
+                      lo=prev->second;
+                  }
+                  hi=it==m_ranges.end()?~VAddr(0):it->first;
+                  if(hi<a+n){lo=it->first;hi=it->second;return false;}
+                  return true;
+              }
+          
+              bool Intersects(VAddr base_address, size_t size) const {''',1)
+          Path('out/srt/exact_range_set.h').write_text('#pragma once\n#include <map>\n#include <algorithm>\n#include <iterator>\n#include <cstdint>\nnamespace VideoCore { using VAddr=std::uint64_t;\n'+body+'}\n')
+          PY
+          cat > out/srt/clean_range_epoch.h <<'CPP'
+          #pragma once
+          #include <array>
+          #include <atomic>
+          #include <algorithm>
+          #include <cstdint>
+          #include <limits>
+          #include <shared_mutex>
+          class CleanRangeEpoch {
+           using U=std::uint64_t;
+           static inline std::atomic<U> next{1};
+           const U id=next.fetch_add(1,std::memory_order_relaxed);
+           std::array<std::atomic<U>,4096> epochs{};
+           std::atomic<U> wide{0};
+           static U bucket(U p){return (p^(p>>12)^(p>>24))&4095;}
+           struct Memo {U owner,addr,size,epoch,wide;bool dirty;};
+           static inline thread_local std::array<Memo,4096> recent{};
+          public:
+           // Caller owns the exact range-set exclusive lock; invalidate BEFORE mutation.
+           void before_add(U a,U n){
+            if(!n)return;
+            if(n-1>std::numeric_limits<U>::max()-a){wide.fetch_add(1,std::memory_order_acq_rel);return;}
+            U p=a>>16,last=(a+n-1)>>16;
+            if(last-p>=64){wide.fetch_add(1,std::memory_order_acq_rel);return;}
+            for(;p<=last;++p)epochs[bucket(p)].fetch_add(1,std::memory_order_acq_rel);
+           }
+           template<bool positive,class Read> bool query(U a,U n,std::shared_mutex& lock,Read read)const{
+            if(!n||n-1>std::numeric_limits<U>::max()-a||(a>>16)!=((a+n-1)>>16)){
+             std::shared_lock guard(lock);U lo=0,hi=0;return !read(lo,hi);
+            }
+            U b=bucket(a>>16);
+            auto& m=recent[b];
+            if(m.owner==id&&(!m.dirty?(a>=m.addr&&a+n<=m.size):(positive&&a<m.size&&a+n>m.addr))&&
+               m.wide==wide.load(std::memory_order_acquire)&&
+               m.epoch==epochs[b].load(std::memory_order_acquire))return m.dirty;
+            std::shared_lock guard(lock);
+            U lo=0,hi=0;
+            bool clean=read(lo,hi);
+            if(clean||positive)m={id,std::max<U>(lo,a&~65535ULL),std::min<U>(hi,(a&~65535ULL)+65536),epochs[b].load(std::memory_order_relaxed),wide.load(std::memory_order_relaxed),!clean};
+            return !clean;
+           }
+          };
+          CPP
+          cat > out/srt/tlou_tick_write_memo.h <<'CPP'
+          #pragma once
+          #include <array>
+          #include <cstdint>
+          #include <cstddef>
+          namespace VideoCore::Detail {
+          // The existing exclusive gpu_ranges_mutex protects writes, rehash and
+          // sweep. unordered_map keeps element references stable across rehash.
+          // Invalidate BEFORE any erase. No cached reference is used by readers.
+          template<class Map, std::size_t N=2048>
+          class TickWriteMemo {
+              static_assert(N && !(N&(N-1)));
+              using U=typename Map::key_type;
+              using Tick=typename Map::mapped_type;
+              struct Slot { U key{}; Tick* ptr{}; Tick value{}; };
+              std::array<Slot,N> entries{};
+          public:
+              void Note(Map& map, U key, Tick tick) {
+                  auto& slot=entries[(key^(key>>11)^(key>>22))&(N-1)];
+                  if(slot.ptr && slot.key==key) {
+                      if(slot.value!=tick){*slot.ptr=tick;slot.value=tick;}
+                      return;
+                  }
+                  auto [it,fresh]=map.try_emplace(key,tick);
+                  if(!fresh)it->second=tick;
+                  slot={key,&it->second,tick};
+              }
+              void Invalidate() noexcept { entries.fill({}); }
+          };
+          }
+          CPP
+          cat > out/srt/tlou_recent_exact.h <<'CPP'
+          #pragma once
+          #include <array>
+          #include <cstddef>
+          #include <cstdint>
+          namespace Vulkan::Detail {
+          // Exact positive cache of stable, map-owned objects, command thread only.
+          // Never memoize a miss; invalidate before any owning erase.
+          template<class T,std::size_t N=2048>
+          class RecentExact {
+              static_assert(N && !(N&(N-1)));
+              struct Slot { std::uint64_t key{}; T* ptr{}; };
+              std::array<Slot,N> slots{};
+              static std::size_t Index(std::uint64_t key) {
+                  return (key^(key>>21)^(key>>42))&(N-1);
+              }
+          public:
+              T* Find(std::uint64_t key) const {
+                  const auto& s=slots[Index(key)];
+                  return s.key==key?s.ptr:nullptr;
+              }
+              void Remember(std::uint64_t key,T* ptr) { slots[Index(key)]={key,ptr}; }
+              void Forget(std::uint64_t key) {
+                  auto& s=slots[Index(key)];
+                  if(s.key==key)s.ptr=nullptr;
+              }
+          };
+          }
+          CPP
+          cat > out/srt/bench.cpp <<'CPP'
+          
+          #include <array>
+          #include <atomic>
+          #include <algorithm>
+          #include <cassert>
+          #include <chrono>
+          #include <cstdint>
+          #include <cstdio>
+          #include <cstring>
+          #include <limits>
+          #include <memory>
+          #include <mutex>
+          #include <random>
+          #include <shared_mutex>
+          #include <span>
+          #include <thread>
+          #include <unordered_map>
+          #include <vector>
+          #include "exact_range_set.h"
+          #include "tlou_tick_write_memo.h"
+          #include "tlou_recent_exact.h"
+          #include <tsl/robin_map.h>
+          #include "clean_range_epoch.h"
+          #include "old_command_hot.h"
+          #include "video_core/renderer_vulkan/tlou_command_hot.h"
+          using U=std::uint64_t;
+          struct Node {int parent;unsigned offset,extent;bool dynamic;};
+          struct Program {std::vector<unsigned> words;std::vector<Node> plan;};
+          [[gnu::noinline]] const void* ProgramCode(const Program* p){return p->words.data();}
+          using Plan=std::vector<Node>;
+          struct Cache {
+           std::unordered_map<const void*,Plan> map;
+           std::array<std::pair<const void*,const Plan*>,2048> memo{};
+           [[gnu::noinline]] const Plan& miss(const Program* p,const void* k,std::pair<const void*,const Plan*>& m){
+            auto [it,fresh]=map.try_emplace(k);if(fresh)it->second=p->plan;
+            m={k,&it->second};return it->second;
+           }
+           template<bool opt>const Plan& get(const Program* p){
+            const void* k=opt?static_cast<const void*>(p):ProgramCode(p);
+            auto tag=reinterpret_cast<std::uintptr_t>(k)>>4;
+            auto& m=memo[(tag^(tag>>7))&2047];if(m.first==k&&m.second)return *m.second;
+            return miss(p,k,m);
+           }
+          };
+          struct World {
+           VideoCore::RangeSet ranges;
+           std::shared_mutex lock;
+           CleanRangeEpoch memo;
+           std::array<std::atomic<U>,64> ever{};
+           using Ticks=std::unordered_map<U,U>;
+           Ticks page_ticks,window_ticks;
+           VideoCore::Detail::TickWriteMemo<Ticks> pages,windows;
+           template<bool opt>void note(U address,U size,U tick){
+            std::unique_lock guard(lock);
+            if(!size)return;
+            unsigned shift=size>65536?20:12;
+            auto& map=size>65536?window_ticks:page_ticks;
+            auto& cache=size>65536?windows:pages;
+            for(U k=address>>shift;k<=((address+size-1)>>shift);++k){
+             if constexpr(opt)cache.Note(map,k,tick);else map[k]=tick;
+            }
+           }
+           template<bool opt>void sweep(U tick){
+            std::unique_lock guard(lock);if constexpr(opt){pages.Invalidate();windows.Invalidate();}
+            std::erase_if(page_ticks,[&](auto& p){return p.second<tick;});
+            std::erase_if(window_ticks,[&](auto& p){return p.second<tick;});
+           }
+           template<bool opt>void add(U a,U n){
+            std::unique_lock guard(lock);
+            if(ranges.Contains(a,n))return;
+            if constexpr(opt)memo.before_add(a,n);
+            if(n)for(U p=a>>16;p<=((a+n-1)>>16);++p)ever[(p&4095)>>6].fetch_or(1ULL<<(p&63),std::memory_order_relaxed);
+            ranges.Add(a,n);
+           }
+           template<bool positive=false>void sub(U a,U n){std::unique_lock guard(lock);if constexpr(positive)memo.before_add(a,n);ranges.Subtract(a,n);}
+           template<bool opt,bool positive=false>bool dirty(U a,U n){
+            if(!n)return false;
+            bool may=false;
+            for(U p=a>>16;p<=((a+n-1)>>16);++p)may|=bool(ever[(p&4095)>>6].load(std::memory_order_relaxed)&(1ULL<<(p&63)));
+            if(!may)return false;
+            if constexpr(opt)return memo.query<positive>(a,n,lock,[&](U& lo,U& hi){return ranges.CleanGap(a,n,lo,hi);});
+            else{std::shared_lock g(lock);return ranges.Intersects(a,n);}
+           }
+          };
+          template<bool positive>static void verify(){
+           World w;
+           std::mt19937_64 r(1671);
+           for(unsigned i=0;i<250000;++i){
+            U a=(r()%4096)*65536+(r()%256)*64,n=1+r()%32768;
+            if(i%3==0)w.add<true>(a,n);else if(i%3==1)w.sub<positive>(a,n);
+            U q=(i%2==0?a:(r()%4096)*65536+(r()%128)*64),s=1+r()%8192;
+            bool expected=w.dirty<false>(q,s);
+            assert((w.dirty<true,positive>(q,s)==expected));assert((w.dirty<true,positive>(q,s)==expected));
+           }
+           World x;
+           constexpr U a=65536+32;
+           x.add<true>(65536,8);
+           std::atomic<unsigned> ready{0},ack{~0u};
+           std::thread writer([&]{
+            for(unsigned i=1;i<=8000;++i){
+             while(ack.load(std::memory_order_acquire)!=2*i-2)std::this_thread::yield();
+             x.add<true>(a,8);ready.store(2*i-1,std::memory_order_release);
+             while(ack.load(std::memory_order_acquire)!=2*i-1)std::this_thread::yield();
+             x.sub<positive>(a,8);ready.store(2*i,std::memory_order_release);
+            }
+           });
+           for(unsigned i=1;i<=8000;++i){
+            assert((!x.dirty<true,positive>(a,8)));assert((!x.dirty<true,positive>(a,8)));ack.store(2*i-2,std::memory_order_release);
+            while(ready.load(std::memory_order_acquire)!=2*i-1)std::this_thread::yield();
+            assert(((x.dirty<true,positive>(a,8))));assert(((x.dirty<true,positive>(a,8))));ack.store(2*i-1,std::memory_order_release);
+            while(ready.load(std::memory_order_acquire)!=2*i)std::this_thread::yield();
+            assert((!x.dirty<true,positive>(a,8)));
+           }
+           writer.join();
+           // Wide add must invalidate a cached negative in every covered bucket.
+           x.add<true>(0,8);assert((!x.dirty<true,positive>(32,8)));x.add<true>(0,65*65536);assert((x.dirty<true,positive>(32,8)));
+           // Cache must not cross object lifetimes or owner identity.
+           World y;y.add<true>(0,8);assert((!y.dirty<true,positive>(32,8)));assert((x.dirty<true,positive>(32,8)));
+           puts("parity=500000 randomized queries + ordered cross-thread queries + wide/owner checks");
+          }
+          static void verify_ticks(){
+           World a,b;
+           std::mt19937_64 rng(123987);
+           unsigned checks=0;
+           for(U i=0;i<250000;++i){
+              U k=rng()%32768,addr=k*4096+(rng()%16)*16;
+              U size=(i%7==0)?(65537+rng()%1048576):(1+rng()%16384);
+              a.note<false>(addr,size,i);b.note<true>(addr,size,i);
+              if(i%127==0){a.sweep<false>(i-std::min<U>(i,2000));b.sweep<true>(i-std::min<U>(i,2000));}
+              if(i%991==0){a.page_ticks.rehash(a.page_ticks.size()*2+1);b.page_ticks.rehash(b.page_ticks.size()*2+1);}
+              auto page=addr>>12,window=addr>>20;
+              auto get=[](auto& map,U key){auto it=map.find(key);return it==map.end()?0:it->second;};
+              assert(get(a.page_ticks,page)==get(b.page_ticks,page));
+              assert(get(a.window_ticks,window)==get(b.window_ticks,window));
+              checks+=2;
+              if(i%4096==0){assert(a.page_ticks==b.page_ticks);assert(a.window_ticks==b.window_ticks);}
+           }
+           assert(a.page_ticks==b.page_ticks&&a.window_ticks==b.window_ticks);
+           printf("tick-parity=%u exact checks; rehash, prune, repeated writes\n",checks);
+          }
+          static void verify_lookup(){
+              tsl::robin_map<U,std::unique_ptr<U>> map;
+              Vulkan::Detail::RecentExact<U> cache;
+              std::mt19937_64 rng(7113);
+              unsigned checks=0;
+              for(unsigned i=0;i<300000;++i){
+                  U key=(rng()%8192)*0x9e3779b97f4a7c15ULL;
+                  if(i%7==0){cache.Forget(key);map.erase(key);}
+                  else if(i%3==0)map.try_emplace(key,std::make_unique<U>(i));
+                  if(i%8192==0)map.reserve(map.size()+4096);
+                  auto it=map.find(key);
+                  U* expected=it==map.end()?nullptr:it->second.get();
+                  U* actual=cache.Find(key);
+                  if(!actual&&expected){cache.Remember(key,expected);actual=expected;}
+                  assert(actual==expected);
+                  if(actual)assert(*actual==*expected);
+                  ++checks;
+              }
+              printf("lookup-parity=%u exact pointer checks, erase, collision, growth\n",checks);
+          }
+          struct Event{unsigned p,root;U addr,size;bool mutation; U tick_addr,tick_size; bool compute; U key,compute_key;};
+          template<int mode>double run(const std::vector<std::unique_ptr<Program>>& progs,const std::vector<Event>& ev,std::array<U,4096>& tables,unsigned reps,U& digest,unsigned coverage,unsigned dirty_pct){
+           World w;Cache cache;
+           constexpr bool tick_opt=mode==2||mode==4;
+           constexpr bool lookup_opt=mode==3||mode==4;
+           tsl::robin_map<U,const Program*> program_map;
+           tsl::robin_map<U,const U*> compute_map;
+           std::array<U,53> compute_objects{};
+           Vulkan::Detail::RecentExact<const Program> recent_program;
+           Vulkan::Detail::RecentExact<const U,128> recent_compute;
+           for(U j=0;j<progs.size();++j)program_map.emplace(j*0x9e3779b97f4a7c15ULL,progs[j].get());
+           for(U j=0;j<53;++j){compute_objects[j]=j*13+1;compute_map.emplace(j*0xbf58476d1ce4e5b9ULL,&compute_objects[j]);}
+           for(U p=0;p<4096;++p)if((p*17)%100<coverage)w.add<(mode!=0)>(p*65536,dirty_pct==100?65536:64);
+           for(U p=0;p<4096;++p)if((p*17)%100<coverage&&((p*37+13)%100>=dirty_pct))w.sub<(mode!=0)>(p*65536,65536);
+           auto begin=std::chrono::steady_clock::now();U sum=0;
+           for(unsigned i=0;i<reps;++i){
+           for(auto e:ev){
+            if(e.tick_size)w.note<tick_opt>(e.tick_addr,e.tick_size,i/2+1);
+            if(e.mutation){w.add<(mode!=0)>(e.addr,e.size);w.sub<(mode!=0)>(e.addr,e.size);}
+            const Program* program=nullptr;
+            if constexpr(lookup_opt)program=recent_program.Find(e.key);
+            if(!program){
+                auto it=program_map.find(e.key);assert(it!=program_map.end());
+                program=it->second;
+                if constexpr(lookup_opt)recent_program.Remember(e.key,program);
+            }
+            if(e.compute){
+                const U* ptr=nullptr;
+                if constexpr(lookup_opt)ptr=recent_compute.Find(e.compute_key);
+                if(!ptr){
+                    auto it=compute_map.find(e.compute_key);assert(it!=compute_map.end());
+                    ptr=it->second;
+                    if constexpr(lookup_opt)recent_compute.Remember(e.compute_key,ptr);
+                }
+                sum+=*ptr;
+            }
+            auto& plan=cache.get<(mode!=0)>(program);
+            U root=reinterpret_cast<U>(&tables[e.root]);
+            auto mapped=[&](U a,U n){U lo=reinterpret_cast<U>(tables.data());return a>=lo&&a+n<=lo+sizeof(tables);};
+            auto dirty=[&](U a,U n){U lo=reinterpret_cast<U>(tables.data());return w.dirty<(mode!=0),(mode!=0)>(((a-lo)/8)*65536+e.addr%65536,n);};
+            bool clean;
+            if constexpr(mode==0)clean=OldVulkan::Detail::CleanSrt(plan,std::as_bytes(std::span{&root,1}),mapped,dirty);
+            else clean=Vulkan::Detail::CleanSrt(plan,std::as_bytes(std::span{&root,1}),mapped,dirty);
+            sum+=clean+plan.size();
+           }
+           if(i%8==7)w.sweep<tick_opt>(i/2);
+           }
+           const auto end=std::chrono::steady_clock::now();
+           for(auto& [k,t]:w.page_ticks)sum+=k^t;
+           for(auto& [k,t]:w.window_ticks)sum+=k^t;
+           digest=sum;return std::chrono::duration<double,std::milli>(end-begin).count()/reps;
+          }
+          int main(){
+           verify<false>();verify<true>();verify_ticks();verify_lookup();
+           std::mt19937 r(3141);
+           std::array<U,4096> tables{};for(unsigned i=0;i<4096;++i)tables[i]=reinterpret_cast<U>(&tables[(i+1)%4096]);
+           for(int light:{0,1})for(unsigned locality:{0u,95u})for(unsigned writes:{64u,256u})for(unsigned coverage:{25u,100u})for(unsigned dirty_pct:{25u,100u})for(unsigned history:{0u,512u}){
+            std::vector<std::unique_ptr<Program>> progs;
+            for(unsigned i=0;i<2613;++i){
+             auto p=std::make_unique<Program>();p->words.resize(8+r()%64);
+             unsigned n=r()%2?1:2+r()%6;for(unsigned j=0;j<n;++j)p->plan.push_back({j?int(j-1):-1,0,8,false});
+             progs.push_back(std::move(p));
+            }
+            unsigned count=light?2621:4910;
+            std::vector<Event> ev;
+            for(unsigned i=0;i<count;++i){
+             unsigned root=r()%100<locality?r()%16:r()%4096;
+             const bool note=history && i%std::max(1u,count/history)==0;
+             U haddr=U(r()%100<locality?r()%256:r()%32768)*4096;
+             U hsize=note?(i%7==0?1048576ULL:(i%4+1)*4096ULL):0;
+             unsigned p=r()%100<locality?r()%32:r()%634;
+             const bool compute=(i%(light?4:3)==0)&&(i< (light?2520u:4509u));
+             ev.push_back({p,root,U(r()%4096)*65536+(r()%3?128:0),64,i%std::max(1u,count/writes)==0,haddr,hsize,compute,U(p)*0x9e3779b97f4a7c15ULL,U(r()%53)*0xbf58476d1ce4e5b9ULL});
+            }
+            for(int p=0;p<5;++p){
+             U expected=0;
+             for(int j=0;j<5;++j){
+              int mode=(p+j)%5;U check=0;double ms=mode==0?run<0>(progs,ev,tables,8,check,coverage,dirty_pct):mode==1?run<1>(progs,ev,tables,8,check,coverage,dirty_pct):mode==2?run<2>(progs,ev,tables,8,check,coverage,dirty_pct):mode==3?run<3>(progs,ev,tables,8,check,coverage,dirty_pct):run<4>(progs,ev,tables,8,check,coverage,dirty_pct);
+              if(j==0)expected=check;else assert(expected==check);
+              printf("dirty,%d,%u,%u,%u,%u,%u,%d,%d,%.6f,%llu\n",light,locality,writes,coverage,dirty_pct,history,p,mode,ms,(unsigned long long)check);
+             }
+            }
+           }
+          }
+          CPP
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('gow3_pc/gpu/shadps4/video_core/buffer_cache')
+          rs=p/'range_set.h'
+          h=rs.read_text()
+          x=Path('out/srt/exact_range_set.h').read_text()
+          method=x[x.index('    bool CleanGap('):x.index('    bool Intersects(')]
+          needle='    bool Intersects(VAddr base_address, size_t size) const {'
+          assert h.count(needle)>=1
+          rs.write_text(h.replace(needle,method+needle,1))
+          memo=Path('out/srt/clean_range_epoch.h').read_text()
+          memo=memo.replace('class CleanRangeEpoch {','namespace VideoCore::Detail {\nclass CleanRangeEpoch {',1)+'\n} // namespace VideoCore::Detail\n'
+          (p/'tlou_gpu_dirty_memo.h').write_text(memo)
+          bc=p/'buffer_cache.h'
+          h=bc.read_text()
+          def rep(a,b):
+           global h
+           assert h.count(a)==1,a
+           h=h.replace(a,b,1)
+          rep('#include "video_core/buffer_cache/range_set.h"','#include "video_core/buffer_cache/range_set.h"\n#include "video_core/buffer_cache/tlou_gpu_dirty_memo.h"')
+          rep('    mutable std::shared_mutex gpu_ranges_mutex;','''    mutable std::shared_mutex gpu_ranges_mutex;
+              Detail::CleanRangeEpoch gpu_dirty_memo;
+              static bool GpuDirtyMemoEnabled() {
+                  static const bool enabled = [] {
+                      const char* env = std::getenv("GOW3_GPU_DIRTY_MEMO");
+                      return env && env[0] == '1';
+                  }();
+                  return enabled;
+              }''')
+          rep('''        std::shared_lock lock{gpu_ranges_mutex};
+                  return gpu_modified_ranges.Intersects(address, size);''','''        // Experimental, disabled by default pending device A/B.
+                  if (GpuDirtyMemoEnabled() && size && address < (u64{1} << ADDRESS_SPACE_BITS) &&
+                      size <= (u64{1} << ADDRESS_SPACE_BITS) - address) {
+                      return gpu_dirty_memo.query<true>(address, size, gpu_ranges_mutex,
+                          [&](u64& lo, u64& hi) {
+                              VAddr l=0, h=0;
+                              const bool clean=gpu_modified_ranges.CleanGap(address,size,l,h);
+                              lo=l;hi=h;return clean;
+                          });
+                  }
+                  std::shared_lock lock{gpu_ranges_mutex};
+                  return gpu_modified_ranges.Intersects(address, size);''')
+          rep('        Detail::MarkGpuWriteWindows(gpu_window_bits.get(), GpuWindowBits, address, size);','''        if (GpuDirtyMemoEnabled()) gpu_dirty_memo.before_add(address, size);
+                  Detail::MarkGpuWriteWindows(gpu_window_bits.get(), GpuWindowBits, address, size);''')
+          rep('        gpu_modified_ranges.Subtract(address, size);','''        if (GpuDirtyMemoEnabled()) gpu_dirty_memo.before_add(address, size);
+                  gpu_modified_ranges.Subtract(address, size);''')
+          bc.write_text(h)
+          PY
+          git add -N "$src/video_core/buffer_cache/tlou_gpu_dirty_memo.h"
+          git diff --check
+          git diff > out/srt/combined-candidate.patch
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('gow3_pc/gpu/shadps4/video_core/buffer_cache')
+          (p/'tlou_tick_write_memo.h').write_text(Path('out/srt/tlou_tick_write_memo.h').read_text())
+          h=p/'buffer_cache.h'
+          s=h.read_text()
+          old='#include "video_core/buffer_cache/tlou_gpu_dirty_memo.h"'
+          assert s.count(old)==1
+          s=s.replace(old,old+'\n#include "video_core/buffer_cache/tlou_tick_write_memo.h"')
+          old='    std::unordered_map<u64, u64> gpu_write_page_tick;'
+          assert s.count(old)==1
+          s=s.replace(old,old+'''
+              Detail::TickWriteMemo<std::unordered_map<u64,u64>> gpu_write_page_memo;
+              Detail::TickWriteMemo<std::unordered_map<u64,u64>> gpu_write_window_memo;
+              static bool GpuTickMemoEnabled() {
+                  static const bool enabled = [] {
+                      const char* e = std::getenv("GOW3_GPU_TICK_MEMO");
+                      return e && e[0] == '1';
+                  }();
+                  return enabled;
+              }''')
+          h.write_text(s)
+          f=p/'buffer_cache.cpp';s=f.read_text()
+          def replace(a,b):
+           global s
+           assert s.count(a)==1,(a,s.count(a))
+           s=s.replace(a,b)
+          replace('        // Fine history must not retain inactive windows indefinitely.','''        gpu_write_page_memo.Invalidate();
+                  gpu_write_window_memo.Invalidate();
+                  // Fine history must not retain inactive windows indefinitely.''')
+          replace('            gpu_write_window_tick[window] = tick;','''            if (GpuTickMemoEnabled())
+                          gpu_write_window_memo.Note(gpu_write_window_tick,window,tick);
+                      else gpu_write_window_tick[window] = tick;''')
+          replace('        gpu_write_page_tick[page] = tick;','''        if (GpuTickMemoEnabled())
+                      gpu_write_page_memo.Note(gpu_write_page_tick,page,tick);
+                  else gpu_write_page_tick[page] = tick;''')
+          f.write_text(s)
+          PY
+          git add -N "$src/video_core/buffer_cache/tlou_tick_write_memo.h"
+          git diff --check
+          git diff > out/srt/cumulative-candidate.patch
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('gow3_pc/gpu/shadps4/video_core/renderer_vulkan')
+          (p/'tlou_recent_exact.h').write_text(Path('out/srt/tlou_recent_exact.h').read_text())
+          h=p/'vk_pipeline_cache.h';s=h.read_text()
+          needle='#include "video_core/renderer_vulkan/tlou_graphics_lookup.h"'
+          assert needle in s
+          s=s.replace(needle,needle+'\n#include "video_core/renderer_vulkan/tlou_recent_exact.h"')
+          needle='    tsl::robin_map<size_t, std::unique_ptr<Program>> program_cache;'
+          assert s.count(needle)==1
+          s=s.replace(needle,needle+'''
+              Detail::RecentExact<Program> recent_programs;
+              Detail::RecentExact<ComputePipeline,128> recent_compute;
+              static bool ExactLookupEnabled() {
+                  static const bool enabled=[] {
+                      const char* e=std::getenv("GOW3_TLOU_EXACT_LOOKUP");
+                      return e && e[0]=='1';
+                  }();
+                  return enabled;
+              }''')
+          h.write_text(s)
+          f=p/'vk_pipeline_cache.cpp';s=f.read_text()
+          def rep(a,b):
+           global s
+           assert s.count(a)==1,(a,s.count(a))
+           s=s.replace(a,b)
+          rep('    auto it_pgm = program_cache.find(params.hash); // this thread is the only writer','''    // Only the command thread uses the non-owning exact memo. Workers
+              // continue to use the original map under programs_mutex.
+              const auto lookup_program = [&]() -> Program* {
+                  if (ExactLookupEnabled()) {
+                      if (auto* hit = recent_programs.Find(params.hash)) return hit;
+                  }
+                  const auto it = program_cache.find(params.hash);
+                  if (it == program_cache.end()) return nullptr;
+                  auto* result = it->second.get();
+                  if (ExactLookupEnabled()) recent_programs.Remember(params.hash, result);
+                  return result;
+              };
+              Program* existing_program = lookup_program();''')
+          rep('if (!compile_async && it_pgm != program_cache.end() && it_pgm->second->pending)', 'if (!compile_async && existing_program && existing_program->pending)')
+          rep('it_pgm->second->pending->job.Wait();','existing_program->pending->job.Wait();')
+          rep('''    if (!compile_async && it_pgm != program_cache.end() && it_pgm->second->modules.empty() &&
+                  !it_pgm->second->compilation_failed) {
+                  std::unique_lock lock{programs_mutex};
+                  program_cache.erase(it_pgm);
+                  it_pgm = program_cache.end();
+              }''','''    if (!compile_async && existing_program && existing_program->modules.empty() &&
+                  !existing_program->compilation_failed) {
+                  std::unique_lock lock{programs_mutex};
+                  recent_programs.Forget(params.hash);
+                  program_cache.erase(params.hash);
+                  existing_program = nullptr;
+              }''')
+          rep('''    if (it_pgm == program_cache.end() && hw_stage == HwStage::Compute && TakePrecompiled(params.hash)) {
+                  it_pgm = program_cache.find(params.hash);
+              }
+              if (it_pgm == program_cache.end()) {''','''    if (!existing_program && hw_stage == HwStage::Compute && TakePrecompiled(params.hash)) {
+                  existing_program = lookup_program();
+              }
+              if (!existing_program) {''')
+          rep('    auto& program = it_pgm.value();','    auto* program = existing_program;')
+          rep('''            if (const auto found = compute_pipelines.find(compute_key);
+                          found != compute_pipelines.end() && found->second) {
+                          found->second->last_use = scheduler.CurrentTick();
+                          ++stats.hits;
+                          // Preserve the warmup-order maintenance cadence even on hits.
+                          NoteWarmupOrder();
+                          return found->second.get();
+                      }''','''            ComputePipeline* hit = ExactLookupEnabled() ? recent_compute.Find(compute_key.value) : nullptr;
+                      if (!hit) {
+                          if (const auto found = compute_pipelines.find(compute_key);
+                              found != compute_pipelines.end() && found->second) {
+                              hit = found->second.get();
+                              if (ExactLookupEnabled()) recent_compute.Remember(compute_key.value, hit);
+                          }
+                      }
+                      if (hit) {
+                          hit->last_use = scheduler.CurrentTick();
+                          ++stats.hits;
+                          NoteWarmupOrder();
+                          return hit;
+                      }''')
+          rep('                compute_pipelines.erase(compute_key);','                recent_compute.Forget(compute_key.value);\n                compute_pipelines.erase(compute_key);')
+          assert 'it_pgm' not in s
+          f.write_text(s)
+          PY
+          git add -N "$src/video_core/renderer_vulkan/tlou_recent_exact.h"
+          git diff --check
+          git diff > out/srt/cumulative-candidate.patch
+          if [[ "$(uname -m)" == aarch64 ]]; then
+            g++ -std=c++20 -O3 -pthread -UNDEBUG -I"$src" out/srt/bench.cpp -o out/srt/bench
+            timeout 300 out/srt/bench > out/srt/result.csv
+          else
+            aarch64-linux-gnu-g++ -std=c++20 -O3 -pthread -static -UNDEBUG -I"$src" out/srt/bench.cpp -o out/srt/bench
+            timeout 300 qemu-aarch64 -cpu cortex-a76 out/srt/bench > out/srt/result.csv
+          fi
+          python3 - <<'PY'
+          import collections,statistics
+          v=collections.defaultdict(list); c=collections.defaultdict(set)
+          for l in open('out/srt/result.csv'):
+           if not l.startswith('dirty,'):print(l.rstrip());continue
+           _,light,loc,writes,cov,dirty,history,p,mode,ms,check=l.rstrip().split(',')
+           if p=='0':continue
+           k=(int(light),int(loc),int(writes),int(cov),int(dirty),int(history));v[k,int(mode)].append(float(ms));c[k].add(check)
+          for k in sorted(c):
+           assert len(c[k])==1,(k,c[k])
+           a,b,d,e,f=[statistics.median(v[k,m]) for m in range(5)]
+           print('combined-dirty',*k,*[round(x,6) for x in (a,b,d,e,f,a-b,a-d,a-e,a-f,b-d,b-e,b-f)],sep=',')
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cumulative-lookup-${{ matrix.runner }}
+          path: |
+            out/srt/*.csv
+            out/srt/*.cpp
+            out/srt/*.h
+            out/srt/*.patch
+            out/srt/*.py

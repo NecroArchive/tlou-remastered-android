@@ -645,8 +645,9 @@ private:
     };
     std::unordered_map<const void*, SrtPlan> srt_plans;
     /// gow3: recent walkers and their plans (SrtPlanFor).
-    static constexpr u32 SrtPlanMemoSize = 512;
+    static constexpr u32 SrtPlanMemoSize = 2048;
     std::array<std::pair<const void*, const SrtPlan*>, SrtPlanMemoSize> srt_plan_memo{};
+    void SyncSrtSlow(const Shader::Info& info, const SrtPlan& plan);
     const SrtPlan& SrtPlanFor(const Shader::Info& info);
     /// Guest address of each plan table for this user data (0: unknown), without downloads.
     void ResolveSrtTables(const SrtPlan& plan, const Shader::Info& info, VAddr* address);
@@ -743,6 +744,7 @@ private:
     u64 proxy_samples = 0; ///< texture bindings that read a scene proxy (statistics)
     float sampler_lod_bias = 0.0f; ///< gow3: extra bias of this draw's samplers
     bool scene_debug_frame = false; ///< GOW3_SCENE_DEBUG: this frame's passes are printed
+    void PruneCompletedWrites();
     bool PendingWriteOverlaps(VAddr address, u64 size);
     /// gow3 21 Oct 2026: stage A waits until stage B has run the packets that write the range
     /// (`writes`; not the whole pipe: the work queued after them keeps stage B busy meanwhile).

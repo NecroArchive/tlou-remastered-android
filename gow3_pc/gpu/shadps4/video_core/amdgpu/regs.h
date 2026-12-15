@@ -236,9 +236,17 @@ struct RegDirty {
         if (count == 0 || word >= Regs::NumRegs) {
             return;
         }
-        const u32 last = std::min(word + count, Regs::NumRegs) - 1;
-        for (u32 block = word / BlockWords; block <= last / BlockWords; ++block) {
-            Set(block);
+        const u32 first = word / BlockWords;
+        if (count <= BlockWords - (word % BlockWords)) {
+            Set(first);
+            return;
+        }
+        const u32 last = (word + std::min(count, Regs::NumRegs - word) - 1) / BlockWords;
+        for (u32 i = first / 64; i <= last / 64; ++i) {
+            const u64 lo = i == first / 64 ? ~u64{0} << (first % 64) : ~u64{0};
+            const u64 hi = i == last / 64 ? ~u64{0} >> (63 - last % 64) : ~u64{0};
+            blocks[i] |= lo & hi;
+            words_set |= u64{1} << i;
         }
     }
     template <typename T>

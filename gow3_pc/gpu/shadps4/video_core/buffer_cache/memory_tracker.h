@@ -37,6 +37,14 @@ public:
 
     /// Returns true if a region has been modified from the GPU
     bool IsRegionGpuModified(VAddr query_cpu_addr, u64 query_size) noexcept {
+        // Most descriptor reads fit a single tracker region. Preserve the
+        // original page mask and missing-manager semantics without a loop.
+        if (!query_size) return false;
+        const auto offset = query_cpu_addr & TRACKER_HIGHER_PAGE_MASK;
+        if (query_size <= TRACKER_HIGHER_PAGE_SIZE - offset) {
+            auto* region = top_tier[query_cpu_addr >> TRACKER_HIGHER_PAGE_BITS];
+            return region && region->template IsRegionModified<Type::GPU>(offset, query_size);
+        }
         return IteratePages<false>(
             query_cpu_addr, query_size, [](RegionManager* manager, u64 offset, size_t size) {
                 return manager->template IsRegionModified<Type::GPU>(offset, size);

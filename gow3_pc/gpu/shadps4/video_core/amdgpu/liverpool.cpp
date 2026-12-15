@@ -41,6 +41,7 @@
 #include "video_core/amdgpu/pm4_cmds.h"
 #include "video_core/amdgpu/pm4_packet_checksum.h"
 #include "video_core/amdgpu/tlou_41_register_copy.h"
+#include "video_core/amdgpu/tlou_pm4_route.h"
 #include "video_core/renderdoc.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "video_core/renderer_vulkan/tlou_compute_drain_policy.h"
@@ -2142,60 +2143,44 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
             const u32 count = header->type3.NumWords();
             const PM4ItOpcode opcode = header->type3.opcode;
             g_gfx_opcode.store(static_cast<u32>(opcode), std::memory_order_relaxed);
+            static constexpr auto routes = Detail::Pm4Routes<PM4ItOpcode, Regs>();
+            const auto route = routes[static_cast<u8>(opcode)];
 #ifdef __ANDROID__
             // Report the actual graphics packet mix alongside the shader counters.
             // Single command-thread writer, no per-packet clock.
             static u32 packets = 0, sets = 0, draws = 0, fast_sets = 0;
-            sets += opcode == PM4ItOpcode::SetShReg || opcode == PM4ItOpcode::SetConfigReg ||
-                    opcode == PM4ItOpcode::SetUconfigReg || opcode == PM4ItOpcode::SetContextReg;
-            draws += opcode == PM4ItOpcode::DrawIndex2 || opcode == PM4ItOpcode::DrawIndexAuto ||
-                     opcode == PM4ItOpcode::DrawIndexOffset2;
+            sets += route.set;
+            draws += route.draw;
             if (++packets == (1u << 22)) {
                 std::printf("TLOU graphics PM4: packets=%u sets=%u direct-draws=%u fast-dirty=%u dirty=%d checksum=%d\n",
                             packets, sets, draws, fast_sets, dirty_blocks != nullptr, track_checksum);
                 packets = sets = draws = fast_sets = 0;
             }
 #endif
-            // These three pipelined opcodes only copy registers. Bypass the
-            // second dispatch when no worker consumes checksums or dirty bits.
-            // Context writes still need extent hints and CS writes belong to
-            // the queue, so both go through the normal decoder.
-            if (!track_checksum && !dirty_blocks &&
-                (opcode == PM4ItOpcode::SetShReg || opcode == PM4ItOpcode::SetConfigReg ||
-                 opcode == PM4ItOpcode::SetUconfigReg) && count >= 2 && count < dcb.size()) {
+            // All four SET opcodes are pipelined. Keep ProcessCommands,
+            // diagnostics and the checksum path at the same packet boundary.
+            if (route.set && !track_checksum && count >= 2 && count < dcb.size()) {
                 const u32 offset = reinterpret_cast<const PM4CmdSetData*>(header)->reg_offset.Value();
-                const u32 base = opcode == PM4ItOpcode::SetShReg ? Regs::ShRegWordOffset :
-                    (opcode == PM4ItOpcode::SetConfigReg ? Regs::ConfigRegWordOffset :
-                                                           Regs::UconfigRegWordOffset);
-                if ((opcode != PM4ItOpcode::SetShReg || offset < 0x200 ||
-                     offset > 0x200 + sizeof(ComputeProgram) / 4) &&
-                    base + offset <= Regs::NumRegs - (count - 1)) {
-                    auto* dst = &regs.reg_array[base + offset];
-                    Detail::CopyRegisterWords(dst, dcb.data() + 2, count - 1);
-                    dcb = NextPacket(dcb, count + 1);
-                    continue;
-                }
-            }
-            // All four SET opcodes are pipelined. Preserve Stage B dirty
-            // tracking, context extent hints and the preparation checksum path.
-            if (dirty_blocks && !track_checksum &&
-                (opcode == PM4ItOpcode::SetShReg || opcode == PM4ItOpcode::SetConfigReg ||
-                 opcode == PM4ItOpcode::SetContextReg || opcode == PM4ItOpcode::SetUconfigReg) &&
-                count >= 2 && count < dcb.size()) {
-                const u32 offset = reinterpret_cast<const PM4CmdSetData*>(header)->reg_offset.Value();
-                const u32 base = opcode == PM4ItOpcode::SetContextReg ? Regs::ContextRegWordOffset :
-                    opcode == PM4ItOpcode::SetShReg ? Regs::ShRegWordOffset :
-                    (opcode == PM4ItOpcode::SetConfigReg ? Regs::ConfigRegWordOffset :
-                                                           Regs::UconfigRegWordOffset);
-                if ((opcode != PM4ItOpcode::SetShReg || offset < 0x200 ||
-                     offset > 0x200 + sizeof(ComputeProgram) / 4) &&
-                    base + offset <= Regs::NumRegs - (count - 1)) {
-                    auto* dst = &regs.reg_array[base + offset];
-                    Detail::CopyRegisterWords(dst, dcb.data() + 2, count - 1);
+                const u32 words = count - 1;
+                constexpr auto cs_words = sizeof(ComputeProgram) / sizeof(u32);
+                if (opcode == PM4ItOpcode::SetShReg && offset >= 0x200 &&
+                    offset - 0x200 <= cs_words) {
+                    // Queue-local CS registers have no graphics dirty bits.
+                    if (words <= cs_words - (offset - 0x200)) {
+                        auto* dst = reinterpret_cast<u32*>(&mapped_queues[GfxQueueId].cs_state);
+                        Detail::CopyRegisterWords(dst + (offset - 0x200), dcb.data() + 2, words);
+                        dcb = NextPacket(dcb, count + 1);
+                        continue;
+                    }
+                } else if (route.base + offset + words <= Regs::NumRegs) {
+                    const u32 first = route.base + offset;
+                    Detail::CopyRegisterWords(&regs.reg_array[first], dcb.data() + 2, words);
+                    if (dirty_blocks) {
+                        dirty_blocks->Mark(first, words);
 #ifdef __ANDROID__
-                    ++fast_sets;
+                        ++fast_sets;
 #endif
-                    dirty_blocks->Mark(base + offset, count - 1);
+                    }
                     if (opcode == PM4ItOpcode::SetContextReg) update_context_extent(header);
                     dcb = NextPacket(dcb, count + 1);
                     continue;

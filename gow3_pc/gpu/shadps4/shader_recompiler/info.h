@@ -16,6 +16,7 @@
 #include "shader_recompiler/ir/reg.h"
 #include "shader_recompiler/ir/type.h"
 #include "shader_recompiler/params.h"
+#include "shader_recompiler/tlou_user_words.h"
 #include "shader_recompiler/resource.h"
 #include "shader_recompiler/runtime_info.h"
 
@@ -235,6 +236,17 @@ struct Info : InfoPersistent {
     void PushUd(Backend::Bindings& bnd, PushData& push) const {
         const auto ud = UserData();
         u32 mask = ud_mask.mask;
+        if (!mask) return;
+        // Consecutive register masks preserve ascending push order.
+        const u32 first = std::countr_zero(mask);
+        const u32 run = mask >> first;
+        if ((run & (run + 1)) == 0) {
+            const u32 n = std::popcount(run);
+            ASSERT(first + n <= NUM_USER_DATA_REGS && bnd.user_data + n <= NUM_USER_DATA_REGS);
+            CopyUserWords(&push.ud_regs[bnd.user_data], ud.data() + first, n);
+            bnd.user_data += n;
+            return;
+        }
         while (mask) {
             const u32 index = std::countr_zero(mask);
             ASSERT(bnd.user_data < NUM_USER_DATA_REGS && index < NUM_USER_DATA_REGS);
@@ -250,9 +262,11 @@ struct Info : InfoPersistent {
     }
 
     void RefreshFlatBuf() {
-        flattened_ud_buf.resize(srt_info.flattened_bufsize_dw);
+        if (flattened_ud_buf.size() != srt_info.flattened_bufsize_dw) {
+            flattened_ud_buf.resize(srt_info.flattened_bufsize_dw);
+        }
         ASSERT(user_data.size() <= NUM_USER_DATA_REGS);
-        std::memcpy(flattened_ud_buf.data(), user_data.data(), user_data.size_bytes());
+        CopyUserWords(flattened_ud_buf.data(), user_data.data(), user_data.size());
         if (srt_info.walker_func) {
             if (g_srt_pre_walk) {
                 g_srt_pre_walk(*this);

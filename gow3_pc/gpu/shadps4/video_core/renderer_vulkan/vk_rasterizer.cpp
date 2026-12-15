@@ -46,6 +46,7 @@
 #include "video_core/renderer_vulkan/tlou_adpf.h"
 #include "video_core/renderer_vulkan/tlou_readback_hot_stats.h"
 #include "video_core/renderer_vulkan/tlou_srt_batch_plan.h"
+#include "video_core/renderer_vulkan/tlou_command_hot.h"
 #include "video_core/renderer_vulkan/tlou_cpu_phase_sample.h"
 #include "video_core/renderer_vulkan/tlou_pending_granule_filter.h"
 #include "video_core/renderer_vulkan/tlou_dirty_packet_write.h"
@@ -1432,7 +1433,7 @@ struct PacketStage {
     u32 ud_size;
     u32 flat_size;
     u32 num_ring;
-    u32 pad;
+    u32 flat_offset_dw;
 };
 constexpr u32 AlignPacket(u32 size) {
     return (size + 7) & ~7u;
@@ -1800,6 +1801,57 @@ void Rasterizer::WaitPendingWrites(const std::vector<PendingWrite>& writes, VAdd
     draw_pipe->WaitUntil(until);
 }
 
+void Rasterizer::PruneCompletedWrites() {
+    // One acquire is enough for this pruning pass. consumed only moves
+    // forward; a concurrently completed entry may remain until a future
+    // pass, but no pending write can be retired prematurely.
+    const u64 completed = draw_pipe->CompletedPosition();
+    // A completed packet position smaller than EVERY pending write
+    // cannot retire an entry. This test avoids walking the vector at all,
+    // and preserves the exact legacy list and filter state when skipped.
+    if (!pending_prune_gate.MayRetire(completed)) {
+        ++pending_prune_skips;
+    } else {
+        ++pending_prune_scans;
+        const size_t before_erase = pending_writes.size();
+        if (pending_prune_gate.AllRetired(completed)) {
+            // All packets in the current write set have completed.
+            // Fast reset keeps the EXACT same state as the regular erase
+            // and index/filter rebuild, but does no per-write scanning.
+            pending_writes.clear();
+            pending_prune_erased += before_erase;
+            pending_prune_gate.Rebuild(pending_writes);
+            pending_write_index.Rebuild(pending_writes);
+            ++pending_index_small_prunes;
+            pending_min = ~VAddr{0};
+            pending_max = 0;
+            pending_hint = 0;
+            pending_filter.fill(0);
+        } else {
+            std::erase_if(pending_writes, [&](const PendingWrite& write) {
+                return write.position <= completed;
+            });
+        // Rebuild exactly when erase shifted vector indices.
+        if (before_erase != pending_writes.size()) {
+            pending_prune_erased += before_erase - pending_writes.size();
+            pending_prune_gate.Rebuild(pending_writes);
+            if (pending_writes.size() < Detail::PendingWriteIndex<PendingWrite>::MinQuerySize) {
+                ++pending_index_small_prunes;
+            }
+            pending_write_index.Rebuild(pending_writes);
+            pending_min = ~VAddr{0};
+            pending_max = 0;
+            pending_filter.fill(0);
+            for (const auto& write : pending_writes) {
+                pending_min = std::min(pending_min, write.begin);
+                pending_max = std::max(pending_max, write.end);
+                FilterPendingRange(write.begin, write.end);
+            }
+        }
+        } // partial retirement
+    }
+}
+
 bool Rasterizer::PendingWriteOverlaps(VAddr address, u64 size) {
     if (pending_writes.empty() || address >= pending_max || address + size <= pending_min) {
         return false;
@@ -1807,54 +1859,7 @@ bool Rasterizer::PendingWriteOverlaps(VAddr address, u64 size) {
     // Now and then drop entries whose writes the recording thread has done: the bounds shrink.
     // (Not while PostDraw notes a packet: uncommitted_indices point into the vector.)
     if ((++pending_checks & 63) == 0 && uncommitted_indices.empty()) {
-        // One acquire is enough for this pruning pass. consumed only moves
-        // forward; a concurrently completed entry may remain until a future
-        // pass, but no pending write can be retired prematurely.
-        const u64 completed = draw_pipe->CompletedPosition();
-        // A completed packet position smaller than EVERY pending write
-        // cannot retire an entry. This test avoids walking the vector at all,
-        // and preserves the exact legacy list and filter state when skipped.
-        if (!pending_prune_gate.MayRetire(completed)) {
-            ++pending_prune_skips;
-        } else {
-            ++pending_prune_scans;
-            const size_t before_erase = pending_writes.size();
-            if (pending_prune_gate.AllRetired(completed)) {
-                // All packets in the current write set have completed.
-                // Fast reset keeps the EXACT same state as the regular erase
-                // and index/filter rebuild, but does no per-write scanning.
-                pending_writes.clear();
-                pending_prune_erased += before_erase;
-                pending_prune_gate.Rebuild(pending_writes);
-                pending_write_index.Rebuild(pending_writes);
-                ++pending_index_small_prunes;
-                pending_min = ~VAddr{0};
-                pending_max = 0;
-                pending_hint = 0;
-                pending_filter.fill(0);
-            } else {
-                std::erase_if(pending_writes, [&](const PendingWrite& write) {
-                    return write.position <= completed;
-                });
-            // Rebuild exactly when erase shifted vector indices.
-            if (before_erase != pending_writes.size()) {
-                pending_prune_erased += before_erase - pending_writes.size();
-                pending_prune_gate.Rebuild(pending_writes);
-                if (pending_writes.size() < Detail::PendingWriteIndex<PendingWrite>::MinQuerySize) {
-                    ++pending_index_small_prunes;
-                }
-                pending_write_index.Rebuild(pending_writes);
-                pending_min = ~VAddr{0};
-                pending_max = 0;
-                pending_filter.fill(0);
-                for (const auto& write : pending_writes) {
-                    pending_min = std::min(pending_min, write.begin);
-                    pending_max = std::max(pending_max, write.end);
-                    FilterPendingRange(write.begin, write.end);
-                }
-            }
-            } // partial retirement
-        }
+        PruneCompletedWrites();
     }
     const VAddr end = address + size;
     // gow3 26 Oct 2026: no pending write near the range, no walk (the walk was ~6% of the GPU
@@ -2022,7 +2027,7 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
         u8* dst = constant_ring->Data(*offset);
         const u64 backing_start_ns = sample ? Detail::ThreadCpuSampleClock::CpuNs() : 0;
         if (source) {
-            std::memcpy(dst, source, size);
+            Detail::CopyCommandBytes(dst, source, size);
         } else {
             memory->CopySparseMemory(address, dst, size);
         }
@@ -2110,16 +2115,15 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
             }
         }
         const VAddr address = vsharp.base_address;
-        if (address == 0 || vsharp.GetSize() == 0) {
-            continue;
-        }
+        if (address == 0) continue;
+        const u64 raw_size = vsharp.GetSize();
+        if (raw_size == 0) continue;
         // Stage A only snapshots read-only V# ranges of at most 16KiB.
         // For larger declarations, scanning guest VMAs beyond the first
         // 16KiB+1 is wasted: a mapped prefix longer than the stream limit
         // will not be copied, while any shorter contiguous prefix is
         // identical to the original full-size clamp. Written bindings
         // still require the EXACT full extent for pending-write tracking.
-        const u64 raw_size = vsharp.GetSize();
         static const bool clamp_cap = [] {
             const char* env = std::getenv("GOW3_RING_CLAMP_CAP");
             return !(env && env[0] == '0');
@@ -2223,12 +2227,14 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
     thread_local std::array<boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS>,
                             Shader::MaxStageTypes>
         rings;
+    std::array<const Shader::Info*, Shader::MaxStageTypes> active_stages;
     u32 num_stages = 0;
     const u64 ring_batch_start = constant_ring ? constant_ring->Position() : 0;
     u32 size = sizeof(DrawPacket) + AlignPacket(num_blocks * sizeof(u16)) +
                num_blocks * AmdGpu::RegDirty::BlockWords * sizeof(u32);
     for (const auto* stage : stages) {
         if (stage) {
+            active_stages[num_stages] = stage;
             auto& ring = rings[num_stages];
             ring.clear();
             if (constant_ring && !Gow3Toggle::Disabled(Gow3Toggle::ConstantRing)) {
@@ -2302,12 +2308,9 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
             out += AmdGpu::RegDirty::BlockWords * sizeof(u32);
         }
     }
-    u32 stage_index = 0;
-    for (const auto* stage : stages) {
-        if (!stage) {
-            continue;
-        }
-        const auto& ring = rings[stage_index++];
+    for (u32 stage_index = 0; stage_index < num_stages; ++stage_index) {
+        const auto* stage = active_stages[stage_index];
+        const auto& ring = rings[stage_index];
         auto& header = *reinterpret_cast<PacketStage*>(out);
         header = {stage,
                   stage->pgm_base,
@@ -2316,13 +2319,16 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
                   static_cast<u32>(ring.size()),
                   0};
         out += sizeof(PacketStage);
-        std::memcpy(out, ring.data(), ring.size() * sizeof(RingBinding));
+        Detail::CopyCommandBytes(out, ring.data(), ring.size() * sizeof(RingBinding));
         out += ring.size() * sizeof(RingBinding);
-        std::memcpy(out, stage->user_data.data(), stage->user_data.size_bytes());
-        std::memcpy(out + stage->user_data.size_bytes(), stage->flattened_ud_buf.data(),
-                    stage->flattened_ud_buf.size() * sizeof(u32));
-        out += AlignPacket(u32(stage->user_data.size() + stage->flattened_ud_buf.size()) *
-                           sizeof(u32));
+        const auto* flat = stage->flattened_ud_buf.data();
+        const auto flat_bytes = stage->flattened_ud_buf.size() * sizeof(u32);
+        const auto prefix = Detail::SnapshotPrefix(stage->user_data.data(),
+            stage->user_data.size_bytes(), flat, flat_bytes);
+        header.flat_offset_dw = static_cast<u32>(prefix / sizeof(u32));
+        Detail::CopyCommandBytes(out, stage->user_data.data(), prefix);
+        Detail::CopyCommandBytes(out + prefix, flat, flat_bytes);
+        out += AlignPacket(static_cast<u32>(prefix + flat_bytes));
     }
     if (cs) {
         std::memcpy(out, cs, sizeof(AmdGpu::ComputeProgram));
@@ -2428,9 +2434,9 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
                                stage.num_ring};
         in += stage.num_ring * sizeof(RingBinding);
         const auto* words = reinterpret_cast<const u32*>(in);
-        Shader::Info::ud_snapshots[i] = {stage.info, words, stage.ud_size, words + stage.ud_size,
+        Shader::Info::ud_snapshots[i] = {stage.info, words, stage.ud_size, words + stage.flat_offset_dw,
                                          stage.flat_size, stage.pgm_base};
-        in += AlignPacket((stage.ud_size + stage.flat_size) * sizeof(u32));
+        in += AlignPacket((stage.flat_offset_dw + stage.flat_size) * sizeof(u32));
     }
     Shader::Info::num_ud_snapshots = packet.num_stages;
     self.num_ring_stages = packet.num_stages;
@@ -4542,6 +4548,7 @@ const Rasterizer::SrtPlan& Rasterizer::SrtPlanFor(const Shader::Info& info) {
     }
 #endif
 
+    memo = {walker, &plan};
     return plan;
 }
 
@@ -4635,6 +4642,19 @@ void Rasterizer::SyncSrtTables(const Shader::Info& info) {
     if (plan.nodes.empty()) {
         return;
     }
+    sample.Phase(1);
+    // Avoid materializing the batch queues on a clean walk. Keep the
+    // diagnostic, pending-copy and download paths in their original order.
+    if (pending_copy_writes.empty() && !TracedShader(info.pgm_hash) &&
+        Detail::CleanSrt(plan.nodes, std::as_bytes(info.user_data),
+            [this](VAddr a, u64 n) { return IsMapped(a, n); },
+            [this](VAddr a, u64 n) { return buffer_cache.IsRangeGpuWrittenShared(a, n); })) {
+        return;
+    }
+    SyncSrtSlow(info, plan);
+}
+
+void Rasterizer::SyncSrtSlow(const Shader::Info& info, const SrtPlan& plan) {
     const auto user_data = std::as_bytes(info.user_data);
     boost::container::small_vector<VAddr, 16> address(plan.nodes.size(), 0);
 
@@ -4699,7 +4719,6 @@ void Rasterizer::SyncSrtTables(const Shader::Info& info) {
         pending_srt_bytes = 0;
     };
 
-    sample.Phase(1);
     for (size_t i = 0; i < plan.nodes.size(); ++i) {
         const auto& node = plan.nodes[i];
         if (node.dynamic) {

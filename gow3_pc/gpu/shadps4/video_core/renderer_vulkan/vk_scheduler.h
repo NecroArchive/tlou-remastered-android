@@ -23,6 +23,7 @@
 #include <queue>
 
 #include "gow3_toggles.h"
+#include "video_core/renderer_vulkan/tlou_command_hot.h"
 #include "video_core/renderer_vulkan/tlou_host_copy_batch.h"
 #include "common/assert.h"
 #include "common/interval_set.h"
@@ -994,7 +995,7 @@ public:
         const auto save = [&]<class V>(std::span<const V> src) {
             if (src.empty()) return std::span<const V>{};
             auto* dst = reinterpret_cast<V*>(cursor);
-            std::memcpy(dst, src.data(), src.size_bytes());
+            Detail::CopyCommandBytes(dst, src.data(), src.size_bytes());
             cursor += src.size_bytes();
             return std::span<const V>{dst, src.size()};
         };
@@ -1011,8 +1012,8 @@ public:
         static_assert(alignof(B) >= alignof(I) && sizeof(B) % alignof(I) == 0);
         const size_t bytes = buffers.size_bytes() + images.size_bytes();
         const auto copy = [&](std::byte* dst) {
-            std::memcpy(dst, buffers.data(), buffers.size_bytes());
-            std::memcpy(dst + buffers.size_bytes(), images.data(), images.size_bytes());
+            Detail::CopyCommandBytes(dst, buffers.data(), buffers.size_bytes());
+            Detail::CopyCommandBytes(dst + buffers.size_bytes(), images.data(), images.size_bytes());
         };
         if (!IsRecordingDeferred()) {
             alignas(B) std::byte temp[64 * (sizeof(B) > sizeof(I) ? sizeof(B) : sizeof(I))];
@@ -1046,7 +1047,7 @@ public:
         const size_t bytes = data.size_bytes();
         ReserveRecordData(bytes + alignof(T));
         auto* dst = static_cast<T*>(record_chunk->Allocate(bytes, alignof(T)));
-        std::memcpy(dst, data.data(), bytes);
+        Detail::CopyCommandBytes(dst, data.data(), bytes);
         return {dst, data.size()};
     }
 

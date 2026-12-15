@@ -27,6 +27,7 @@
 #include "video_core/renderer_vulkan/vk_draw_pipe_busy_sample.h"
 #include "video_core/renderer_vulkan/tlou_draw_pipe_progress_wait.h"
 #include "video_core/renderer_vulkan/tlou_adaptive_pipe_drain.h"
+#include "video_core/renderer_vulkan/tlou_pipe_capacity_watermark.h"
 
 #include "common/assert.h"
 #include "common/thread.h"
@@ -235,7 +236,9 @@ private:
     }
 
     void WaitForSpace(u64 at, u64 size) {
-        if (at + size - consumed.load(std::memory_order_acquire) <= Capacity) return;
+        if (capacity_watermark.TryReserve(at, size, Capacity, [this] {
+                return consumed.load(std::memory_order_acquire);
+            })) return;
         ++sync_stats.capacity_waits;
 #ifdef __ANDROID__
         if (ParkProducerEnabled()) {
@@ -349,6 +352,7 @@ private:
     std::unique_ptr<u8[]> ring;
     u64 head = 0; ///< stage A's write position
     u32 pending_size = 0;
+    Detail::PipeCapacityWatermark capacity_watermark; ///< Stage A only
     alignas(64) std::atomic<u64> published{0};
     alignas(64) std::atomic<u64> consumed{0};
     // Sequenced with PublishPipeProgress on Stage B, so no missed wakeups.

@@ -8432,11 +8432,37 @@ bool Rasterizer::IsMapped(VAddr addr, u64 size) {
         u64 generation;
         VAddr start, end;
     };
+    // Cache positive intervals only. Collisions cost a lookup. Unmaps
+    // invalidate every slot by advancing the generation under the lock.
+    thread_local std::array<CachedInterval, 128> pages{};
     thread_local std::array<CachedInterval, 4> cached{};
     thread_local u32 next_slot = 0;
     const u64 generation = mapped_generation.load(std::memory_order_acquire);
+    const u64 page = addr >> 16;
+    auto& slot = pages[(page ^ (page >> 7) ^ (page >> 14)) & 127];
+    const auto contains = [&](const CachedInterval& entry) {
+        return entry.generation == generation && addr >= entry.start && addr + size <= entry.end;
+    };
+    const bool page_hit = contains(slot);
+#ifdef __ANDROID__
+    // Report direct hits, secondary hits and locked lookups separately.
+    // Do not touch guest memory or take a clock on the hot path.
+    static thread_local u32 probes{}, pages_found{}, recent_found{};
+    if (probes == (1u << 20)) {
+        std::printf("TLOU mapped cache: probes=%u page=%u recent=%u locked=%u\n",
+                    probes, pages_found, recent_found, probes - pages_found - recent_found);
+        probes = pages_found = recent_found = 0;
+    }
+    ++probes;
+    pages_found += page_hit;
+#endif
+    if (page_hit) return true;
     for (const auto& entry : cached) {
-        if (entry.generation == generation && addr >= entry.start && addr + size <= entry.end) {
+        if (contains(entry)) {
+#ifdef __ANDROID__
+            ++recent_found;
+#endif
+            slot = entry;
             return true;
         }
     }
@@ -8445,7 +8471,7 @@ bool Rasterizer::IsMapped(VAddr addr, u64 size) {
     if (it == mapped_ranges.end() || addr + size > it->upper()) {
         return false;
     }
-    cached[next_slot++ & 3] = {generation, it->lower(), it->upper()};
+    slot = cached[next_slot++ & 3] = {generation, it->lower(), it->upper()};
     return true;
 }
 

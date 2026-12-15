@@ -83,6 +83,36 @@ public:
         }
     }
 
+    // Dense indices can discard all slots and rebuild only the live prefix.
+    // Unused words are never queried. When growing, clear each newly
+    // exposed group before the first slot in it is inserted.
+    void BeginGroup(std::size_t slot) noexcept {
+        for (auto& bucket : bucket_slots) bucket[slot >> 6] = 0;
+    }
+
+    void InsertFresh(std::size_t slot, std::uint64_t address, std::uint64_t size) noexcept {
+        members[slot] = 0;
+        Replace(slot, address, size);
+    }
+
+    // Read-only callback; unlike ForCandidates it must not mutate the index.
+    template <class Fn>
+    void VisitPrefix(std::size_t count, std::uint64_t address, std::uint64_t size,
+                     Fn&& fn) const {
+        const auto mask = BucketMask(address, size);
+        if (!mask) return;
+        const auto& first = bucket_slots[std::countr_zero(mask)];
+        for (std::size_t word = 0; word < (count + 63) / 64; ++word) {
+            auto bits = first[word];
+            for (auto extra = mask & (mask - 1); extra; extra &= extra - 1)
+                bits |= bucket_slots[std::countr_zero(extra)][word];
+            while (bits) {
+                fn(word * 64 + std::countr_zero(bits));
+                bits &= bits - 1;
+            }
+        }
+    }
+
     template <class Fn>
     void ForCandidates(std::uint64_t address, std::uint64_t size, Fn&& fn) const {
         Words candidates{};

@@ -1216,22 +1216,7 @@ static void cache_region(size_t i, uintptr_t request_address) {
     if (entry.start<=request_address && request_address<entry.end)
         hot_region_cache[tlou_hot_region_slot(request_address)]=entry;
 }
-/* Mapped length from address, up to size, across adjacent mappings. */
-uint64_t runtime_memory_clamp(uintptr_t address, uint64_t size) {
-    const CachedRegion *c=(runtime_disabled_optimizations & 1) ? NULL : cached_region(address);
-    /* A clamp starting inside a reservation stops at byte zero, even when
-     * the request would span multiple regions. No table walk is needed. */
-    const int hit=c && (c->kind==KIND_RESERVED || size<=c->end-address);
-#ifdef __ANDROID__
-    /* Count only on this thread. No shared writes, clocks or guest addresses. */
-    static __thread unsigned probes,slow;
-    slow+=!hit;
-    if (++probes==(1u<<20)) {
-        printf("TLOU VMA clamp: probes=%u locked=%u\n",probes,slow);
-        probes=slow=0;
-    }
-#endif
-    if (hit) return c->kind==KIND_RESERVED ? 0 : size;
+static __attribute__((noinline)) uint64_t clamp_miss(uintptr_t address, uint64_t size) {
     read_lock();
     size_t first=vma_index(address);
     if (first<vma_count && vmas[first].start<=address) cache_region(first,address);
@@ -1245,6 +1230,40 @@ uint64_t runtime_memory_clamp(uintptr_t address, uint64_t size) {
     }
     read_unlock();
     return length<size ? length : size;
+}
+/* Mapped length from address, up to size, across adjacent mappings. */
+uint64_t runtime_memory_clamp(uintptr_t address, uint64_t size) {
+    // A large arena often supplies dozens of distinct 16 KiB pages. Keep
+    // its exact bounds in a small coarse index, separate from backing data.
+    // Never extend an interval to its bucket boundaries.
+    typedef struct { uint64_t generation; uintptr_t start,end; } ClampRange;
+    static __thread ClampRange ranges[256];
+    const uintptr_t window=address>>20;
+    ClampRange *r=&ranges[(window^(window>>8))&255u];
+    const uint64_t gen=__atomic_load_n(&table_generation,__ATOMIC_ACQUIRE);
+    const int disabled=runtime_disabled_optimizations & 1;
+    const int direct=!disabled && !(gen&1) && r->generation==gen &&
+        address>=r->start && address<r->end && size<=r->end-address;
+    const CachedRegion *c=NULL;
+    if (!direct && !disabled) {
+        c=cached_region(address);
+        if (c && c->kind!=KIND_RESERVED && c->end-c->start>=65536)
+            *r=(ClampRange){c->generation,c->start,c->end};
+    }
+    /* A clamp starting inside a reservation stops at byte zero, even when
+     * the request would span multiple regions. No table walk is needed. */
+    const int hit=direct || (c && (c->kind==KIND_RESERVED || size<=c->end-address));
+#ifdef __ANDROID__
+    /* Count only on this thread. No shared writes, clocks or guest addresses. */
+    static __thread unsigned probes,slow;
+    slow+=!hit;
+    if (++probes==(1u<<20)) {
+        printf("TLOU VMA clamp: probes=%u locked=%u\n",probes,slow);
+        probes=slow=0;
+    }
+#endif
+    if (hit) return !direct && c->kind==KIND_RESERVED ? 0 : size;
+    return clamp_miss(address,size);
 }
 /* Region around address: [start,end) mapped or a gap; 0 past the last mapping. */
 int runtime_memory_region(uintptr_t address, uintptr_t *start, uintptr_t *end, int *mapped) {

@@ -435,7 +435,9 @@ private:
     boost::icl::interval_set<VAddr> mapped_ranges;
     Common::SharedFirstMutex mapped_ranges_mutex;
     /// gow3: bumped on every unmap; IsMapped's per-thread cache of mapped intervals checks it.
-    std::atomic<u64> mapped_generation{1};
+    // Separate TLS entries across renderer lifetimes, including address reuse.
+    inline static std::atomic<u64> next_mapping_id{1};
+    std::atomic<u64> mapped_generation{next_mapping_id.fetch_add(1, std::memory_order_relaxed) << 32};
     PipelineCache pipeline_cache;
     std::unique_ptr<DrawPreparation> draw_prep;
     std::unique_ptr<CameraMotion> camera_motion; // gow3: motion vectors (docs/upscaler.md)

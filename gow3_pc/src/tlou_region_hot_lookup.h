@@ -15,7 +15,7 @@ static inline size_t tlou_hot_region_slot(uintptr_t address) {
     const uintptr_t page = address >> 14;
     /* Adjacent pages use different buckets. Fold high address bits so
      * aligned arenas do not all start at the same slot. */
-    return (page ^ (page >> 10) ^ (page >> 20)) & (TLOU_HOT_REGION_SLOTS - 1);
+    return (page ^ ((page >> 10) * 0x9e3779b9u >> 22) ^ (page >> 20)) & (TLOU_HOT_REGION_SLOTS - 1);
 }
 static inline int tlou_hot_region_contains(uint64_t seen_generation,
                                            uint64_t current_generation,

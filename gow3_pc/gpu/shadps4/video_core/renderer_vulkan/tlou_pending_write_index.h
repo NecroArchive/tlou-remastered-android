@@ -66,7 +66,7 @@ public:
                  std::uint64_t begin, std::uint64_t end, IsLive&& live) const {
         if (!CanQueryLive(writes.size()) || end <= begin) return false;
         bool found = false;
-        index.ForCandidates(begin, Span(begin, end), [&](std::size_t slot) {
+        index.VisitPrefix(writes.size(), begin, Span(begin, end), [&](std::size_t slot) {
             if (found || slot >= writes.size()) return;
             const Write& write = writes[slot];
             if (begin < write.end && write.begin < end && live(write)) {
@@ -81,6 +81,12 @@ public:
         index.Replace(slot, write.begin, Span(write.begin, write.end));
     }
 
+    void Insert(std::size_t slot, const Write& write) noexcept {
+        if (slot >= Capacity) return;
+        if (!(slot & 63)) index.BeginGroup(slot);
+        index.InsertFresh(slot, write.begin, Span(write.begin, write.end));
+    }
+
     // Called after a new interval is appended to the SAME vector. No
     // index-maintenance work below the 32-entry query threshold. At exactly
     // that threshold, rebuild the entire set before queries become eligible.
@@ -90,7 +96,7 @@ public:
             if (writes.size() >= MinQuerySize) Rebuild(writes);
             return;
         }
-        Set(writes.size() - 1, writes.back());
+        Insert(writes.size() - 1, writes.back());
     }
 
     [[nodiscard]] bool Active() const noexcept { return active; }
@@ -104,10 +110,9 @@ public:
             // disabled, and crossing 32 entries always clears them first.
             return;
         }
-        index = {};
         active = true;
         for (std::size_t i = 0; i < std::min(writes.size(), Capacity); ++i) {
-            Set(i, writes[i]);
+            Insert(i, writes[i]);
         }
     }
 
@@ -121,7 +126,7 @@ public:
         if (!CanQuery(count) || end < begin) return std::nullopt;
         const auto first = hint < count ? hint : 0u;
         std::uint32_t best = count, best_distance = count;
-        index.ForCandidates(begin, Span(begin, end), [&](std::size_t slot) {
+        index.VisitPrefix(writes.size(), begin, Span(begin, end), [&](std::size_t slot) {
             if (slot >= count) return;
             const auto& write = writes[slot];
             if (begin > write.end || write.begin > end) return;

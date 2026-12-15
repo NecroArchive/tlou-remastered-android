@@ -184,10 +184,10 @@ jobs:
                   }
                   std::vector<Trace> trace;
                   for(unsigned i=0;i<(light?2621:4910);++i)trace.push_back({unsigned(rng()%100<unsigned(locality)?rng()%16:rng()%634),unsigned(rng()%1024),unsigned(rng()%20==0)});
-                  Cache a,b;U ref=0,x=0;run<false>(a,programs,trace,1,ref);run<true>(b,programs,trace,1,x);assert(ref==x);
+                  Cache a,b;U ref=0,x=0;run<false>(a,programs,trace,table,1,ref);run<true>(b,programs,trace,table,1,x);assert(ref==x);
                   for(int pair=0;pair<12;++pair)for(int j=0;j<2;++j){
                       bool opt=(pair+j)&1;auto& cache=opt?b:a;auto miss=cache.misses;
-                      double ms=opt?run<true>(cache,programs,trace,50,x):run<false>(cache,programs,trace,50,x);assert(x==ref*50);
+                      double ms=opt?run<true>(cache,programs,trace,table,50,x):run<false>(cache,programs,trace,table,50,x);assert(x==ref*50);
                       printf("srt,%d,%d,%d,%d,%d,%.6f,%u,%llu\n",light,locality,single,pair,opt,ms,cache.misses-miss,(unsigned long long)x);
                   }
               }

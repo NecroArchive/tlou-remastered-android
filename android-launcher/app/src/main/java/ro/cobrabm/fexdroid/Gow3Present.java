@@ -16,6 +16,10 @@ public final class Gow3Present {
     private static native void nativeSetSurface(Surface surface);
     private static native long nativeFrames();
     private static native long nativeLatched();
+    private static native void nativeSetGeneration(int factor);
+    private static native long nativeSynthetic();
+    static void generation(int factor) { if (used) nativeSetGeneration(factor); }
+    static long synthetic() { return used ? nativeSynthetic() : 0; }
     static long latchedIfLoaded() { return used ? nativeLatched() : 0; }
     private static native void nativeSetFullscreen(boolean enabled);
     private static native void nativeShutdown();

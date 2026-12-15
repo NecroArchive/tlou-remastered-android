@@ -71,6 +71,8 @@ public final class GameActivity extends Activity {
     private String prepared;
     private volatile boolean started;
     private boolean resumed;
+    private int fgFactor;
+    private long lastSynthetic, lastFgReport;
     private final FpsMeter displayMeter=new FpsMeter();
     private final FpsMeter fpsMeter=new FpsMeter();
     private HudTelemetry hudTelemetry;
@@ -138,7 +140,7 @@ public final class GameActivity extends Activity {
         });
         status=new TextView(this);status.setGravity(Gravity.LEFT);
         HudPresentation.style(status,PortSettings.prefs(this));
-        status.setText(HudPresentation.text("full",0,Double.NaN,Double.NaN,true,true,0));
+        status.setText(HudPresentation.text("full",0,Double.NaN,Double.NaN,true,true,Double.NaN));
         layout.addView(status,pos(-2,-2,Gravity.TOP|Gravity.LEFT));
         status.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob)->{if(r-l!=or-ol || b-t!=ob-ot)placeHud();});
         final float[] drag=new float[2];
@@ -181,6 +183,7 @@ public final class GameActivity extends Activity {
             RunLog.write(this,"Apresentação: "+bridge);
             audio.start();
             started=true;
+            updateGeneration(PortSettings.prefs(this));
         } catch (Throwable err) {
             error("Não foi possível iniciar AHardwareBuffer: "+err);
             return;
@@ -223,6 +226,32 @@ public final class GameActivity extends Activity {
         });
     }
 
+    private void updateGeneration(SharedPreferences prefs) {
+        String value=prefs.getString("zerofg","1");
+        int factor="2".equals(value)?2:"3".equals(value)?3:"4".equals(value)?4:1;
+        if(!started || fgFactor==factor)return;
+        int previous=fgFactor;
+        fgFactor=factor;
+        Gow3Present.generation(factor);
+        lastSynthetic=Gow3Present.synthetic();
+        lastFgReport=0;
+        fpsMeter.reset();
+        displayMeter.reset();
+        if(factor>1 || previous>1) {
+            android.view.Display display=getWindowManager().getDefaultDisplay();
+            android.view.Display.Mode mode=display.getMode();
+            float preferred=0;
+            if(factor>1) for(android.view.Display.Mode m:display.getSupportedModes()) {
+                if(m.getPhysicalWidth()==mode.getPhysicalWidth() && m.getPhysicalHeight()==mode.getPhysicalHeight())
+                    preferred=Math.max(preferred,m.getRefreshRate());
+            }
+            WindowManager.LayoutParams attrs=getWindow().getAttributes();
+            attrs.preferredRefreshRate=preferred;
+            getWindow().setAttributes(attrs);
+        }
+        RunLog.write(this,"ZeroFG live selection="+factor);
+    }
+
     private void refreshFps() {
         if(!started || closing.get())return;
         try {
@@ -235,7 +264,16 @@ public final class GameActivity extends Activity {
                 double cpu=hudTelemetry==null?Double.NaN:hudTelemetry.cpuPercent();
                 double gpu=hudTelemetry==null?Double.NaN:hudTelemetry.gpuPercent();
                 double display=displayMeter.sample(Gow3Present.latchedIfLoaded(),now);
-                status.setText(HudPresentation.text(mode,fps,gpu,cpu,true,true,display));
+                long synthetic=Gow3Present.synthetic();
+                boolean active=fgFactor>1 && synthetic>lastSynthetic;
+                lastSynthetic=synthetic;
+                status.setText(HudPresentation.text(mode,fps,gpu,cpu,true,true,active?display:Double.NaN));
+                if(fgFactor>1 && now-lastFgReport>=5000000000L) {
+                    lastFgReport=now;
+                    RunLog.write(this,"ZeroFG requested="+fgFactor+" real="+Math.round(fps)
+                            +" latched="+Math.round(display)+" synthetic_total="+synthetic
+                            +" display_hz="+getWindowManager().getDefaultDisplay().getRefreshRate());
+                }
             } else {
                 fpsMeter.reset(); displayMeter.reset();
                 if(hudTelemetry!=null)hudTelemetry.reset();
@@ -613,6 +651,7 @@ public final class GameActivity extends Activity {
         touch.setVisibility(show?View.VISIBLE:View.GONE);
         touch.setAlpha("classic".equals(p.getString("control_style","action"))?p.getInt("touch_opacity",55)/100f:Math.max(.75f,p.getInt("touch_opacity",55)/100f));
         touch.invalidate();
+        updateGeneration(p);
         if(started)Gow3Present.fullscreen(p.getBoolean("fullscreen",false));
         if(started) {
             boolean turbo=p.getBoolean("gpu_turbo",false);

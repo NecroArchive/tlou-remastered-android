@@ -250,6 +250,7 @@ int Client::WaitRelease(Release& out, int timeout_ms) {
             }
             continue; // not for us; the protocol has no other app -> game messages
         }
+        out.generation_factor = msg.width; // unused dimension in RELEASE
         out.generation = msg.generation;
         out.index = msg.index;
         out.frame = msg.frame;

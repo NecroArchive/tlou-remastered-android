@@ -85,7 +85,8 @@ public:
     // No HDR through AHardwareBuffers (RGBA8 only).
     bool HasHDR() const { return false; }
     void SetHDR(bool) {}
-    void UpdateVsync();
+    void UpdateVsync(bool interpolate = false);
+    u32 GenerationFactor() const { return generation_factor; }
     bool GetHDR() const { return false; }
 
     /// The layout and queue-family ownership the image has when handed to the app.
@@ -118,6 +119,7 @@ private:
     const Instance& instance;
     const Frontend::WindowSDL& window;
     Gow3Present::Client client;
+    u32 generation_factor{};
     vk::SurfaceFormatKHR surface_format{vk::Format::eR8G8B8A8Unorm, vk::ColorSpaceKHR::eSrgbNonlinear};
     vk::Extent2D extent{};
     std::vector<Buffer> buffers;

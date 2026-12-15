@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 
+#include <algorithm>
 #include <cstdlib>
 #include <zerofg/zerofg.h>
 
@@ -12,7 +13,7 @@ struct ZeroFrameGenerator {
     const Instance& host;
     std::unique_ptr<zerofg::Interpolator> engine;
     zerofg::Image history{}, output{}, current{};
-    VmaAllocation allocations[2]{};
+    VmaAllocation allocations[3]{};
     u64 ticks[6]{};
     u64 serial{}, start{}, spacing{};
     unsigned slot{}, factor{1};
@@ -26,21 +27,35 @@ struct ZeroFrameGenerator {
 
     void Release() {
         engine.reset();
-        for (auto* img : {&history, &output}) {
+        for (auto* img : {&history, &output, &current}) {
             if (img->view) host.GetDevice().destroyImageView(img->view);
             if (img->image) vmaDestroyImage(host.GetAllocator(), img->image,
-                                            allocations[img == &output]);
+                                            allocations[img == &history ? 0 : img == &output ? 1 : 2]);
             *img = {};
         }
     }
 
     bool Allocate(zerofg::Image& img, unsigned index) {
-        img = current;
+        if (&img != &current) img = current;
         img.image = VK_NULL_HANDLE;
         img.view = VK_NULL_HANDLE;
         img.sequence = 0;
         img.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                     VK_IMAGE_USAGE_SAMPLED_BIT;
+        if (index == 1) {
+            // Direct storage output avoids the engine's extra RGBA conversion blit.
+            VkFormatProperties props{};
+            constexpr auto packed = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+            VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPhysicalDeviceFormatProperties(
+                host.GetPhysicalDevice(), packed, &props);
+            constexpr auto needed = VK_FORMAT_FEATURE_BLIT_SRC_BIT |
+                                    VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+                                    VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
+            if ((props.optimalTilingFeatures & needed) == needed) {
+                img.format = packed;
+                img.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+            }
+        }
         VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
         ci.imageType = VK_IMAGE_TYPE_2D;
         ci.format = img.format;
@@ -62,21 +77,33 @@ struct ZeroFrameGenerator {
                                                                &img.view) == VK_SUCCESS;
     }
 
+    void Select(Scheduler& queue, unsigned requested) {
+        if (requested < 1 || requested > 4 || requested == factor) return;
+        factor = requested;
+        start = history.sequence = 0;
+        if ((failed || factor == 1) && engine) {
+            queue.Finish();
+            Release();
+        }
+        failed = false;
+        std::fprintf(stderr, "ZeroFG live x%u\n", factor);
+    }
+
     unsigned Begin(Scheduler& queue, const Frame& frame, vk::Format format, bool real) {
         if (failed || factor == 1) return 1;
         if (!real) { history.sequence = 0; return 1; }
-        current.image = frame.image;
-        current.view = frame.image_view;
-        current.format = static_cast<VkFormat>(format);
-        current.layout = VK_IMAGE_LAYOUT_GENERAL;
-        current.width = frame.width;
-        current.height = frame.height;
-        current.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-                        VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-        current.sequence = ++serial;
-        if (!engine || history.width != frame.width || history.height != frame.height ||
-            history.format != current.format) {
+        // Only optical flow and interpolated pictures use a smaller grid.
+        // The real frame still goes straight to the original full-size blit.
+        const unsigned height = std::min<unsigned>(540, frame.height);
+        if (!height || !frame.width) return 1;
+        const unsigned width = (frame.width * height + frame.height / 2) / frame.height;
+        if (!engine || history.width != width || history.height != height ||
+            history.format != static_cast<VkFormat>(format)) {
             if (engine) { queue.Finish(); Release(); }
+            current.format = static_cast<VkFormat>(format);
+            current.layout = VK_IMAGE_LAYOUT_GENERAL;
+            current.width = width;
+            current.height = height;
             zerofg::CreateInfo ci{};
             ci.vulkan.instance = host.GetInstance();
             ci.vulkan.physical_device = host.GetPhysicalDevice();
@@ -89,15 +116,28 @@ struct ZeroFrameGenerator {
             ci.capabilities.synchronization2_enabled = host.SupportsZeroFG();
             ci.capabilities.shader_storage_image_extended_formats_enabled = host.SupportsZeroFG();
             engine = zerofg::Interpolator::Create(ci);
-            if (!engine || !Allocate(history, 0) || !Allocate(output, 1) ||
-                engine->Resize(frame.width, frame.height, current.format, current.format) !=
+            if (!engine || !Allocate(current, 2) || !Allocate(history, 0) || !Allocate(output, 1) ||
+                engine->Resize(width, height, current.format, output.format) !=
                     zerofg::Status::kSuccess) {
                 Release();
                 failed = true;
                 std::fprintf(stderr, "ZeroFG unavailable, using real frames only\n");
                 return 1;
             }
-            std::fprintf(stderr, "ZeroFG x%u %ux%u\n", factor, frame.width, frame.height);
+            std::fprintf(stderr, "ZeroFG x%u %ux%u\n", factor, width, height);
+        }
+        current.sequence = ++serial;
+        {
+            VkCommandBuffer cmd = queue.CommandBuffer();
+            Barrier(cmd, frame.image);
+            Barrier(cmd, current.image, true);
+            VkImageBlit region{};
+            region.srcSubresource = region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            region.srcOffsets[1] = {int(frame.width), int(frame.height), 1};
+            region.dstOffsets[1] = {int(width), int(height), 1};
+            VULKAN_HPP_DEFAULT_DISPATCHER.vkCmdBlitImage(cmd, frame.image, VK_IMAGE_LAYOUT_GENERAL,
+                current.image, current.layout, 1, &region, VK_FILTER_LINEAR);
+            Barrier(cmd, current.image);
         }
         const u64 now = std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -127,7 +167,6 @@ struct ZeroFrameGenerator {
     bool Generate(Scheduler& queue, unsigned phase) {
         if (ticks[slot]) queue.Wait(ticks[slot]);
         VkCommandBuffer cmd = queue.CommandBuffer();
-        Barrier(cmd, current.image);
         Barrier(cmd, output.image, true);
         if (engine->Interpolate(cmd, slot, history, current, float(phase) / factor, output) !=
             zerofg::Status::kSuccess) {
@@ -141,17 +180,10 @@ struct ZeroFrameGenerator {
         return true;
     }
 
-    void Remember(VkCommandBuffer cmd) {
+    void Remember() {
         if (!engine || failed) return;
-        Barrier(cmd, current.image);
-        Barrier(cmd, history.image, true);
-        VkImageCopy copy{};
-        copy.srcSubresource = copy.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        copy.extent = {current.width, current.height, 1};
-        VULKAN_HPP_DEFAULT_DISPATCHER.vkCmdCopyImage(cmd, current.image, current.layout,
-                                                     history.image, history.layout, 1, &copy);
-        Barrier(cmd, history.image);
-        history.sequence = current.sequence;
+        std::swap(history, current);
+        std::swap(allocations[0], allocations[2]);
     }
 };
 

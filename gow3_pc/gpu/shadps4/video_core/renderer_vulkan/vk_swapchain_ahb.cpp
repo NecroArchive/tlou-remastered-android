@@ -72,8 +72,10 @@ Swapchain::Swapchain(const Instance& instance_, const Frontend::WindowSDL& windo
     Create(window.GetWidth(), window.GetHeight());
 }
 
-void Swapchain::UpdateVsync() {
-    const bool fifo = Gow3Settings::Get().vsync;
+void Swapchain::UpdateVsync(bool interpolate) {
+    // A synthetic and its real successor are often submitted within one
+    // refresh. Wait for a compositor commit before attaching the successor.
+    const bool fifo = interpolate || Gow3Settings::Get().vsync.load();
     if (client.Connected()) client.SetFifo(fifo);
 }
 
@@ -301,6 +303,8 @@ void Swapchain::HandleRelease(Gow3Present::Release& release) {
         }
         return;
     }
+    if (release.generation_factor >= 1 && release.generation_factor <= 4)
+        generation_factor = release.generation_factor;
     Buffer& buffer = buffers[release.index];
     if (buffer.release_fd >= 0) {
         close(buffer.release_fd);

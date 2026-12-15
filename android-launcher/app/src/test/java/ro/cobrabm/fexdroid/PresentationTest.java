@@ -23,6 +23,11 @@ import static org.junit.Assert.*;
 @Config(sdk=30, application=android.app.Application.class, qualifiers="mdpi")
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 public class PresentationTest {
+    @Test public void offKeepsOriginalHud() {
+        assertEquals("FPS 120 · GPU 76% · CPU 43%",
+                HudPresentation.text("full",120,76,43,true,true,Double.NaN).toString());
+        assertEquals("FPS 30",HudPresentation.text("minimal",30,0,0,false,false,Double.NaN).toString());
+    }
     @Test public void measuresBothRatesIndependently() {
         FpsMeter real=new FpsMeter(), screen=new FpsMeter();
         real.sample(0,0); screen.sample(0,0);

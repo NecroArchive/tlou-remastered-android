@@ -199,7 +199,8 @@ static struct {
     uint32_t generation;
     uint32_t count;
     AHardwareBuffer* bufs[GOW3_PRESENT_MAX_BUFFERS];
-    atomic_ullong frames, latched;
+    atomic_ullong frames, latched, synthetic_latched;
+    atomic_uint requested_fg;
     int64_t last_latch;
 } S = {.lock = PTHREAD_MUTEX_INITIALIZER, .server_fd = -1, .conn_fd = -1, .last_set = -1, .wake_fd = -1};
 
@@ -210,6 +211,9 @@ static void send_release(uint32_t generation, uint32_t index, uint64_t frame, in
     m.generation = generation;
     m.index = index;
     m.frame = frame;
+    // RELEASE does not carry dimensions. Piggyback live settings without
+    // changing the socket ABI or taking the SurfaceControl lock on the UI.
+    m.width = atomic_load(&S.requested_fg);
     if (S.conn_fd >= 0) {
         int r = gow3_present_send(S.conn_fd, &m, fence);
         if (r != 0) LOGE("release send failed: %d", r);
@@ -267,6 +271,7 @@ typedef struct {
     uint32_t session, generation, index; /* the buffer the transaction replaced; index == ~0: none */
     uint64_t frame;
     uint64_t seq; /* the transaction's id (S.txn_seq), compared with S.inflight */
+    int synthetic;
     int gates;    /* FIFO without a commit callback: this on_complete ends the outstanding state */
 } DoneCtx;
 
@@ -296,6 +301,7 @@ static void on_complete(void* ctx_, ASurfaceTransactionStats* stats) {
         if (!api.latch_time || latch > S.last_latch) {
             S.last_latch = latch;
             atomic_fetch_add(&S.latched, 1);
+            if (ctx->synthetic) atomic_fetch_add(&S.synthetic_latched, 1);
         }
     }
     if (ctx->index != ~0u && ctx->session == S.session && S.conn_fd >= 0) {
@@ -357,6 +363,7 @@ static void show_frame(uint32_t generation, uint32_t index, uint64_t frame, uint
     ctx->index = S.last_set >= 0 ? (uint32_t)S.last_set : ~0u; /* replaced by this transaction */
     ctx->frame = 0;
     ctx->seq = ++S.txn_seq;
+    ctx->synthetic = (frame >> 62) == 3;
     ctx->gates = 0;
     CommitCtx* commit = NULL;
     if (S.fifo) {
@@ -674,6 +681,16 @@ JNIEXPORT void JNICALL Java_ro_cobrabm_fexdroid_Gow3Present_nativeSetSurface(JNI
         make_surface_control();
     }
     pthread_mutex_unlock(&S.lock);
+}
+
+JNIEXPORT void JNICALL Java_ro_cobrabm_fexdroid_Gow3Present_nativeSetGeneration(JNIEnv* env, jclass cls, jint factor) {
+    (void)env; (void)cls;
+    atomic_store(&S.requested_fg, factor >= 2 && factor <= 4 ? (unsigned)factor : 1u);
+}
+
+JNIEXPORT jlong JNICALL Java_ro_cobrabm_fexdroid_Gow3Present_nativeSynthetic(JNIEnv* env, jclass cls) {
+    (void)env; (void)cls;
+    return (jlong)atomic_load(&S.synthetic_latched);
 }
 
 JNIEXPORT jlong JNICALL Java_ro_cobrabm_fexdroid_Gow3Present_nativeLatched(JNIEnv* env, jclass cls) {

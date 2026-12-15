@@ -12,6 +12,7 @@ struct AHardwareBuffer;
 namespace Gow3Present {
 
 struct Release {
+    u32 generation_factor{};
     u32 generation{};
     u32 index{};
     u64 frame{};

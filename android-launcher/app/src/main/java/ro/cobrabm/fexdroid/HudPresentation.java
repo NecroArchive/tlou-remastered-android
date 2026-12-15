@@ -9,7 +9,8 @@ import java.util.Locale;
 final class HudPresentation {
     static final int FPS_COLOR=0xff76ff03, GPU_COLOR=0xffe040fb, CPU_COLOR=0xff00e5ff;
     static SpannableString text(String mode,double fps,double gpu,double cpu,boolean showGpu,boolean showCpu,double display) {
-        String first=String.format(Locale.ROOT,"FPS %.0f->%.0f",fps,display);
+        String first=Double.isNaN(display) ? String.format(Locale.ROOT,"FPS %.0f",fps)
+                : String.format(Locale.ROOT,"FPS %.0f->%.0f",fps,display);
         String gpuText="GPU "+percent(gpu),cpuText="CPU "+percent(cpu);
         String second="";
         if("full".equals(mode))second=(showGpu?gpuText:"")+(showGpu&&showCpu?" · ":"")+(showCpu?cpuText:"");

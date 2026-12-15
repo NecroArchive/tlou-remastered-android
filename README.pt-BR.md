@@ -12,7 +12,7 @@ runtime Bionic ARM64, compilação nativa da CPU ARM64 (AOT) e renderização Vu
 
 ## Novidades da 0.3.0
 
-Em **Vídeo**, escolha ZeroFG desligado (padrão), 2×, 3× ou 4× antes de iniciar o jogo. O HUD mostra FPS reais e quadros recebidos pelo compositor Android no formato `30->90`. A taxa da tela e a carga da GPU limitam o resultado. Quadros gerados podem introduzir artefatos e latência. O jogo continua sem interpolação se a inicialização falhar.
+Escolha ZeroFG desligado (padrão), 2×, 3× ou 4× em **Vídeo**, inclusive durante o jogo. Com a geração desligada, o HUD mostra os FPS reais. Quando o Android confirma quadros gerados, o HUD mostra FPS reais e exibidos, por exemplo `30->90`. A apresentação em ordem pode limitar os FPS reais conforme a taxa da tela. A partir de 720p, apenas os quadros gerados usam uma grade de 540p e podem perder nitidez. A geração exige trabalho adicional da GPU e pode aumentar a latência.
 
 - FSR 1 com RCAS experimental, inversão de vermelho e azul e download de drivers Turnip. PanVK experimental para Mali CSF compatível no Android 15 ou superior.
 - Controles equilibrados com L1 reposicionado, seletor de itens simplificado, volume de 100% a 300% com limitador de picos e traduções revisadas.

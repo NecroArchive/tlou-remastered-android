@@ -957,7 +957,9 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
     }
 
     // Recreate the swapchain if the window was resized.
+#ifndef __ANDROID__
     swapchain.UpdateVsync();
+#endif
     if (window.GetWidth() != swapchain.GetWidth() || window.GetHeight() != swapchain.GetHeight()) {
         swapchain.Recreate(window.GetWidth(), window.GetHeight());
     }
@@ -1031,9 +1033,13 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
             cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
                                    vk::PipelineStageFlagBits::eTransfer, vk::DependencyFlagBits::eByRegion,
                                    {}, {}, pre_barriers);
-            const vk::ImageBlit blit =
+            vk::ImageBlit blit =
                 MakeImageBlitFit(frame->width, frame->height, extent.width, extent.height);
 #ifdef __ANDROID__
+            if (generated) {
+                blit.srcOffsets[1].x = int(frame_generator->output.width);
+                blit.srcOffsets[1].y = int(frame_generator->output.height);
+            }
             // Android Activity is the sole orientation authority. Rotating only
             // the guest image here inverts it relative to touch controls/HUD and
             // defeats the landscape/reverse/sensor settings on the proprietary ICD.
@@ -1151,7 +1157,9 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
     if (!frame_generator) frame_generator = std::make_unique<ZeroFrameGenerator>(instance);
     auto& fg = *frame_generator;
     const bool real = !is_reusing_frame && is_game_frame;
+    fg.Select(present_scheduler, swapchain.GenerationFactor());
     const unsigned count = fg.Begin(present_scheduler, *frame, swapchain.GetSurfaceFormat().format, real);
+    swapchain.UpdateVsync(count > 1);
     for (unsigned phase = 1; phase < count; ++phase) {
         if (!fg.Generate(present_scheduler, phase)) break;
         submit(vk::Image{fg.output.image}, true, fg.start + (phase - 1) * fg.spacing);
@@ -1166,7 +1174,7 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
             return;
         }
     }
-    if (real && fg.engine && !fg.failed) fg.Remember(present_scheduler.CommandBuffer());
+    if (real && fg.engine && !fg.failed) fg.Remember();
     submit(frame->image, false, count > 1 ? fg.start + (count - 1) * fg.spacing : 0);
 #else
     submit(frame->image, false, 0);

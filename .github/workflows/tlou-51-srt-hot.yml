@@ -1,0 +1,224 @@
+name: TLOU #51 SRT hot-path CPU proof (no APK)
+on:
+  push:
+    branches: ['perf/tlou-51-qemu-validation-20261215']
+    paths: ['.github/workflows/tlou-51-srt-hot.yml']
+permissions:
+  contents: read
+jobs:
+  srt:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            gow3_pc/gpu/shadps4/video_core/renderer_vulkan
+            gow3_pc/gpu/shadps4/shader_recompiler/ir/passes
+      - if: runner.arch == 'X64'
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends qemu-user g++-aarch64-linux-gnu libc6-dev-arm64-cross
+      - name: Verify and measure stable walker identity and one-node path
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p out/srt
+          src=gow3_pc/gpu/shadps4
+          sed 's/namespace Vulkan::Detail/namespace OldVulkan::Detail/g' "$src/video_core/renderer_vulkan/tlou_command_hot.h" > out/srt/old_command_hot.h
+          cat > out/srt/patch.py <<'PY'
+          from pathlib import Path
+          import hashlib
+          p=Path('gow3_pc/gpu/shadps4')
+          files={
+           'shader_recompiler/ir/passes/srt.h':'d607c0dff2466c412baf0e86320f92e5d6f8630e',
+           'video_core/renderer_vulkan/vk_rasterizer.h':'985addb5bd3368257c035a1e328f70604b48732c',
+           'video_core/renderer_vulkan/vk_rasterizer.cpp':'31ceade37d887cee43a0a71b0c03ce7067260988',
+           'video_core/renderer_vulkan/tlou_command_hot.h':'afc7efc50bd4896fb158eddf67fd6f280232eda3'}
+          for f,h in files.items():
+           b=(p/f).read_bytes();assert hashlib.sha1(f'blob {len(b)}\0'.encode()+b).hexdigest()==h,f
+          def rep(f,a,b):
+           f=p/f;s=f.read_text();assert s.count(a)==1,(f,a);f.write_text(s.replace(a,b))
+          # Program lifetime is permanent: RegisterWalkerCode retains unique_ptrs in
+          # a process-static vector and words are not resized after registration.
+          # Identity avoids the out-of-line SrtProgramCode() call on every memo hit.
+          rep('shader_recompiler/ir/passes/srt.h','''PFN_SrtWalker RegisterWalkerCode(const u8* ptr, size_t size);''','''inline const void* SrtWalkerIdentity(PFN_SrtWalker walker) noexcept {
+          #ifdef ARCH_X86_64
+              return reinterpret_cast<const void*>(walker);
+          #else
+              return walker.program;
+          #endif
+          }
+          PFN_SrtWalker RegisterWalkerCode(const u8* ptr, size_t size);''')
+          rep('video_core/renderer_vulkan/vk_rasterizer.h','''    const SrtPlan& SrtPlanFor(const Shader::Info& info);''','''    const SrtPlan& SrtPlanFor(const Shader::Info& info);
+              const SrtPlan& SrtPlanMiss(const Shader::Info& info, const void* walker,
+                                        std::pair<const void*, const SrtPlan*>& memo);''')
+          rep('video_core/renderer_vulkan/vk_rasterizer.cpp','''    const void* walker = Shader::SrtWalkerCode(srt.walker_func);
+              const auto tag = reinterpret_cast<uintptr_t>(walker) >> 4;
+              auto& memo = srt_plan_memo[(tag ^ (tag >> 7)) & (SrtPlanMemoSize - 1)];
+              if (memo.first == walker && memo.second) {
+                  return *memo.second;
+              }
+              auto [it, inserted] = srt_plans.try_emplace(walker);''','''    const void* walker = Shader::SrtWalkerIdentity(srt.walker_func);
+              const auto tag = reinterpret_cast<uintptr_t>(walker) >> 4;
+              auto& memo = srt_plan_memo[(tag ^ (tag >> 7)) & (SrtPlanMemoSize - 1)];
+              if (memo.first == walker && memo.second) {
+                  return *memo.second;
+              }
+              return SrtPlanMiss(info, walker, memo);
+          }
+          
+          const Rasterizer::SrtPlan& Rasterizer::SrtPlanMiss(const Shader::Info& info,
+                  const void* walker, std::pair<const void*, const SrtPlan*>& memo) {
+              const auto& srt = info.srt_info;
+              auto [it, inserted] = srt_plans.try_emplace(walker);''')
+          # For a single node the generic walker need not initialize stack tables
+          # or do parent addressing. Preserve dynamic/bounds/dirty checks exactly.
+          rep('video_core/renderer_vulkan/tlou_command_hot.h','''    std::uint64_t tables[16];
+              if (nodes.size() > 16) return false;''','''    if (nodes.size() == 1) {
+                  const auto& n = nodes[0];
+                  if (n.dynamic) return true;
+                  if (n.parent >= 0) return false;
+                  if (std::size_t(n.offset) + sizeof(std::uint64_t) > user.size()) return true;
+                  std::uint64_t v;
+                  std::memcpy(&v, user.data() + n.offset, sizeof(v));
+                  v &= 0xffffffffffffULL;
+                  return !v || !n.extent || !written(v, n.extent);
+              }
+              std::uint64_t tables[16];
+              if (nodes.size() > 16) return false;''')
+          PY
+          python3 out/srt/patch.py
+          git diff --check
+          git diff > out/srt/srt.patch
+          cat > out/srt/bench.cpp <<'CPP'
+          #include <algorithm>
+          #include <array>
+          #include <cassert>
+          #include <chrono>
+          #include <cstdint>
+          #include <cstdio>
+          #include <cstring>
+          #include <memory>
+          #include <random>
+          #include <span>
+          #include <unordered_map>
+          #include <vector>
+          #include "old_command_hot.h"
+          #include "video_core/renderer_vulkan/tlou_command_hot.h"
+          using U=std::uint64_t;
+          struct Node{int parent;unsigned offset,extent;bool dynamic;};
+          struct Program{std::vector<unsigned> words;std::vector<Node> plan;};
+          [[gnu::noinline]] const void* ProgramCode(const Program* p){return p?p->words.data():nullptr;}
+          using Plan=std::vector<Node>;
+          struct Cache{
+              std::unordered_map<const void*,Plan> map;
+              std::array<std::pair<const void*,const Plan*>,2048> memo{};
+              unsigned misses=0;
+              [[gnu::noinline]] const Plan& miss(const Program* p,const void* key,std::pair<const void*,const Plan*>& m){
+                  ++misses;
+                  auto [it,new_] = map.try_emplace(key);
+                  if(new_)it->second=p->plan;
+                  m={key,&it->second};return it->second;
+              }
+              template<bool opt>const Plan& get(const Program* p) {
+                  const void* key=opt?static_cast<const void*>(p):ProgramCode(p);
+                  const auto tag=reinterpret_cast<std::uintptr_t>(key)>>4;
+                  auto& m=memo[(tag^(tag>>7))&2047];
+                  if(m.first==key&&m.second)return *m.second;
+                  return miss(p,key,m);
+              }
+          };
+          static void verify(){
+              std::mt19937_64 rng(71);
+              std::array<U,64> vals{};
+              for(unsigned i=0;i<vals.size();++i)vals[i]=reinterpret_cast<U>(&vals[(i+3)%vals.size()]);
+              unsigned count=0;
+              for(int i=0;i<200000;++i){
+                  std::vector<Node> nodes;
+                  int n=i%19;
+                  for(int j=0;j<n;++j)nodes.push_back({rng()%3?int(rng()%(j+2))-1:-1,unsigned((rng()%10)*8),unsigned(rng()%3?8:0),rng()%13==0});
+                  U root=reinterpret_cast<U>(&vals[rng()%vals.size()]);
+                  U dirty=rng()%2?root:vals[rng()%vals.size()];
+                  auto user=std::as_bytes(std::span{&root,1});
+                  unsigned m0=0,m1=0,w0=0,w1=0;
+                  auto mapped=[&](U a,U n){U lo=reinterpret_cast<U>(vals.data());return a>=lo&&a+n<=lo+sizeof(vals);};
+                  auto a=OldVulkan::Detail::CleanSrt(nodes,user,[&](U a,U n){++m0;return mapped(a,n);},[&](U a,U){++w0;return a==dirty;});
+                  auto b=Vulkan::Detail::CleanSrt(nodes,user,[&](U a,U n){++m1;return mapped(a,n);},[&](U a,U){++w1;return a==dirty;});
+                  assert(a==b&&m0==m1&&w0==w1);++count;
+              }
+              printf("SRT parity=%u; same mapped and dirty callbacks, including invalid parents\n",count);
+          }
+          struct Trace{unsigned p,table,dirty;};
+          template<bool opt>double run(Cache& c,const std::vector<std::unique_ptr<Program>>& programs,const std::vector<Trace>& trace,std::array<U,1024>& table,unsigned reps,U& checksum){
+              using namespace std::chrono;
+              auto start=steady_clock::now();
+              U sum=0;
+              for(unsigned i=0;i<reps;++i)for(auto t:trace){
+                  const auto& plan=c.get<opt>(programs[t.p].get());
+                  U root=reinterpret_cast<U>(&table[t.table]);
+                  auto mapped=[&](U a,U n){U lo=reinterpret_cast<U>(table.data());return a>=lo&&a+n<=lo+sizeof(table);};
+                  auto dirty=[&](U a,U){return t.dirty&&a==root;};
+                  bool clean;
+                  if constexpr(opt)clean=Vulkan::Detail::CleanSrt(plan,std::as_bytes(std::span{&root,1}),mapped,dirty);
+                  else clean=OldVulkan::Detail::CleanSrt(plan,std::as_bytes(std::span{&root,1}),mapped,dirty);
+                  sum+=clean+plan.size();
+              }
+              checksum=sum;
+              return duration<double,std::milli>(steady_clock::now()-start).count()/reps;
+          }
+          int main(){
+              verify();
+              std::mt19937 rng(314);
+              std::array<U,1024> table{};for(unsigned i=0;i<table.size();++i)table[i]=reinterpret_cast<U>(&table[(i+1)%table.size()]);
+              for(int light:{0,1})for(int locality:{0,50,95})for(int single:{0,50,100}){
+                  std::vector<std::unique_ptr<Program>> programs;
+                  for(unsigned i=0;i<634;++i){
+                      auto p=std::make_unique<Program>();p->words.resize(8+rng()%64);
+                      const unsigned n=(rng()%100<unsigned(single))?1:2+rng()%6;
+                      for(unsigned j=0;j<n;++j)p->plan.push_back({j?int(j-1):-1,0,8,false});
+                      programs.push_back(std::move(p));
+                  }
+                  std::vector<Trace> trace;
+                  for(unsigned i=0;i<(light?2621:4910);++i)trace.push_back({unsigned(rng()%100<unsigned(locality)?rng()%16:rng()%634),unsigned(rng()%1024),unsigned(rng()%20==0)});
+                  Cache a,b;U ref=0,x=0;run<false>(a,programs,trace,1,ref);run<true>(b,programs,trace,1,x);assert(ref==x);
+                  for(int pair=0;pair<12;++pair)for(int j=0;j<2;++j){
+                      bool opt=(pair+j)&1;auto& cache=opt?b:a;auto miss=cache.misses;
+                      double ms=opt?run<true>(cache,programs,trace,50,x):run<false>(cache,programs,trace,50,x);assert(x==ref*50);
+                      printf("srt,%d,%d,%d,%d,%d,%.6f,%u,%llu\n",light,locality,single,pair,opt,ms,cache.misses-miss,(unsigned long long)x);
+                  }
+              }
+          }
+          CPP
+          if [[ "$(uname -m)" == aarch64 ]]; then
+            g++ -std=c++20 -O3 -UNDEBUG -I"$src" out/srt/bench.cpp -o out/srt/bench
+            timeout 120 out/srt/bench > out/srt/result.csv
+          else
+            aarch64-linux-gnu-g++ -std=c++20 -O3 -static -UNDEBUG -I"$src" out/srt/bench.cpp -o out/srt/bench
+            timeout 120 qemu-aarch64 -cpu cortex-a76 out/srt/bench > out/srt/result.csv
+          fi
+          python3 - <<'PY'
+          import collections,statistics
+          values=collections.defaultdict(list)
+          for line in open('out/srt/result.csv'):
+           if not line.startswith('srt,'):print(line.rstrip());continue
+           _,light,loc,single,pair,opt,ms,miss,checksum=line.rstrip().split(',')
+           if pair=='0':continue
+           values[(int(light),int(loc),int(single)),int(opt)].append(float(ms))
+          for k,opt in sorted(values):
+           if opt:continue
+           a=statistics.median(values[k,0]);b=statistics.median(values[k,1])
+           print('srt-result',*k,round(a,6),round(b,6),round(a-b,6),round((a-b)/a*100,2),sep=',')
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: srt-hot-${{ matrix.runner }}
+          path: |
+            out/srt/*.csv
+            out/srt/*.patch
+            out/srt/*.py
+            out/srt/*.cpp

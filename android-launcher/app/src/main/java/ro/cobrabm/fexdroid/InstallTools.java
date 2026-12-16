@@ -70,6 +70,14 @@ final class InstallTools {
     }
 
     File prepare(File game,File update,Consumer<String> progress) throws Exception {
+        android.content.SharedPreferences prefs=PortSettings.prefs(context);
+        String remembered=prefs.getString("last_content_base","");
+        RunLog.write(context,"TLOU content: selected="+game+" main="+TlouContent.hasMain(game)+" explicit="+update);
+        TlouContent pair=TlouContent.resolve(game,update,remembered.isEmpty()?null:new File(remembered));
+        boolean inferred=update==null && pair.update!=null;
+        game=pair.game;
+        update=pair.update;
+        RunLog.write(context,"TLOU content: base="+game+" update="+update+" inferred="+inferred);
         install();
         File out=new File(context.getFilesDir(),"tlou-prepared");
         List<String> command=new ArrayList<>(Arrays.asList(
@@ -86,6 +94,12 @@ final class InstallTools {
         }
         run(command,progress);
         if (!prepared(out)) throw new IOException("Preparação incompleta; consulte o log de instalação");
+        File view=new File(out,"tlou-view");
+        if(!TlouContent.hasMain(view))throw new IOException(TlouContent.MISSING);
+        android.content.SharedPreferences.Editor saved=prefs.edit().putString("last_content_base",game.getCanonicalPath());
+        if(inferred) saved.putString("inferred_base",game.getCanonicalPath())
+                          .putString("inferred_patch",update.getCanonicalPath());
+        saved.apply();
         syncEffectivePatches(out,progress);
         return out;
     }

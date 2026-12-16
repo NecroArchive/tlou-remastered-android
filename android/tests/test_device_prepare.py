@@ -15,8 +15,35 @@ class DevicePreparation(unittest.TestCase):
     def fake_prepare(self, source, game, update, out):
         (out / "boot-linked.bin").write_bytes(b"boot")
         (out / "content.bin").write_bytes(b"content")
-        (out / "tlou-view").mkdir()
-        (out / "tlou-view/eboot.bin").symlink_to(game / "eboot.bin")
+        from tlou_bionic import build_view
+        build_view(game, update, out)
+
+    def test_split_update_without_base_then_repaired(self):
+        import shutil
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            base=make_game(root/"CUSA00552", ver="01.00")
+            update=make_game(root/"CUSA00552-UPDATE")
+            shutil.rmtree(update/"dvdroot_ps4")
+            (update/"patch.psarc").write_bytes(b"patch")
+            (update/"eboot.bin").write_bytes(b"updated")
+            out=root/"prepared"
+            with patch.object(device,"prepare",side_effect=self.fake_prepare) as prepare:
+                device.ensure(root,update,out)
+                self.assertFalse((out/"tlou-view/dvdroot_ps4").exists())
+                device.ensure(root,base,out,update=update)
+                view=out/"tlou-view"
+                self.assertEqual((view/"eboot.bin").read_bytes(),b"updated")
+                self.assertEqual((view/"patch.psarc").read_bytes(),b"patch")
+                self.assertTrue((view/"dvdroot_ps4/build/ps4/main/boot.txt").is_file())
+                self.assertEqual(json.loads((out/"device-ready.json").read_text())["game"],str(base))
+                (view/"dvdroot_ps4").unlink()
+                device.ensure(root,base,out,update=update)
+                self.assertTrue((view/"dvdroot_ps4/build/ps4/main/boot.txt").is_file())
+                device.ensure(root,base,out,update=update)
+                self.assertEqual(prepare.call_count,3)
+                self.assertEqual((base/"eboot.bin").read_bytes(),b"test game")
 
     def test_verified_cusa00557_111_with_stale_sfo(self):
         import hashlib

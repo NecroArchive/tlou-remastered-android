@@ -62,8 +62,14 @@ final class GameInstallState {
                !new File(info.optString("game")).getCanonicalFile().equals(original))
                 continue;
             String path=info.optString("update","");
-            if(!path.isEmpty() && !"null".equals(path))
-                return requireUpdate(new File(path));
+            if(!path.isEmpty() && !"null".equals(path)) {
+                File patch=requireUpdate(new File(path));
+                // Discovery is read-only. Never migrate a discovered sibling
+                // into the user's base as a side effect of the next launch.
+                if(original.getPath().equals(prefs.getString("inferred_base","")) &&
+                   patch.getPath().equals(prefs.getString("inferred_patch","")))return null;
+                return patch;
+            }
             // An explicitly installed 1.11 update MUST NOT silently fall back.
             if("01.11".equals(info.optString("update_version","")))
                 throw new IOException("A atualização 01.11 não foi localizada. Reselecione a pasta do update.");

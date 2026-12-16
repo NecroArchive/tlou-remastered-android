@@ -63,7 +63,12 @@ def ensure(source, game, out, options=None, update=None):
             current = json.loads(marker.read_text())
         except (ValueError, OSError):
             pass
-    if (current.get("fingerprint") == key and
+    # The old cache keyed only the base executable, SFO and modules. A base
+    # copied after the first run can add a previously absent build directory.
+    view = out / "tlou-view"
+    missing_tree = any((game / rel).is_dir() and not (view / rel).is_dir()
+                       for rel in ("build/ps4/main", "dvdroot_ps4/build/ps4/main"))
+    if (not missing_tree and current.get("fingerprint") == key and
             (out / "boot-linked.bin").is_file() and
             (out / "content.bin").is_file() and (out / "tlou-view").is_dir()):
         if options is not None:

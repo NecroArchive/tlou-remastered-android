@@ -379,7 +379,9 @@ public final class MainActivity extends Activity {
     private File baseForUpdate() throws Exception {
         String configured=prefs.getString("game_path","");
         if(configured.isEmpty())throw new IOException("Selecione a pasta do jogo base antes de instalar a atualização.");
-        return GameInstallState.base(new File(configured));
+        File selectedBase=GameInstallState.base(new File(configured));
+        if(!TlouContent.hasMain(selectedBase))throw new IOException(TlouContent.MISSING);
+        return selectedBase;
     }
 
     private File updateFolder(File folder) throws Exception {
@@ -529,7 +531,7 @@ public final class MainActivity extends Activity {
             // Ignore a legacy update_path or stale .previous marker.
             // Physical 1.11 is already current and its compiled AOT stays put.
             File prepared=tools.prepare(game,null,this::update);
-            RunLog.write(this,"Jogo já está em 1.11. Migração desnecessária; CPU ARM64 preservada.");
+            RunLog.write(this,"Executável 1.11 preparado. Dados da base verificados.");
             return prepared;
         }
         if(!"1.00".equals(physicalVersion))
@@ -537,7 +539,7 @@ public final class MainActivity extends Activity {
         File installedUpdate=updateForGame(game);
         if(installedUpdate==null) {
             File prepared=tools.prepare(game,null,this::update);
-            RunLog.write(this,"Jogo 1.00 sem update 1.11: execução e compilação não suportadas.");
+            RunLog.write(this,"Versão efetiva após verificação de conteúdo: "+TsoProfile.gameCode(GameInstallState.marker(prepared)));
             return prepared;
         }
         if(!"1.11".equals(Ps4SfoVersion.fromFolder(installedUpdate)))

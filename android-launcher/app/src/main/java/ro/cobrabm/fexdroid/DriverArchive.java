@@ -151,6 +151,9 @@ public final class DriverArchive {
         return String.join(":",paths);
     }
     public static Installed install(File root,InputStream input,int api,MetadataReader reader) throws Exception {
+        return install(root,input,api,reader,null);
+    }
+    static Installed install(File root,InputStream input,int api,MetadataReader reader,String expected) throws Exception {
         root=root.getCanonicalFile();
         mkdir(root);
         File archive=File.createTempFile(".driver-", ".zip",root);
@@ -166,6 +169,7 @@ public final class DriverArchive {
             }
             StringBuilder hex=new StringBuilder(); for (byte b:digest.digest()) hex.append(String.format(Locale.ROOT,"%02x",b&255));
             String id=hex.toString(); File metadata=null;
+            if(expected!=null && !expected.equals(id)) throw invalid();
             try (ZipFile zip=new ZipFile(archive)) {
                 Enumeration<? extends ZipEntry> entries=zip.entries(); Set<String> names=new HashSet<>();
                 int count=0; long total=0;
@@ -191,6 +195,10 @@ public final class DriverArchive {
             Properties info=new Properties(); info.setProperty("name",m.name); info.setProperty("library",relative); info.setProperty("minApi",Integer.toString(m.minApi));
             try (OutputStream out=new FileOutputStream(new File(stage,".driver-info.properties"))) { info.store(out,"Imported Android Vulkan driver"); }
             File installed=new File(root,id);
+            if(expected!=null) {
+                // Only replace a broken cached copy after validating its pinned replacement.
+                if(installed.exists()) clean(installed);
+            }
             if (!installed.exists() && !stage.renameTo(installed)) throw new IOException("Cannot install driver");
             Installed result=read(root,id,api); validateLibrary(result.library); return result;
         } finally { clean(stage); Files.deleteIfExists(archive.toPath()); }

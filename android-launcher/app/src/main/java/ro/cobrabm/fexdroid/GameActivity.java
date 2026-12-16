@@ -499,6 +499,8 @@ public final class GameActivity extends Activity {
             // Light, per-driver comparison. No per-draw GPU profiler and no forced waits.
             env.put("TLOU_DRIVER_WAIT_PROFILE","1");
             RunLog.write(this,PortSettings.experimentReport(this,env));
+            boolean panvkDevice=MaliSupport.eligible(memoryRenderer);
+            if(panvkDevice) BuiltinDrivers.ensurePanvk(this,false);
             String driver=getSharedPreferences("tlou",MODE_PRIVATE).getString("driver_path", "");
             if(!driver.isEmpty()) {
                 File custom=new File(driver);
@@ -511,7 +513,7 @@ public final class GameActivity extends Activity {
                     RunLog.write(this,"Recuperação de perda da GPU em bindSparse • arenas densas de 16 MiB");
                 }
                 if(MaliSupport.isPanvk(custom.getName(),PortSettings.prefs(this).getString("driver_name",""))) {
-                    if(!MaliSupport.eligible()) throw new IllegalStateException("Unsupported PanVK device");
+                    if(!panvkDevice && !MaliSupport.eligible()) throw new IllegalStateException("Unsupported PanVK device");
                     MaliSupport.configure(env);
                     RunLog.write(this,"Experimental PanVK: selected, conservative compatibility profile");
                 }

@@ -124,6 +124,27 @@ public class TouchControllerSizeTest {
         legacy.edit().clear().commit();
     }
 
+    @Test @Config(sdk=35) public void panvkDefaultAndRecovery() throws Exception {
+        BuiltinDrivers.ensurePanvk(context,false);
+        String path=settings.getString("driver_path","");
+        java.io.File lib=new java.io.File(path);
+        assertEquals("libvulkan_panfrost.so",lib.getName());
+        assertEquals(OnlineDrivers.PANVK.sha,lib.getParentFile().getName());
+        assertEquals(28150728L,lib.length());
+        settings.edit().putString("driver_path","").putString("driver_name","System").commit();
+        BuiltinDrivers.ensurePanvk(context,false);
+        assertEquals(path,settings.getString("driver_path",""));
+        assertTrue(lib.delete());
+        BuiltinDrivers.ensurePanvk(context,false);
+        assertTrue(lib.isFile());
+        java.io.File custom=java.io.File.createTempFile("panvk",".so",context.getFilesDir());
+        settings.edit().putString("driver_path",custom.getAbsolutePath()).commit();
+        BuiltinDrivers.ensurePanvk(context,false);
+        assertEquals(custom.getAbsolutePath(),settings.getString("driver_path",""));
+        BuiltinDrivers.ensurePanvk(context,true);
+        assertEquals(path,settings.getString("driver_path",""));
+    }
+
     @Test public void driversAndSwap() {
         for(String gpu:new String[]{"Adreno (TM) 750","Adreno 830","Adreno(TM) 840"})
             assertTrue(BuiltinDrivers.supportsPerformance(gpu));
@@ -134,6 +155,8 @@ public class TouchControllerSizeTest {
         assertFalse(MaliSupport.supported(37,"mt6991","MediaTek",false,true,"Mali-G9250"));
         assertFalse(MaliSupport.supported(37,"mt6991","MediaTek",false,false,"Mali-G925"));
         assertTrue(MaliSupport.supported(35,"mt6899","MediaTek",false,true,"Mali-G720 MC7"));
+        assertTrue(MaliSupport.supported(35,"mt6899","MediaTek",false,true,"Mali-G625"));
+        assertTrue(MaliSupport.supported(36,"mt6993","MediaTek",false,true,"Mali-G1-Ultra"));
         assertFalse(MaliSupport.supported(35,"exynos","Samsung",false,true,"Mali-G720"));
         assertFalse(MaliSupport.supported(34,"mt6899","MediaTek",false,true,"Mali-G720"));
         assertTrue(MaliSupport.isPanvk("driver-123.so","libvulkan_panfrost.so"));

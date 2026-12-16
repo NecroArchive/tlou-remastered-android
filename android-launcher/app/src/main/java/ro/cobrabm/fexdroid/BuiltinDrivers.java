@@ -15,7 +15,7 @@ import java.io.InputStream;
 import java.nio.file.Files;
 import java.util.Locale;
 
-/** Install pinned, SHA-256-verified Turnip drivers for the detected Adreno generation. */
+/** Install pinned, SHA-256-verified drivers for the detected GPU. */
 final class BuiltinDrivers {
     private static final String ASSET="drivers/turnip-v27-r2-a6xx-a7xx.zip";
     private static final String SHA="8d30be022582d0c03b1918c019540491d00439e14e9e5e1359fe0bb19004f781";
@@ -88,11 +88,37 @@ final class BuiltinDrivers {
         return expected.getAbsolutePath().equals(p.getString("driver_path",""));
     }
 
+    static synchronized void ensurePanvk(Context context, boolean force) throws Exception {
+        SharedPreferences p=PortSettings.prefs(context);
+        String selected=p.getString("driver_path","");
+        File root=new File(context.getFilesDir(),"drivers");
+        String sha=OnlineDrivers.PANVK.sha;
+        if(!force && !selected.isEmpty() && new File(selected).isFile() &&
+                !new File(root,sha).equals(new File(selected).getParentFile()))return;
+        DriverArchive.Installed installed;
+        try {
+            installed=DriverArchive.read(root,sha,Build.VERSION.SDK_INT);
+            DriverArchive.validateLibrary(installed.library);
+        } catch(java.io.IOException missing) {
+            try(InputStream in=context.getAssets().open("drivers/panvk.zip")) {
+                installed=DriverArchive.install(root,in,Build.VERSION.SDK_INT,
+                    file->new DriverArchive.Metadata(OnlineDrivers.PANVK.name,"libvulkan_panfrost.so",35),sha);
+            }
+        }
+        if(!force && installed.library.getAbsolutePath().equals(selected) &&
+                OnlineDrivers.PANVK.name.equals(p.getString("driver_name","")))return;
+        if(force || selected.equals(p.getString("driver_path",""))) {
+            p.edit().putString("driver_path",installed.library.getAbsolutePath())
+                .putString("driver_name",OnlineDrivers.PANVK.name).apply();
+        }
+    }
+
     static synchronized void ensureDefault(Context context) throws Exception {
         SharedPreferences p=PortSettings.prefs(context);
         final String gpu;
         try { gpu=renderer(); }
         catch(Throwable e) { return; } // unknown GPU: keep system default
+        if(MaliSupport.eligible(gpu)) { ensurePanvk(context,false); return; }
         String name=gpu.toLowerCase(Locale.ROOT);
         if(!name.contains("adreno"))return;
         boolean a8=name.matches(".*\\b8[0-9]{2}\\b.*");

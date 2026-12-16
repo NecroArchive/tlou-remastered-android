@@ -14,7 +14,7 @@ The game runs through an ARM64 Bionic runtime, native ARM64 (AOT) CPU compilatio
 
 Choose ZeroFG off (default), 2×, 3× or 4× in **Video**, including during gameplay. With generation off, the HUD shows native FPS. Once Android confirms generated frames it shows real and displayed FPS, for example `30->90`. Frames are queued in order during interpolation, so the refresh rate can limit real FPS. At 720p and above, only generated pictures use a 540p working grid. This can soften intermediate frames. Generation adds GPU work and can increase latency.
 
-- Experimental FSR 1 with RCAS, a red/blue channel swap and in-app Turnip downloads. Experimental PanVK supports compatible Mali CSF devices on Android 15 or later.
+- Experimental FSR 1 with RCAS, a red/blue channel swap and in-app Turnip downloads. The APK bundles and automatically selects experimental PanVK on compatible Mali CSF devices on Android 15 or later.
 - Balanced touch controls with repositioned L1 and simpler item selection, 100–300% volume with peak limiting and revised translations.
 - Faster command handling, copies and GPU readbacks, improved cutscene timing, an ARM64 stack fix and recovery from Vulkan sparse-memory failures.
 

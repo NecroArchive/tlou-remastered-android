@@ -78,7 +78,7 @@ public final class MainActivity extends Activity {
         // Optional packaged driver installation runs off the main/UI thread.
         worker.execute(()->{
             try { BuiltinDrivers.ensureDefault(this); }
-            catch(Exception e) { android.util.Log.w("TLOU", "Bundled Turnip auto-select unavailable", e); }
+            catch(Exception e) { android.util.Log.w("TLOU", "Bundled driver auto-select unavailable", e); }
             runOnUiThread(()->{if(!isDestroyed())refresh();});
         });
     }
@@ -631,10 +631,10 @@ public final class MainActivity extends Activity {
         if(launch){RunLog.begin(this);RunLog.write(this,"Jogo selecionado: "+prefs.getString("game_path","")+" • driver="+prefs.getString("driver_name","Sistema"));}
         if(prefs.getString("game_path","").isEmpty()){alert("Selecione o jogo","Instale um PKG ou escolha a pasta do jogo.");return;}
         task("Verificando e preparando jogo…",()->{
-            // Finish first-run Adreno 6xx/7xx driver setup before the game
+            // Finish first-run GPU driver setup before the game
             // captures its launch environment, without overriding user choice.
             try { BuiltinDrivers.ensureDefault(this); }
-            catch(Exception e) { android.util.Log.w("TLOU", "Default Turnip unavailable", e); }
+            catch(Exception e) { android.util.Log.w("TLOU", "Default driver unavailable", e); }
             // Older APKs may have a previously selected update overlay; keep
             // those installed games bootable until the user installs an update
             // physically using the new buttons. Newly installed updates never
@@ -845,17 +845,22 @@ public final class MainActivity extends Activity {
         TlouDialogs.show(this,new AlertDialog.Builder(this)
             .setTitle(TlouLanguage.t(this,"PanVK (Mali experimental)"))
             .setMessage(TlouLanguage.t(this,"Requer Android 15 ou superior e Mali CSF. Pode haver falhas gráficas ou travamentos."))
-            .setPositiveButton(TlouLanguage.t(this,"Baixar PanVK"), (d,w)->installOnline(OnlineDrivers.PANVK))
+            .setPositiveButton(TlouLanguage.t(this,"Usar PanVK"), (d,w)->task("Importando driver…",()->{
+                BuiltinDrivers.ensurePanvk(this,true);
+                update(TlouLanguage.t(this,"Driver instalado")+" • "+OnlineDrivers.PANVK.name);
+            }))
             .setNegativeButton(TlouLanguage.t(this,"Cancelar"),null));
     }
     private void selectDriver() {
-        List<String> names=new ArrayList<>(),paths=new ArrayList<>();names.add(TlouLanguage.t(this,"Driver do sistema"));paths.add("");
+        List<String> names=new ArrayList<>(),paths=new ArrayList<>();
+        if(!MaliSupport.eligible()){names.add(TlouLanguage.t(this,"Driver do sistema"));paths.add("");}
         File root=new File(getFilesDir(),"drivers");File[] dirs=root.listFiles();
         if(dirs!=null)for(File d:dirs)try{
             if(d.getName().equals("raw")){
                 File[] raw=d.listFiles((dir,name)->name.endsWith(".so"));if(raw!=null)for(File f:raw){File n=new File(f.getPath()+".name");names.add(n.isFile()?new String(Files.readAllBytes(n.toPath()),java.nio.charset.StandardCharsets.UTF_8):f.getName());paths.add(f.getAbsolutePath());}
             }else if(!d.getName().startsWith(".")){DriverArchive.Installed imported=DriverArchive.read(root,d.getName(),Build.VERSION.SDK_INT);names.add(BuiltinDrivers.displayName(imported));paths.add(imported.library.getAbsolutePath());}
         }catch(Exception ignored){}
+        if(paths.isEmpty()){installPanvk();return;}
         String current=prefs.getString("driver_path","");int checked=Math.max(0,paths.indexOf(current));
         TlouDialogs.show(this,new AlertDialog.Builder(this).setTitle(TlouLanguage.t(this,"Driver Vulkan")).setSingleChoiceItems(names.toArray(new String[0]),checked,(dialog,index)->{
             prefs.edit().putBoolean(BuiltinDrivers.MIGRATED,true).putString("driver_path",paths.get(index)).putString("driver_name",names.get(index)).apply();refresh();dialog.dismiss();

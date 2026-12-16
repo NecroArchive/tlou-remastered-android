@@ -6,11 +6,14 @@ import java.util.Map;
 final class MaliSupport {
     static boolean supported(int api,String hardware,String manufacturer,boolean kgsl,boolean mali,String renderer) {
         String h=hardware==null?"":hardware.toLowerCase(Locale.ROOT),s=manufacturer==null?"":manufacturer.toLowerCase(Locale.ROOT);
-        return api>=35&&mali&&!kgsl&&!h.contains("exynos")&&!h.startsWith("s5e")&&!s.contains("samsung")&&!h.equals("qcom")&&!s.contains("qualcomm")&&!s.equals("qti")&&renderer!=null&&renderer.matches("(?i).*\\b(?:Mali|Immortalis)[- ]G(?:610|615|620|710|715|720|725|730|925)(?:\\b|[^0-9].*)");
+        return api>=35&&mali&&!kgsl&&!h.contains("exynos")&&!h.startsWith("s5e")&&!s.contains("samsung")&&!h.equals("qcom")&&!s.contains("qualcomm")&&!s.equals("qti")&&renderer!=null&&renderer.matches("(?i).*\\b(?:Mali|Immortalis)[- ]G(?:610|615|620|625|710|715|720|725|730|925|1[- ](?:Ultra|Premium|Pro))(?:\\b|[^0-9].*)");
     }
     static boolean eligible() {
         if(Build.VERSION.SDK_INT<35)return false;
-        try{return supported(Build.VERSION.SDK_INT,Build.HARDWARE,Build.SOC_MANUFACTURER,new File("/dev/kgsl-3d0").exists(),new File("/dev/mali0").exists(),BuiltinDrivers.renderer());}catch(Throwable e){return false;}
+        try{return eligible(BuiltinDrivers.renderer());}catch(Throwable e){return false;}
+    }
+    static boolean eligible(String renderer) {
+        return Build.VERSION.SDK_INT>=35 && supported(Build.VERSION.SDK_INT,Build.HARDWARE,Build.SOC_MANUFACTURER,new File("/dev/kgsl-3d0").exists(),new File("/dev/mali0").exists(),renderer);
     }
     static boolean isPanvk(String file,String label) {
         String lib=file.toLowerCase(Locale.ROOT);

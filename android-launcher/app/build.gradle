@@ -1,3 +1,6 @@
+import java.security.MessageDigest
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 plugins {
     id 'com.android.application'
 }
@@ -55,3 +58,33 @@ android.testOptions.unitTests.all {
     systemProperty 'robolectric.dependency.repo.url',
                    'https://maven-central.storage-download.googleapis.com/maven2/'
 }
+
+// Ship the same verified driver in test, debug and release APKs.
+def panAssets = layout.buildDirectory.dir('generated/panvkAssets')
+def panZip = panAssets.map { it.file('drivers/panvk.zip') }
+def panSha = 'e71e23cdd2ddf52f72d7c348b5754df323cd56fbe6e0087b4c5c9b116565be4b'
+def stagePanvk = tasks.register('stagePanvk') {
+    inputs.property('sha256', panSha)
+    outputs.file(panZip)
+    doLast {
+        File archive = panZip.get().asFile
+        archive.parentFile.mkdirs()
+        def valid = { File f ->
+            f.isFile() && MessageDigest.getInstance('SHA-256').digest(f.bytes).encodeHex().toString() == panSha
+        }
+        if (!valid(archive)) {
+            File tmp = new File(archive.parentFile, 'panvk.download')
+            try {
+                providers.exec {
+                    commandLine 'curl', '-fsSL', '--retry', '3', '--max-time', '120',
+                        'https://github.com/MineGraph-bilibili/panvk-Android/releases/download/Mesa.26.3.0-panvk.8/Mesa.26.3.0-panvk.8.zip',
+                        '-o', tmp.absolutePath
+                }.result.get().assertNormalExitValue()
+                if (!valid(tmp)) throw new GradleException('PanVK SHA-256 mismatch')
+                Files.move(tmp.toPath(), archive.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            } finally { tmp.delete() }
+        }
+    }
+}
+android.sourceSets.main.assets.srcDir(panAssets)
+tasks.named('preBuild').configure { dependsOn(stagePanvk) }

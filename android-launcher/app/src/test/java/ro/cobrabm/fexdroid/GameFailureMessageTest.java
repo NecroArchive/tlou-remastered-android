@@ -2,6 +2,11 @@ package ro.cobrabm.fexdroid;
 import org.junit.Test;
 import static org.junit.Assert.*;
 public final class GameFailureMessageTest {
+    @Test public void vulkanStartupFailureIsNotAnAotFault() {
+        for(String log:new String[]{"Required Vulkan extension unavailable: VK_EXT_vertex_attribute_divisor",
+                "TLOU Vulkan missing: nullDescriptor","TLOU Vulkan device creation failed"})
+            assertEquals("TLOU-VK-05",GameFailureMessage.classify("Runtime exit 23",log).code);
+    }
     @Test public void gpuLossIsNotShownAsNativeLog() {
         GameFailureMessage m=GameFailureMessage.classify("Runtime exit 134",
             "GPU [Debug] <Critical> Device lost during submit");

@@ -6,7 +6,7 @@ import java.util.Map;
 final class MaliSupport {
     static boolean supported(int api,String hardware,String manufacturer,boolean kgsl,boolean mali,String renderer) {
         String h=hardware==null?"":hardware.toLowerCase(Locale.ROOT),s=manufacturer==null?"":manufacturer.toLowerCase(Locale.ROOT);
-        return api>=35&&mali&&!kgsl&&!h.contains("exynos")&&!h.startsWith("s5e")&&!s.contains("samsung")&&!h.equals("qcom")&&!s.contains("qualcomm")&&!s.equals("qti")&&renderer!=null&&renderer.matches("(?i).*\\b(?:Mali|Immortalis)[- ]G(?:610|615|620|710|715|720|725|730)(?:\\b|[^0-9].*)");
+        return api>=35&&mali&&!kgsl&&!h.contains("exynos")&&!h.startsWith("s5e")&&!s.contains("samsung")&&!h.equals("qcom")&&!s.contains("qualcomm")&&!s.equals("qti")&&renderer!=null&&renderer.matches("(?i).*\\b(?:Mali|Immortalis)[- ]G(?:610|615|620|710|715|720|725|730|925)(?:\\b|[^0-9].*)");
     }
     static boolean eligible() {
         if(Build.VERSION.SDK_INT<35)return false;

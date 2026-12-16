@@ -1,3 +1,4 @@
+#include "tlou_vertex_divisor.h"
 #include "common/rdtsc.h"
 #include "common/arch.h"
 #ifndef ARCH_X86_64
@@ -5445,6 +5446,12 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* pipeline,
     if (ready) {
         attributes.assign(ready->attributes, ready->attributes + ready->count);
         bindings.assign(ready->bindings, ready->bindings + ready->count);
+        if (!instance.HasZeroDivisor() || !instance.HasVertexDivisor()) {
+            for (auto& binding : bindings) {
+                binding.divisor = ResolveVertexDivisor(binding, binding.divisor,
+                    instance.HasVertexDivisor(), instance.HasZeroDivisor());
+            }
+        }
         guest_buffers.assign(ready->buffers, ready->buffers + ready->count);
     } else {
         pipeline->GetVertexInputs(attributes, bindings, divisors, guest_buffers,
@@ -5594,7 +5601,7 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* pipeline,
             host_offsets.push_back(0);
         }
         host_sizes.push_back(buffer.GetSize());
-        host_strides.push_back(buffer.GetStride());
+        host_strides.push_back(bindings[host_strides.size()].stride);
     }
 
     v.num_buffers = static_cast<u32>(guest_buffers.size());

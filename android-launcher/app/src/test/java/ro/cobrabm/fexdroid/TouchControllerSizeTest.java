@@ -129,6 +129,10 @@ public class TouchControllerSizeTest {
             assertTrue(BuiltinDrivers.supportsPerformance(gpu));
         for(String gpu:new String[]{"Adreno 650","Mali-G720","Immortalis-G720",""})
             assertFalse(BuiltinDrivers.supportsPerformance(gpu));
+        assertTrue(MaliSupport.supported(37,"mt6991","MediaTek",false,true,"Mali-G925-Immortalis MC11"));
+        assertTrue(MaliSupport.supported(35,"mt6991","MediaTek",false,true,"Immortalis-G925"));
+        assertFalse(MaliSupport.supported(37,"mt6991","MediaTek",false,true,"Mali-G9250"));
+        assertFalse(MaliSupport.supported(37,"mt6991","MediaTek",false,false,"Mali-G925"));
         assertTrue(MaliSupport.supported(35,"mt6899","MediaTek",false,true,"Mali-G720 MC7"));
         assertFalse(MaliSupport.supported(35,"exynos","Samsung",false,true,"Mali-G720"));
         assertFalse(MaliSupport.supported(34,"mt6899","MediaTek",false,true,"Mali-G720"));

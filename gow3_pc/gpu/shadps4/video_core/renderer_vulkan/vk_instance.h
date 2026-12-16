@@ -215,6 +215,9 @@ public:
         return dynamic_state_3 && dynamic_state_3_features.extendedDynamicState3ColorWriteMask;
     }
 
+    bool HasVertexDivisor() const { return vertex_divisor; }
+    bool HasZeroDivisor() const { return zero_divisor; }
+
     /// Returns true when VK_EXT_vertex_input_dynamic_state is supported.
     bool IsVertexInputDynamicState() const {
         return vertex_input_dynamic_state;
@@ -597,6 +600,8 @@ private:
     bool dynamic_state_3{};
     bool depth_range_unrestricted{};
     bool vertex_input_dynamic_state{};
+    bool vertex_divisor{};
+    bool zero_divisor{};
     bool list_restart{};
     bool provoking_vertex{};
     bool shader_stencil_export{};

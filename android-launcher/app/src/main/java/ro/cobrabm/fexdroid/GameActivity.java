@@ -586,7 +586,7 @@ public final class GameActivity extends Activity {
                 // Keep the explicitly selected native backend for debugging.
                 // Avoid endless auto-launch crash loops. Compilation remains mandatory.
                 PortSettings.prefs(this).edit().putBoolean("launch_direct",false).apply();
-                RunLog.write(this,"AOT terminou sem sucesso: ARM64 nativo continua selecionado; inicialização direta desativada; aot-misses.log preservado.");
+                RunLog.write(this,"Runtime interrompido. ARM64 nativo preservado e inicialização direta desativada. Consulte runtime.log.");
             }
             if(!closing.get()) {
                 if(result==0)handler.post(this::stopAndExit);

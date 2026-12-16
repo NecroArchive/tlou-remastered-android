@@ -11,6 +11,12 @@ final class GameFailureMessage {
     static GameFailureMessage classify(String reason,String log) {
         String source=((reason==null?"":reason)+"\n"+(log==null?"":log))
             .toLowerCase(Locale.ROOT);
+        if(source.contains("tlou vulkan missing:") || source.contains("required vulkan extension unavailable") ||
+           source.contains("tlou vulkan device creation failed")) {
+            return new GameFailureMessage("TLOU-VK-05","FALHA NO DRIVER GRÁFICO",
+                "O driver não conseguiu iniciar os recursos Vulkan necessários.",
+                "Selecione outro driver Vulkan nos ajustes. Em GPUs Mali compatíveis, teste o PanVK experimental.");
+        }
         if(source.contains("device lost during submit") ||
             source.contains("vk_error_device_lost") ||
             source.contains("vk_error_device_lost")) {

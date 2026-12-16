@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <cstdio>
+#include <algorithm>
+#include "tlou_vertex_divisor.h"
 #include <mutex>
 #include <vector>
 #include <cstdlib>
@@ -323,7 +325,8 @@ Instance::Instance(const Frontend::WindowSystemInfo& window_info, s32 physical_d
                VK_VERSION_MAJOR(TargetVulkanApiVersion), VK_VERSION_MINOR(TargetVulkanApiVersion),
                VK_VERSION_MAJOR(properties.apiVersion), VK_VERSION_MINOR(properties.apiVersion));
 
-    CreateDevice();
+    const bool created = CreateDevice();
+    ASSERT_MSG(created, "TLOU Vulkan device creation failed, see capability report");
     CollectPhysicalMemoryInfo();
     CollectImageFormatInfo();
     CollectToolingInfo();
@@ -398,6 +401,19 @@ bool Instance::CreateDevice() {
         vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceVulkan11Features,
         vk::PhysicalDeviceVulkan12Features, vk::PhysicalDeviceVulkan13Features,
         vk::PhysicalDeviceRobustness2FeaturesEXT,
+        vk::PhysicalDeviceVertexAttributeDivisorFeatures,
+        vk::PhysicalDeviceCustomBorderColorFeaturesEXT,
+        vk::PhysicalDeviceDepthClipControlFeaturesEXT,
+        vk::PhysicalDeviceDepthClipEnableFeaturesEXT,
+        vk::PhysicalDeviceVertexInputDynamicStateFeaturesEXT,
+        vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR,
+        vk::PhysicalDeviceProvokingVertexFeaturesEXT,
+        vk::PhysicalDeviceMaintenance8FeaturesKHR,
+        vk::PhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT,
+        vk::PhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT,
+        vk::PhysicalDeviceImageViewMinLodFeaturesEXT,
+        vk::PhysicalDeviceFaultFeaturesEXT,
+        vk::PhysicalDeviceAddressBindingReportFeaturesEXT,
         vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT,
         vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT,
         vk::PhysicalDeviceShaderAtomicFloat2FeaturesEXT,
@@ -441,41 +457,69 @@ bool Instance::CreateDevice() {
         return false;
     };
 
-    // Required: the Android app owns the output Surface. The game process imports
-    // AHardwareBuffers and exports fences instead of using VkSwapchainKHR.
+    // Report the entire required set on the first boot, even on a partial ICD.
+    bool ready = true;
+    const auto require = [&](bool ok, const char* name) {
+        if (!ok) {
+            std::fprintf(stderr, "TLOU Vulkan missing: %s\n", name);
+            ready = false;
+        }
+    };
+    const auto has = [&](const char* name) {
+        return std::find(available_extensions.begin(), available_extensions.end(), name) !=
+               available_extensions.end();
+    };
 #ifdef __ANDROID__
     for (const char* extension : {VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME,
                                   VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME,
                                   VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME}) {
-        ASSERT_MSG(add_extension(extension),
-                   "Required Android AHardwareBuffer presentation extension unavailable: {}", extension);
+        require(add_extension(extension), extension);
     }
 #else
-    ASSERT_MSG(add_extension(VK_KHR_SWAPCHAIN_EXTENSION_NAME),
-               "Required Vulkan extension unavailable: {}", VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+    require(add_extension(VK_KHR_SWAPCHAIN_EXTENSION_NAME), VK_KHR_SWAPCHAIN_EXTENSION_NAME);
 #endif
-    ASSERT_MSG(add_extension(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME),
-               "Required Vulkan extension unavailable: {}", VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
-    ASSERT_MSG(add_extension(VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME),
-               "Required Vulkan extension unavailable: {}",
-               VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME);
-    ASSERT_MSG(add_extension(VK_EXT_ROBUSTNESS_2_EXTENSION_NAME),
-               "Required Vulkan extension unavailable: {}", VK_EXT_ROBUSTNESS_2_EXTENSION_NAME);
+    require(add_extension(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME), VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
+    const auto& div = feature_chain.get<vk::PhysicalDeviceVertexAttributeDivisorFeatures>();
+    const auto route = ChooseDivisorRoute(div.vertexAttributeInstanceRateDivisor,
+        has(VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME),
+        has(VK_KHR_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME), properties.apiVersion >= VK_API_VERSION_1_4);
+    if (route == DivisorRoute::Ext) add_extension(VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME);
+    if (route == DivisorRoute::Khr) add_extension(VK_KHR_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME);
+    vertex_divisor = route != DivisorRoute::Standard;
+    zero_divisor = vertex_divisor && div.vertexAttributeInstanceRateZeroDivisor;
 
-    const auto robustness2_features = feature_chain.get<vk::PhysicalDeviceRobustness2FeaturesEXT>();
-    ASSERT_MSG(robustness2_features.robustBufferAccess2,
-               "Required Vulkan feature unavailable: robustBufferAccess2");
-    ASSERT_MSG(robustness2_features.robustImageAccess2,
-               "Required Vulkan feature unavailable: robustImageAccess2");
-    ASSERT_MSG(robustness2_features.nullDescriptor,
-               "Required Vulkan feature unavailable: nullDescriptor");
+    const bool arm = properties.vendorID == 0x13b5;
+    const bool has_robust2 = has(VK_EXT_ROBUSTNESS_2_EXTENSION_NAME)
+        ? add_extension(VK_EXT_ROBUSTNESS_2_EXTENSION_NAME) : add_extension("VK_KHR_robustness2");
+    const auto& robust = feature_chain.get<vk::PhysicalDeviceRobustness2FeaturesEXT>();
+    const auto& core13 = feature_chain.get<vk::PhysicalDeviceVulkan13Features>();
+    const bool buffer2 = has_robust2 && robust.robustBufferAccess2;
+    const bool image2 = has_robust2 && robust.robustImageAccess2;
+    // Core bounds checks can cover Arm drivers lacking the stronger checks.
+    // Null descriptors have no such core replacement in the current renderer.
+    require(has_robust2, "VK_EXT_robustness2 or VK_KHR_robustness2");
+    require(buffer2 || (arm && features.robustBufferAccess), "robustBufferAccess2 or Arm core buffer bounds");
+    require(image2 || (arm && core13.robustImageAccess), "robustImageAccess2 or Arm core image bounds");
+    require(robust.nullDescriptor, "nullDescriptor");
+    require(core13.dynamicRendering, "dynamicRendering");
+    require(core13.synchronization2, "synchronization2");
+    require(feature_chain.get<vk::PhysicalDeviceVulkan12Features>().timelineSemaphore, "timelineSemaphore");
+    std::fprintf(stderr, "TLOU Vulkan caps: divisor=%s zero=%d buffer2=%d image2=%d null=%d "
+                 "core_bounds=%d/%d sparse=%d/%d\n",
+                 route == DivisorRoute::Ext ? "EXT" : route == DivisorRoute::Khr ? "KHR" :
+                 route == DivisorRoute::Core ? "core14" : "standard", int(zero_divisor),
+                 int(buffer2), int(image2), int(robust.nullDescriptor), int(features.robustBufferAccess),
+                 int(core13.robustImageAccess), int(features.sparseBinding), int(features.sparseResidencyBuffer));
+    if (!ready) return false;
 
     // Optional
     if (const char* diag=std::getenv("GOW3_GPU_CHECKPOINTS"); diag && (diag[0]=='1' || diag[0]=='2')) {
         gpu_checkpoints=add_extension(VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
         std::printf("GPU checkpoints enabled: %d\n",int(gpu_checkpoints));
-        device_fault=add_extension(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
-        address_binding_report=add_extension(VK_EXT_DEVICE_ADDRESS_BINDING_REPORT_EXTENSION_NAME);
+        device_fault=feature_chain.get<vk::PhysicalDeviceFaultFeaturesEXT>().deviceFault &&
+        add_extension(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
+        address_binding_report=feature_chain.get<vk::PhysicalDeviceAddressBindingReportFeaturesEXT>().reportAddressBinding &&
+        add_extension(VK_EXT_DEVICE_ADDRESS_BINDING_REPORT_EXTENSION_NAME);
         std::printf("GPU device fault reports enabled: %d\n",int(device_fault));
     } else if (diag && diag[0]=='4') {
         // =4: the checkpoints alone, without the fault report that loses the device at the menu.
@@ -485,22 +529,26 @@ bool Instance::CreateDevice() {
         // gow3 24 Oct 2026: =3, the fault report alone. With the checkpoints (1, 2) The Last of
         // Us lost the device at its main menu, every time (a write to GPU address 0 after
         // dispatch 15d34dcb), while its own device loss came minutes into a level.
-        device_fault=add_extension(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
+        device_fault=feature_chain.get<vk::PhysicalDeviceFaultFeaturesEXT>().deviceFault &&
+        add_extension(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
         std::printf("GPU device fault reports enabled: %d (no checkpoints)\n",int(device_fault));
     }
-    maintenance_5 = add_extension(VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
+    maintenance_5 = feature_chain.get<vk::PhysicalDeviceMaintenance5FeaturesKHR>().maintenance5 &&
+        add_extension(VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
     pipeline_binaries = PipelineBinaryCacheRequested() && maintenance_5 &&
-        feature_chain.get<vk::PhysicalDeviceMaintenance5FeaturesKHR>().maintenance5 &&
         feature_chain.get<vk::PhysicalDevicePipelineBinaryFeaturesKHR>().pipelineBinaries &&
         add_extension(VK_KHR_PIPELINE_BINARY_EXTENSION_NAME);
-    maintenance_8 = add_extension(VK_KHR_MAINTENANCE_8_EXTENSION_NAME);
+    maintenance_8 = feature_chain.get<vk::PhysicalDeviceMaintenance8FeaturesKHR>().maintenance8 &&
+        add_extension(VK_KHR_MAINTENANCE_8_EXTENSION_NAME);
     // Diagnostics: GOW3_FEEDBACK_LOOP_LAYOUT=0 samples render targets in the general layout.
     const char* feedback_env = std::getenv("GOW3_FEEDBACK_LOOP_LAYOUT");
     attachment_feedback_loop = !(feedback_env && feedback_env[0] == '0') &&
+        feature_chain.get<vk::PhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT>().attachmentFeedbackLoopLayout &&
         add_extension(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME);
     if (attachment_feedback_loop) {
         attachment_feedback_loop =
-            add_extension(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_EXTENSION_NAME);
+            feature_chain.get<vk::PhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT>().attachmentFeedbackLoopDynamicState &&
+        add_extension(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_EXTENSION_NAME);
         if (!attachment_feedback_loop) {
             // We want both extensions so remove the first if the second isn't available
             enabled_extensions.pop_back();
@@ -514,7 +562,8 @@ bool Instance::CreateDevice() {
         LOG_INFO(Render_Vulkan, "- extendedDynamicState3ColorWriteMask: {}",
                  dynamic_state_3_features.extendedDynamicState3ColorWriteMask);
     }
-    custom_border_color = add_extension(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME);
+    custom_border_color = feature_chain.get<vk::PhysicalDeviceCustomBorderColorFeaturesEXT>().customBorderColors && feature_chain.get<vk::PhysicalDeviceCustomBorderColorFeaturesEXT>().customBorderColorWithoutFormat &&
+        add_extension(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME);
     // gow3 20 Oct 2026 (GitHub #81, a 2 GB card): without this, NVIDIA refuses device-local memory
     // once the card's own memory is used up (ErrorOutOfDeviceMemory at 15,360 MiB on a 16 GB RTX
     // 5080), and the buffer arenas, which only take device-local memory, stopped the game. With
@@ -538,9 +587,12 @@ bool Instance::CreateDevice() {
                         ? "on (when the card is full, the driver moves memory to system RAM)"
                         : wanted ? "not supported by this driver" : "off (GOW3_PAGEABLE_MEMORY=0)");
     }
-    depth_clip_control = add_extension(VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME);
-    depth_clip_enable = add_extension(VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME);
-    vertex_input_dynamic_state = add_extension(VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME);
+    depth_clip_control = feature_chain.get<vk::PhysicalDeviceDepthClipControlFeaturesEXT>().depthClipControl &&
+        add_extension(VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME);
+    depth_clip_enable = feature_chain.get<vk::PhysicalDeviceDepthClipEnableFeaturesEXT>().depthClipEnable &&
+        add_extension(VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME);
+    vertex_input_dynamic_state = feature_chain.get<vk::PhysicalDeviceVertexInputDynamicStateFeaturesEXT>().vertexInputDynamicState &&
+        add_extension(VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME);
     list_restart = add_extension(VK_EXT_PRIMITIVE_TOPOLOGY_LIST_RESTART_EXTENSION_NAME);
     if (list_restart) {
         list_restart_features =
@@ -554,9 +606,11 @@ bool Instance::CreateDevice() {
         add_extension(VK_AMD_SHADER_EXPLICIT_VERTEX_PARAMETER_EXTENSION_NAME);
     if (!amd_shader_explicit_vertex_parameter) {
         fragment_shader_barycentric =
-            add_extension(VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME);
+            feature_chain.get<vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR>().fragmentShaderBarycentric &&
+        add_extension(VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME);
     }
-    provoking_vertex = add_extension(VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME);
+    provoking_vertex = feature_chain.get<vk::PhysicalDeviceProvokingVertexFeaturesEXT>().provokingVertexLast &&
+        add_extension(VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME);
     shader_stencil_export = add_extension(VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME);
     image_load_store_lod = add_extension(VK_AMD_SHADER_IMAGE_LOAD_STORE_LOD_EXTENSION_NAME);
     amd_gcn_shader = add_extension(VK_AMD_GCN_SHADER_EXTENSION_NAME);
@@ -596,7 +650,8 @@ bool Instance::CreateDevice() {
         LOG_INFO(Render_Vulkan, "- sampler2DViewOf3D: {}",
                  image_2d_view_of_3d_features.sampler2DViewOf3D);
     }
-    image_view_min_lod = add_extension(VK_EXT_IMAGE_VIEW_MIN_LOD_EXTENSION_NAME);
+    image_view_min_lod = feature_chain.get<vk::PhysicalDeviceImageViewMinLodFeaturesEXT>().minLod &&
+        add_extension(VK_EXT_IMAGE_VIEW_MIN_LOD_EXTENSION_NAME);
     supports_memory_budget = add_extension(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
     // gow3: FSR 4 v07 INT8 (vk_temporal_upscaler): quad derivatives in compute shaders.
     compute_shader_derivatives = add_extension(VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME);
@@ -800,8 +855,8 @@ bool Instance::CreateDevice() {
             .depthClipEnable = true,
         },
         vk::PhysicalDeviceRobustness2FeaturesEXT{
-            .robustBufferAccess2 = true,
-            .robustImageAccess2 = true,
+            .robustBufferAccess2 = buffer2,
+            .robustImageAccess2 = image2,
             .nullDescriptor = true,
         },
         vk::PhysicalDeviceVertexInputDynamicStateFeaturesEXT{
@@ -819,7 +874,8 @@ bool Instance::CreateDevice() {
             .provokingVertexLast = true,
         },
         vk::PhysicalDeviceVertexAttributeDivisorFeatures{
-            .vertexAttributeInstanceRateDivisor = true,
+            .vertexAttributeInstanceRateDivisor = vertex_divisor,
+            .vertexAttributeInstanceRateZeroDivisor = zero_divisor,
         },
         vk::PhysicalDeviceMaintenance5FeaturesKHR{
             .maintenance5 = true,
@@ -884,6 +940,9 @@ bool Instance::CreateDevice() {
         },
     };
 
+    if (!vertex_divisor) {
+        device_chain.unlink<vk::PhysicalDeviceVertexAttributeDivisorFeatures>();
+    }
     if (!custom_border_color) {
         device_chain.unlink<vk::PhysicalDeviceCustomBorderColorFeaturesEXT>();
     }

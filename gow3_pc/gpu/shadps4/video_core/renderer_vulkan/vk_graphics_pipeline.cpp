@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "tlou_vertex_divisor.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -790,12 +791,14 @@ void GraphicsPipeline::GetVertexInputs(
             .inputRate = step_rate == InstanceIdType::None ? vk::VertexInputRate::eVertex
                                                            : vk::VertexInputRate::eInstance,
         });
-        const u32 divisor = step_rate == InstanceIdType::OverStepRate0
+        const u32 requested = step_rate == InstanceIdType::OverStepRate0
                                 ? step_rate_0
                                 : (step_rate == InstanceIdType::OverStepRate1 ? step_rate_1 : 1);
+        const u32 divisor = ResolveVertexDivisor(bindings.back(), requested,
+            instance.HasVertexDivisor(), instance.HasZeroDivisor());
         if constexpr (std::is_same_v<Binding, vk::VertexInputBindingDescription2EXT>) {
             bindings.back().divisor = divisor;
-        } else if (step_rate != InstanceIdType::None) {
+        } else if (divisor != 1 && step_rate != InstanceIdType::None) {
             divisors.push_back(vk::VertexInputBindingDivisorDescriptionEXT{
                 .binding = attrib.semantic,
                 .divisor = divisor,

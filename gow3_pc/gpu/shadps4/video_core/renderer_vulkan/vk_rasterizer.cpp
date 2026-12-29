@@ -38,6 +38,7 @@
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_depth_stencil_state.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
+#include "tlou_panvk.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "video_core/renderer_vulkan/tlou_physics_readback.h"
@@ -3487,6 +3488,12 @@ static bool ClothTraceEnabled() {
 // that does not would run without a barrier after the solver (a missed hazard).
 static u32 g_cloth_epoch = 0;
 static u64 g_cloth_epoch_shader = 0;
+static bool PanvkStartup(const Instance& device, Scheduler& queue) {
+    if (device.GetDriverID() != vk::DriverId::eMesaPanvk) return false;
+    static const auto policy = TlouPanvk::ForDriver(true);
+    return policy.GuardStartup(queue.CurrentTick());
+}
+
 static bool FullBarriersEnabled() {
     static const bool enabled = [] {
         const char* env = std::getenv("GOW3_FULL_BARRIERS");
@@ -3537,10 +3544,8 @@ const std::vector<u64>& TracedDispatchHashes() {
 } // namespace
 
 void DumpTracedDispatches() {
-    if (TracedDispatchHashes().empty()) {
-        return;
-    }
     std::scoped_lock lock{traced_dispatch_mutex};
+    if (!traced_dispatch_serial) return;
     const u64 last = traced_dispatch_serial;
     std::fprintf(stderr, "Traced dispatches (newest last, %llu recorded):\n",
                  static_cast<unsigned long long>(last));
@@ -3560,7 +3565,8 @@ void DumpTracedDispatches() {
 
 void Rasterizer::NoteTracedDispatch(u64 hash, u32 x, u32 y, u32 z) {
     const auto& hashes = TracedDispatchHashes();
-    if (hashes.empty() || std::ranges::find(hashes, hash) == hashes.end()) {
+    if (!PanvkStartup(instance, scheduler) &&
+        (hashes.empty() || std::ranges::find(hashes, hash) == hashes.end())) {
         return;
     }
     std::scoped_lock lock{traced_dispatch_mutex};
@@ -3571,6 +3577,7 @@ void Rasterizer::NoteTracedDispatch(u64 hash, u32 x, u32 y, u32 z) {
         if (d.count == std::size(d.buffers)) {
             break;
         }
+        if (!bound.buffer) continue;
         d.buffers[d.count++] = {bound.buffer->CpuAddr() + bound.offset, bound.size, bound.is_written};
     }
 }
@@ -3771,7 +3778,7 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
                                    peek.slot, cloth_dispatch, 0);
     }
     PeekBoneBindings();
-    const bool full_barrier = FullBarriersEnabled();
+    const bool full_barrier = FullBarriersEnabled() || PanvkStartup(instance, scheduler);
     // Recording is FIFO even across chunk boundaries. The serial is
     // advanced on the producing thread for every direct buffer access,
     // command and buffer rotation. Never share this cache across draw stages.
@@ -3863,6 +3870,12 @@ void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr a
     }
 
     const vk::Pipeline handle = pipeline->Handle();
+    if (PanvkStartup(instance, scheduler)) {
+        std::fprintf(stderr, "TLOU PanVK R2 indirect tick=%llu shader=%#llx offset=%llu\n",
+                     (unsigned long long)scheduler.CurrentTick(),
+                     (unsigned long long)pipeline->GetStage(Shader::SwStage::Compute).pgm_hash,
+                     (unsigned long long)base);
+    }
     const vk::Buffer args = buffer->Handle();
     const u64 args_offset = base;
     const u64 cloth_dispatch = cloth_peeks.empty() ? 0 : ++g_cloth_dispatches;
@@ -3871,7 +3884,7 @@ void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr a
                                    peek.slot, cloth_dispatch, 0);
     }
     PeekBoneBindings();
-    const bool full_barrier = FullBarriersEnabled();
+    const bool full_barrier = FullBarriersEnabled() || PanvkStartup(instance, scheduler);
     scheduler.Record([=](vk::CommandBuffer cmdbuf) {
         if (full_barrier) {
             RecordFullBarrier(cmdbuf);

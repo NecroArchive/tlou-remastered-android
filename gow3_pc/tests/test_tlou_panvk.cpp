@@ -18,6 +18,10 @@ int main() {
 #endif
             assert(actual.single_queue == (active && test.queue));
             assert(actual.skip_timestamps == (active && test.timestamps));
+            for (unsigned tick = 0; tick <= 64; ++tick) {
+                assert(actual.GuardStartup(tick) == (active && test.queue && test.timestamps &&
+                                                     tick >= 1 && tick <= 12));
+            }
         }
     }
 }

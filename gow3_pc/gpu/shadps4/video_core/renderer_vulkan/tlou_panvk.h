@@ -9,6 +9,12 @@ struct TlouPanvk {
     bool single_queue;
     bool skip_timestamps;
 
+    // Two failing starts lost progress around submissions 4-6. Keep
+    // conservative compute barriers out of steady-state rendering.
+    constexpr bool GuardStartup(unsigned long long tick) const {
+        return single_queue && skip_timestamps && tick > 0 && tick <= 12;
+    }
+
     static constexpr TlouPanvk Select(bool panvk, std::string_view mode) {
         if (!panvk || mode == "baseline") return {false, false};
         if (mode == "queue") return {true, false};

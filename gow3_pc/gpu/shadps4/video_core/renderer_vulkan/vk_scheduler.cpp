@@ -1032,6 +1032,11 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
     ImGui::Core::TextureManager::Submit();
     // gow3 diagnostics: a submit the driver held for more than 8 ms (hitch reports: 70 ms in the
     // NVIDIA driver, kernel calls), with the images registered since the previous slow one.
+    if (signal_value <= 12 && instance.GetDriverID() == vk::DriverId::eMesaPanvk) {
+        std::fprintf(stderr, "TLOU PanVK R2 submit tick=%llu known=%llu waits=%u signals=%u\n",
+                     (unsigned long long)signal_value, (unsigned long long)work_semaphore.KnownGpuTick(),
+                     unsigned(info.num_wait_semas), unsigned(info.num_signal_semas));
+    }
     const auto submit_start = std::chrono::steady_clock::now();
     auto submit_result = instance.GetGraphicsQueue().submit(submit_info, info.fence);
     const auto submit_end=std::chrono::steady_clock::now();

@@ -526,7 +526,8 @@ bool Instance::CreateDevice() {
         // =4: the checkpoints alone, without the fault report that loses the device at the menu.
         gpu_checkpoints=add_extension(VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
         std::printf("GPU checkpoints enabled: %d (no fault report)\n",int(gpu_checkpoints));
-    } else if (diag && diag[0]=='3') {
+    } else if ((diag && diag[0]=='3') ||
+               (!diag && TlouPanvk::ForDriver(GetDriverID() == vk::DriverId::eMesaPanvk).single_queue)) {
         // gow3 24 Oct 2026: =3, the fault report alone. With the checkpoints (1, 2) The Last of
         // Us lost the device at its main menu, every time (a write to GPU address 0 after
         // dispatch 15d34dcb), while its own device loss came minutes into a level.

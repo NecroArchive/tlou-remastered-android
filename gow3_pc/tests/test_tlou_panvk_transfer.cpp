@@ -5,6 +5,29 @@
 #include <vector>
 using namespace Vulkan::Detail;
 int main() {
+    constexpr auto base = 0x1000200000ULL;
+    static_assert(PanvkFillBytes(base,0,32768,64,64,false,1,1)==32768);
+    static_assert(PanvkFillBytes(base,4,8192,4096,64,true,0,0)==32768);
+    static_assert(PanvkFillBytes(base,8,4096,64,64,false,0,0)==32768);
+    static_assert(!PanvkFillBytes(base+1,0,32768,64,64,false,0,0));
+    static_assert(!PanvkFillBytes(base,0,32768,64,64,false,1,2));
+    static_assert(!PanvkFillBytes(base,0,32768,64,64,true,0,0));
+    static_assert(!PanvkFillBytes(base,0,32768,64,32,false,0,0));
+    static_assert(!PanvkFillBytes(base,0,32760,64,64,false,0,0));
+    static_assert(!PanvkFillBytes(base,16,2048,64,64,false,0,0));
+    static_assert(!PanvkFillBytes(base,8,1u<<29,1u<<23,64,false,0,0));
+    static_assert(!PanvkFillBytes((1ULL<<40)-16,0,32768,64,64,false,0,0));
+    for (unsigned groups : {1,64,576,2304}) {
+        for (unsigned word : {0u,0xffffffffu,0x40490fdbu}) {
+            const auto bytes=PanvkFillBytes(base,8,groups*64,groups,64,false,word,word);
+            std::vector<unsigned> ref(2+128*groups,17), dst=ref;
+            for(unsigned lane=0;lane<64*groups;++lane)
+                ref[2*lane+1]=ref[2*lane+2]=word;
+            assert(bytes==groups*512);
+            std::fill_n(dst.begin()+1,bytes/4,word);
+            assert(dst==ref);
+        }
+    }
     static_assert(PanvkCopyLocalSize(64,1,1));
     static_assert(!PanvkCopyLocalSize(64,2,1));
     static_assert(!PanvkCopyLocalSize(64,1,2));

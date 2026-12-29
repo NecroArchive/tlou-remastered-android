@@ -544,9 +544,43 @@ static bool ExecuteScalarCopyHLE(const Shader::Info& info, const AmdGpu::Compute
     return true;
 }
 
+static bool ExecutePanvkFill(const Shader::Info& info, const AmdGpu::ComputeProgram& cs,
+                             Rasterizer& rasterizer) {
+    auto& runtime = rasterizer.GetRuntime();
+    if (runtime.GetInstance().GetDriverID() != vk::DriverId::eMesaPanvk ||
+        cs.start_x || cs.start_y || cs.start_z || cs.dim_y != 1 || cs.dim_z != 1 ||
+        (cs.num_thread_x.partial && cs.num_thread_x.partial != cs.num_thread_x.full) ||
+        cs.num_thread_y.full != 1 ||
+        cs.num_thread_z.full != 1 || !info.images.empty() || !info.fmasks.empty() ||
+        info.buffers.size() != 1 || !info.buffers[0].is_written ||
+        info.buffers[0].IsSpecial()) return false;
+    const auto data = info.UserData();
+    if (data.size() < 6) return false;
+    const auto dst = info.buffers[0].GetSharp(info);
+    if (dst.type || dst.swizzle_enable || dst.add_tid_enable) return false;
+    const VAddr address = dst.base_address;
+    const u32 bytes = Detail::PanvkFillBytes(address, dst.stride, dst.num_records, cs.dim_x,
+        cs.num_thread_x.full, (cs.dispatch_initiator & (1u << 5)) != 0, data[4], data[5]);
+    if (!bytes || !rasterizer.IsMapped(address, bytes)) return false;
+    auto& textures = rasterizer.GetTextureCache();
+    if (textures.IsMeta(address) || textures.FindStencilPlaneDepth(address) ||
+        textures.FindStencilTexture(address)) return false;
+
+    const auto [buffer, offset] = rasterizer.GetBufferCache().ObtainBuffer(address, bytes, true);
+    if (!Detail::FitsTransfer(offset, buffer->SizeBytes(), bytes)) return false;
+    runtime.FillBuffer(buffer, offset, bytes, data[4]);
+    const auto tick = runtime.GetScheduler().CurrentTick();
+    if (tick <= 12)
+        std::fprintf(stderr, "TLOU PanVK R5 fill 03f8640e tick=%llu bytes=%u\n",
+                     (unsigned long long)tick, bytes);
+    return true;
+}
+
 bool ExecuteShaderHLE(const Shader::Info& info, const AmdGpu::Regs& regs,
                       const AmdGpu::ComputeProgram& cs_program, Rasterizer& rasterizer) {
     switch (info.pgm_hash) {
+    case Detail::PanvkFillShader:
+        return ExecutePanvkFill(info, cs_program, rasterizer);
     case COPY_SHADER_HASH:
         return ExecuteCopyShaderHLE(info, cs_program, rasterizer);
     case SCALAR_COPY_SHADER_HASH:

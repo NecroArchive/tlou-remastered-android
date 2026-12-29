@@ -48,6 +48,8 @@ static constexpr u32 PipelineKeyVersion = 5u; // gow3: Info layout (ImageResourc
 static std::string ShaderBinaryName(u64 pgm_hash, size_t perm_idx) {
     // Keep split64 SPIR-V separate from the original 1024-thread module.
     // ShaderMeta checks the SPIR-V digest before accepting a stored pipeline.
+    if (TlouComputeSplit::IsDepthPass(pgm_hash) && TlouComputeSplit::IsPanvkShader(pgm_hash))
+        return fmt::format("{:#018x}_{}_panvk_depth_r5", pgm_hash, perm_idx);
     if (TlouComputeSplit::IsPanvkShader(pgm_hash))
         return fmt::format("{:#018x}_{}_panvk_r4b", pgm_hash, perm_idx);
     const char* split = TlouComputeSplit::Enabled() && TlouComputeSplit::IsTarget(pgm_hash)
@@ -923,7 +925,7 @@ bool LoadShaderMeta(Serialization::Archive& ar, Shader::Info& info,
     if (!spec.Deserialize(ar) || !info.Deserialize(ar)) return false;
 
     if ((TlouComputeSplit::IsImageProgram(info.pgm_hash) ||
-         info.pgm_hash == TlouComputeSplit::Shared32) &&
+         TlouComputeSplit::IsDepthPass(info.pgm_hash)) &&
         perm_hash_ar != TlouComputeSplit::PermutationKey(info.pgm_hash,
             HashCombine(info.pgm_hash, u64(perm_idx)))) return false;
     // Cache warm-up enumerates all stored compute pipelines, including the

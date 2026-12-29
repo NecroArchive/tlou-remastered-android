@@ -61,6 +61,15 @@ int main() {
     std::puts("TLOU 1024->64 index equivalence: PASS");
     assert(!Use(Image2D,{32,32,1},0,false));
     const auto old = PermutationKey(Image2D, 13);
+    for (auto hash : std::array<std::uint64_t,3>{QuarterDepth,Shared32,0xe772672aULL}) {
+        assert(IsDepthPass(hash) && !IsPanvkShader(hash));
+        auto native=PermutationKey(hash,13);
+        panvk.store(true);
+        assert(IsPanvkShader(hash) && PermutationKey(hash,13)!=native);
+        assert(PermutationKey(hash,13)!=(13^PanvkKey));
+        panvk.store(false);
+        assert(PermutationKey(hash,13)==native);
+    }
     panvk.store(true);
     assert(PermutationKey(Image2D,13)!=old && PermutationKey(Shared32,42)!=42);
     assert(Use(Image2D,{32,32,1},0,false));

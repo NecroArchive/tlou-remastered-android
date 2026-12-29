@@ -21,9 +21,18 @@ final class MaliSupport {
         return lib.contains("pan") || name.contains("panvk") || name.contains("panfrost");
     }
     static void configure(Map<String,String> env) {
+        configure(env, false);
+    }
+    static void configure(Map<String,String> env, boolean bachata) {
         env.put("TLOU_NO_BACKGROUND_WARMUP","1");
         env.put("TLOU_VMA_BLOCK_MIB","128");
         env.put("GOW3_RESIDENCY_CHUNKS","0");
+        env.put("PANVK_KBASE_GPU_SEMAPHORE_WAITS","0");
+        if (bachata) {
+            // The 3.2 ICD does not implement MineGraph's SAFE_SUBMIT option.
+            env.put("PANVK_KBASE_THREADED_SUBMIT","0");
+            return;
+        }
         // MineGraph panvk.8: require job completion before resource reuse.
         env.put("PANVK_KBASE_SAFE_SUBMIT","1");
         env.put("PANVK_TLS_SPARSE","0");

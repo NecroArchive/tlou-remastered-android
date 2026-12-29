@@ -39,6 +39,7 @@
 #include "video_core/renderer_vulkan/vk_depth_stencil_state.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "tlou_panvk.h"
+#include "tlou_large_scalar_copy.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "video_core/renderer_vulkan/tlou_physics_readback.h"
@@ -3646,7 +3647,12 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     // A transfer handled by HLE returns before the normal compute barriers.
     // Keep the same startup ordering for the scalar-copy replacement, including
     // a sequence of copies followed by a readback instead of another dispatch.
-    const bool guard_copy = cs.pgm_hash == 0x82c46b8bull && PanvkStartup(instance, scheduler);
+    const bool guard_copy = (cs.pgm_hash == 0x82c46b8bull ||
+                             cs.pgm_hash == Detail::PanvkFillShader) && PanvkStartup(instance, scheduler);
+    // In R4b three copies, one clear and quarter-depth shared a single submission.
+    // Isolate only the first four startup transfers and keep later copies batched.
+    const bool isolate_transfer = guard_copy && scheduler.CurrentTick() <= 7 &&
+                                  !DrawPipe::OnStageB();
     const auto copy_barrier = [&] {
         scheduler.EndRendering();
         scheduler.Record([](vk::CommandBuffer cmd) { RecordFullBarrier(cmd); });
@@ -3654,6 +3660,10 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     if (guard_copy) copy_barrier();
     if (ExecuteShaderHLE(cs, Regs(), cs_program, *this)) {
         if (guard_copy) copy_barrier();
+        if (isolate_transfer) {
+            scheduler.Flush();
+            bound_compute_pipeline = nullptr;
+        }
         return;
     }
     // gow3 31 Oct 2026 (GOW3_NO_MOTION_BLUR=1, The Last of Us): the two motion blur shaders run on
@@ -3834,12 +3844,13 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     // consumers and the LDS reduction into distinct submissions. Wait only in the bounded startup policy.
     // Do not force a draw-pipe drain from a recording worker.
     if (PanvkStartup(instance, scheduler) && !DrawPipe::OnStageB() &&
-        (cs.pgm_hash == 0x4a705408ull || cs.pgm_hash == 0x42cb16a5ull ||
+        (isolate_transfer || cs.pgm_hash == 0x4a705408ull || cs.pgm_hash == 0x42cb16a5ull ||
          cs.pgm_hash == 0x71859bbbull || cs.pgm_hash == 0xe772672aull ||
          cs.pgm_hash == 0x15d34dcbull)) {
         const auto tick = scheduler.CurrentTick();
-        std::fprintf(stderr,"TLOU PanVK R4 end batch tick=%llu shader=%llx groups=%ux%ux%u\n",
-                     (unsigned long long)tick, (unsigned long long)cs.pgm_hash, dispatch_x, dim_y, dim_z);
+        std::fprintf(stderr,"TLOU PanVK R5 end batch tick=%llu shader=%llx groups=%ux%ux%u local=%ux%ux%u images=%zu\n",
+                     (unsigned long long)tick, (unsigned long long)cs.pgm_hash, dispatch_x, dim_y, dim_z,
+                     local[0], local[1], local[2], cs.images.size());
         scheduler.Flush();
         bound_compute_pipeline = nullptr;
     } else {
@@ -6986,6 +6997,12 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
             prepared ? prepared->image_sharps[image_index] : image_desc.GetSharp(stage);
         TestGarbageTSharp(fetched_tsharp);
         const auto tsharp = fetched_tsharp;
+        if (TlouComputeSplit::IsDepthPass(stage.pgm_hash) && PanvkStartup(instance, scheduler)) {
+            std::fprintf(stderr, "TLOU PanVK R5 depth %08llx tick=%llu image=%u size=%ux%u mip=%u-%u\n",
+                         (unsigned long long)stage.pgm_hash, (unsigned long long)scheduler.CurrentTick(),
+                         image_index, u32(tsharp.width) + 1, u32(tsharp.height) + 1,
+                         u32(tsharp.base_level), u32(tsharp.last_level));
+        }
         if (TracedShader(stage.pgm_hash)) {
             static std::atomic<int> traced{0};
             if (traced.fetch_add(1) < 80) {

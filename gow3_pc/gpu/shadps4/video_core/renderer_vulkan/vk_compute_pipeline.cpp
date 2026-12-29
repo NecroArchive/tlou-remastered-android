@@ -299,6 +299,13 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
     };
 
     SelectDescriptorLayout(binding, std::span<const vk::DescriptorSetLayoutBinding>{bindings.data(),bindings.size()});
+    if (instance.GetDriverID() == vk::DriverId::eMesaPanvk &&
+        TlouComputeSplit::IsDepthPass(info_.pgm_hash)) {
+        // Give each dispatch an ordinary descriptor set. A transfer or a
+        // previous compute layout must not supply any of the sampler state.
+        uses_push_descriptors = false;
+        descriptor_contract.assign(bindings.begin(), bindings.end());
+    }
     const auto flags = uses_push_descriptors
                            ? vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR
                            : vk::DescriptorSetLayoutCreateFlagBits{};

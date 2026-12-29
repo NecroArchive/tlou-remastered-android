@@ -88,10 +88,11 @@ final class BuiltinDrivers {
         return expected.getAbsolutePath().equals(p.getString("driver_path",""));
     }
 
+    static final String BACHATA_SHA="68d4eccc1442cb0bef08228c90127388e68bf6087898abc492c717b9a06ca61f";
     static final String BACHATA_NAME="PanVK 3.2 (Bachata)";
     static synchronized void selectBachata(Context context) throws Exception {
         if (!MaliSupport.eligible()) throw new java.io.IOException("Unsupported Mali device");
-        final String sha="68d4eccc1442cb0bef08228c90127388e68bf6087898abc492c717b9a06ca61f";
+        final String sha=BACHATA_SHA;
         File root=new File(context.getFilesDir(),"drivers");
         DriverArchive.Installed driver;
         try {

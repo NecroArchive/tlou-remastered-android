@@ -22,8 +22,12 @@ constexpr std::uint64_t NativeFallbackHash(std::uint64_t hash) {
 constexpr bool IsImageProgram(std::uint64_t hash) {
     return hash == Image2D || hash == NativeFallbackHash(Image2D);
 }
+inline constexpr std::uint64_t QuarterDepth = 0x42cb16a5ULL;
+constexpr bool IsDepthPass(std::uint64_t hash) {
+    return hash == QuarterDepth || hash == Shared32 || hash == 0xe772672aULL;
+}
 inline bool IsPanvkShader(std::uint64_t hash) {
-    return (IsImageProgram(hash) || hash == Shared32) && panvk.load(std::memory_order_relaxed);
+    return (IsImageProgram(hash) || IsDepthPass(hash)) && panvk.load(std::memory_order_relaxed);
 }
 inline constexpr std::uint64_t PanvkKey = 0x6b4cc27c92868a21ULL;
 inline constexpr std::uint64_t HashA = 0x22e6e19eULL;
@@ -60,7 +64,8 @@ inline bool Enabled() {
 }
 inline std::uint64_t PermutationKey(std::uint64_t shader_hash,
                                     std::uint64_t original_key) {
-    if (IsPanvkShader(shader_hash)) return original_key ^ PanvkKey;
+    if (IsPanvkShader(shader_hash))
+        return original_key ^ (IsDepthPass(shader_hash) ? 0x7cad30f09ce08a32ULL : PanvkKey);
     return VariantPermutationKey(shader_hash, original_key, Enabled());
 }
 constexpr bool EligibleGeometry(std::uint64_t hash, std::array<std::uint32_t, 3> local,

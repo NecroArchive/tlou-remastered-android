@@ -21,6 +21,24 @@ namespace Vulkan::Detail {
     return src <= dst ? dst - src >= bytes : src - dst >= bytes;
 }
 
+inline constexpr std::uint64_t PanvkFillShader = 0x03f8640eULL;
+
+// The TLOU clear writes one pair of dwords per lane. A Vulkan fill repeats
+// one dword, so a partial, strided or non-uniform clear stays on the shader.
+constexpr std::uint32_t PanvkFillBytes(std::uint64_t addr, std::uint32_t stride,
+                                       std::uint32_t records, std::uint32_t x,
+                                       std::uint32_t local_x, bool thread_count,
+                                       std::uint32_t lo, std::uint32_t hi) {
+    if (!addr || (addr & 3) || lo != hi || !x || local_x != 64 ||
+        (stride && stride != 4 && stride != 8)) return 0;
+    const auto size = std::uint64_t{stride ? stride : 1u} * records;
+    const auto lanes = std::uint64_t{x} * (thread_count ? 1u : local_x);
+    if (!size || size > UINT32_MAX || size != lanes * 8 ||
+        size > (std::uint64_t{1} << 40) || addr > (std::uint64_t{1} << 40) - size)
+        return 0;
+    return static_cast<std::uint32_t>(size);
+}
+
 constexpr bool PanvkCopyLocalSize(std::uint32_t x, std::uint32_t y, std::uint32_t z) {
     return x == 64 && y == 1 && z == 1;
 }

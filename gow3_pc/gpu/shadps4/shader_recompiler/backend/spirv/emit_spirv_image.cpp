@@ -1,7 +1,9 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <array>
 #include <boost/container/static_vector.hpp>
+#include "shader_recompiler/backend/spirv/tlou_split_compute.h"
 #include "shader_recompiler/backend/spirv/emit_spirv_instructions.h"
 #include "shader_recompiler/backend/spirv/spirv_emit_context.h"
 #include "shader_recompiler/ir/microinstruction.h"
@@ -144,16 +146,76 @@ Id EmitImageSampleDrefExplicitLod(EmitContext& ctx, IR::Inst* inst, u32 handle, 
                                     ctx.f32_zero_value, ctx.f32_zero_value);
 }
 
+// 01.11 quarter-depth uses four 2x2 gathers. Preserve the original four
+// components of each gather and the shader's reduction over all 16 values.
+// Only fetch integer texels when the complete footprint is inside mip 0.
+// At an edge, use the original sampler at texel centres for its address mode.
+static Id PanvkDepthGather(EmitContext& ctx, Id image, Id sampler, Id sampled_type,
+                           Id coords, Id offset, u32 component) {
+    const Id size = ctx.OpImageQuerySizeLod(ctx.U32[2], image, ctx.u32_zero_value);
+    const Id extent = ctx.OpConvertUToF(ctx.F32[2],
+        ctx.OpUMax(ctx.U32[2], size, ctx.ConstU32(1u, 1u)));
+    const Id half = ctx.ConstF32(0.5f, 0.5f);
+    const Id grid = ctx.OpFSub(ctx.F32[2], ctx.OpFMul(ctx.F32[2], coords, extent), half);
+    Id base = ctx.OpConvertFToS(ctx.S32[2], ctx.OpFloor(ctx.F32[2], grid));
+    if (Sirit::ValidId(offset)) {
+        base = ctx.OpIAdd(ctx.S32[2], base, ctx.OpBitcast(ctx.S32[2], offset));
+    }
+    const Id corner = ctx.OpBitcast(ctx.U32[2], base);
+    const Id end = ctx.OpIAdd(ctx.U32[2], corner, ctx.ConstU32(1u, 1u));
+    const auto fits = [&](Id pt) {
+        return ctx.OpAll(ctx.U1[1], ctx.OpULessThan(ctx.U1[2], pt, size));
+    };
+    const Id inside = ctx.OpLogicalAnd(ctx.U1[1], fits(corner), fits(end));
+    const std::array<Id, 4> points{
+        ctx.OpIAdd(ctx.S32[2], base, ctx.ConstS32(0, 1)),
+        ctx.OpIAdd(ctx.S32[2], base, ctx.ConstS32(1, 1)),
+        ctx.OpIAdd(ctx.S32[2], base, ctx.ConstS32(1, 0)), base};
+    const Id fast = ctx.OpLabel(), border = ctx.OpLabel(), merge = ctx.OpLabel();
+    ctx.OpSelectionMerge(merge, spv::SelectionControlMask::MaskNone);
+    ctx.OpBranchConditional(inside, fast, border);
+    ctx.AddLabel(fast);
+    std::array<Id, 4> parts{};
+    for (u32 i = 0; i < 4; ++i) {
+        const Id texel = ctx.OpImageFetch(ctx.F32[4], image, points[i],
+                                          spv::ImageOperandsMask::Lod, ctx.u32_zero_value);
+        parts[i] = ctx.OpCompositeExtract(ctx.F32[1], texel, component);
+    }
+    const Id fetched = ctx.OpCompositeConstruct(ctx.F32[4], parts[0], parts[1], parts[2], parts[3]);
+    ctx.OpBranch(merge);
+    ctx.AddLabel(border);
+    const Id sampled = ctx.OpSampledImage(sampled_type, image, sampler);
+    for (u32 i = 0; i < 4; ++i) {
+        const Id xy = ctx.OpConvertSToF(ctx.F32[2], points[i]);
+        const Id uv = ctx.OpFDiv(ctx.F32[2], ctx.OpFAdd(ctx.F32[2], xy, half), extent);
+        const Id texel = ctx.OpImageSampleExplicitLod(ctx.F32[4], sampled, uv,
+            spv::ImageOperandsMask::Lod, ctx.f32_zero_value);
+        parts[i] = ctx.OpCompositeExtract(ctx.F32[1], texel, component);
+    }
+    const Id edge = ctx.OpCompositeConstruct(ctx.F32[4], parts[0], parts[1], parts[2], parts[3]);
+    ctx.OpBranch(merge);
+    ctx.AddLabel(merge);
+    return ctx.OpPhi(ctx.F32[4], fetched, fast, edge, border);
+}
+
 Id EmitImageGather(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords,
                    const IR::Value& offset) {
     const auto& texture = ctx.images[handle & 0xFFFF];
     const Id image = ctx.OpLoad(texture.image_type, texture.id);
     const Id result_type = texture.data_types->Get(4);
     const Id sampler = ctx.OpLoad(ctx.sampler_type, ctx.samplers[handle >> 16]);
-    const Id sampled_image = ctx.OpSampledImage(texture.sampled_type, image, sampler);
     const u32 comp = inst->Flags<IR::TextureInstInfo>().gather_comp.Value();
     ImageOperands operands;
     operands.AddOffset(ctx, offset, true);
+    if (ctx.info.pgm_hash == TlouComputeSplit::QuarterDepth &&
+        TlouComputeSplit::IsPanvkShader(ctx.info.pgm_hash) &&
+        texture.view_type == AmdGpu::ImageType::Color2D && !texture.is_integer &&
+        !texture.is_storage && comp < 4 &&
+        (offset.IsEmpty() || !offset.IsImmediate())) {
+        return PanvkDepthGather(ctx, image, sampler, texture.sampled_type, coords,
+                                operands.operands.empty() ? Id{} : operands.operands.front(), comp);
+    }
+    const Id sampled_image = ctx.OpSampledImage(texture.sampled_type, image, sampler);
     const Id texels = ctx.OpImageGather(result_type, sampled_image, coords, ctx.ConstU32(comp),
                                         operands.mask, operands.operands);
     return texture.is_integer ? ctx.OpBitcast(ctx.F32[4], texels) : texels;
@@ -304,6 +366,23 @@ void EmitImageWrite(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id 
     }
     const Id image = ctx.OpLoad(texture.image_type, image_ptr);
     const Id texel = texture.is_integer ? ctx.OpBitcast(color_type, color) : color;
+    if (TlouComputeSplit::IsDepthPass(ctx.info.pgm_hash) &&
+        TlouComputeSplit::IsPanvkShader(ctx.info.pgm_hash) &&
+        texture.view_type == AmdGpu::ImageType::Color2D && texture.is_storage &&
+        !Sirit::ValidId(lod) && !Sirit::ValidId(ms)) {
+        // Rounded-up workgroups can extend beyond the actual view. Suppress
+        // only the store, so even inactive edge lanes reach all LDS barriers.
+        const Id size = ctx.OpImageQuerySize(ctx.U32[2], image);
+        const Id valid = ctx.OpAll(ctx.U1[1], ctx.OpULessThan(ctx.U1[2], coords, size));
+        const Id store = ctx.OpLabel(), merge = ctx.OpLabel();
+        ctx.OpSelectionMerge(merge, spv::SelectionControlMask::MaskNone);
+        ctx.OpBranchConditional(valid, store, merge);
+        ctx.AddLabel(store);
+        ctx.OpImageWrite(image, coords, texel, operands.mask, operands.operands);
+        ctx.OpBranch(merge);
+        ctx.AddLabel(merge);
+        return;
+    }
     ctx.OpImageWrite(image, coords, texel, operands.mask, operands.operands);
 }
 

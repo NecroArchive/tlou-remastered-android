@@ -19,6 +19,7 @@ std::atomic<VkDevice> retained_device{VK_NULL_HANDLE};
 struct RetainedShader { std::vector<u32> words; u64 used; };
 std::mutex source_mutex;
 std::unordered_map<VkShaderModule,RetainedShader> shader_sources;
+bool selective_sources=false;
 size_t source_bytes=0;
 u64 source_epoch=0;
 constexpr size_t SourceBudget=32*1024*1024;
@@ -29,6 +30,7 @@ void RetainShaderSource(vk::Device device,vk::ShaderModule module,std::span<cons
     if(auto it=shader_sources.find(id);it!=shader_sources.end()){
         source_bytes-=it->second.words.size()*4;shader_sources.erase(it);
     }
+    if(selective_sources && code.size()!=1505 && code.size()!=8072)return;
     if(code.size_bytes()>4*1024*1024)return;
     while(source_bytes+code.size_bytes()>SourceBudget&&!shader_sources.empty()){
         auto old=std::min_element(shader_sources.begin(),shader_sources.end(),
@@ -114,8 +116,9 @@ std::vector<u32> WithInvariantPosition(std::span<const u32> code) {
 
 } // Anonymous namespace
 
-void EnableShaderSourceRetention(vk::Device device) {
+void EnableShaderSourceRetention(vk::Device device, bool selective) {
     std::scoped_lock lock{source_mutex};
+    selective_sources=selective;
     if(retained_device.load()!=static_cast<VkDevice>(device)){
         shader_sources.clear();source_bytes=0;source_epoch=0;
         retained_device.store(static_cast<VkDevice>(device),std::memory_order_release);

@@ -21,6 +21,21 @@ namespace Vulkan::Detail {
     return src <= dst ? dst - src >= bytes : src - dst >= bytes;
 }
 
+// The PanVK path also serves small full groups. Never turn a truncated
+// load (which may require zero fill) into a full-range transfer.
+constexpr bool PanvkLinearCopy(std::uint64_t groups, std::uint64_t count,
+                                std::uint64_t readable, std::uint64_t src,
+                                std::uint64_t dst, std::uint64_t bytes) {
+    if (!groups || groups > UINT32_MAX / 256u || count != groups * 64 ||
+        readable != count || bytes != count * 4 || !src || !dst ||
+        ((src | dst) & 3) || src > UINT64_MAX - bytes || dst > UINT64_MAX - bytes)
+        return false;
+    return src < dst ? dst - src >= bytes : src - dst >= bytes;
+}
+constexpr bool FitsTransfer(std::uint64_t offset, std::uint64_t size, std::uint64_t bytes) {
+    return !(offset & 3) && offset <= size && bytes <= size - offset;
+}
+
 // Vulkan disallows overlapping source/destination regions of one VkBuffer.
 // Test by subtraction, not addition, to avoid overflow at large offsets.
 [[nodiscard]] constexpr bool NonOverlappingVulkanCopy(

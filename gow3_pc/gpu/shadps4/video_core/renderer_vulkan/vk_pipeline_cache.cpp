@@ -366,6 +366,8 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
     sel.regs = &liverpool->regs;
     if(instance.GetDriverID()==vk::DriverId::eQualcommProprietary)
         EnableShaderSourceRetention(instance.GetDevice());
+    else if(instance.GetDriverID()==vk::DriverId::eMesaPanvk)
+        EnableShaderSourceRetention(instance.GetDevice(), true);
     const auto& vk12_props = instance.GetVk12Properties();
     profile = Shader::Profile{
         .max_viewport_width = instance.GetMaxViewportWidth(),

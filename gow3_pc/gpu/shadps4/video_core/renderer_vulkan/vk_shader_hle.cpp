@@ -385,7 +385,10 @@ static bool ExecuteScalarCopyHLE(const Shader::Info& info, const AmdGpu::Compute
         return cpu64 && cpu64[0] == '1' ? 0 : 64;
     }();
     const auto ud = info.UserData();
-    if (keep_gpu == -1 || keep_gpu == int(per_group)) {
+    const bool panvk_copy = info.pgm_hash == TLOU_SCALAR_COPY64_SHADER_HASH &&
+        rasterizer.GetRuntime().GetInstance().GetDriverID() == vk::DriverId::eMesaPanvk &&
+        keep_gpu == 64;
+    if (!panvk_copy && (keep_gpu == -1 || keep_gpu == int(per_group))) {
         return false;
     }
     if (info.buffers.size() < 2 || ud.size() <= 6) {
@@ -458,9 +461,11 @@ static bool ExecuteScalarCopyHLE(const Shader::Info& info, const AmdGpu::Compute
     // of running the scalar-copy compute shader. The destination is GPU-written
     // IN COMMAND ORDER; a CPU memcpy here reads guest sources too early.
     // Port of TLOU PC v0.1.7's water/pallet transfer-path fix.
-    if (size > 64_KB) {
-        if (Detail::EligibleLargeScalarCopy(info.pgm_hash, TLOU_SCALAR_COPY64_SHADER_HASH,
-                                            count, readable, src_addr, dst_addr, size) &&
+    if (panvk_copy || size > 64_KB) {
+        if ((panvk_copy ? Detail::PanvkLinearCopy(cs_program.dim_x, count, readable,
+                                                  src_addr, dst_addr, size)
+                        : Detail::EligibleLargeScalarCopy(info.pgm_hash, TLOU_SCALAR_COPY64_SHADER_HASH,
+                                            count, readable, src_addr, dst_addr, size)) &&
             rasterizer.IsMapped(src_addr, size) && rasterizer.IsMapped(dst_addr, size)) {
             auto& textures = rasterizer.GetTextureCache();
             const bool stencil_copy = textures.FindStencilPlaneDepth(src_addr) &&
@@ -471,11 +476,16 @@ static bool ExecuteScalarCopyHLE(const Shader::Info& info, const AmdGpu::Compute
                     buffer_cache.ObtainBuffer(src_addr, static_cast<u32>(size), false);
                 const auto [dst_buffer, dst_offset] =
                     buffer_cache.ObtainBuffer(dst_addr, static_cast<u32>(size), true);
-                if (Detail::NonOverlappingVulkanCopy(
+                if (Detail::FitsTransfer(src_offset, src_buffer->SizeBytes(), size) &&
+                    Detail::FitsTransfer(dst_offset, dst_buffer->SizeBytes(), size) &&
+                    Detail::NonOverlappingVulkanCopy(
                         src_buffer->Handle() == dst_buffer->Handle(),
                         src_offset, dst_offset, size)) {
                     const std::array copies{vk::BufferCopy{src_offset, dst_offset, size}};
                     rasterizer.GetRuntime().CopyBuffer(src_buffer, dst_buffer, copies);
+                    if (panvk_copy && rasterizer.GetRuntime().GetScheduler().CurrentTick() <= 12)
+                        std::fprintf(stderr, "TLOU PanVK R3 transfer 82c46b8b bytes=%llu\n",
+                                     (unsigned long long)size);
                     return true;
                 }
             }

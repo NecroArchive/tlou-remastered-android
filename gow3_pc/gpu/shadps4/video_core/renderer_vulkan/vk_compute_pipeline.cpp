@@ -332,8 +332,39 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
         .stage = shader_ci,
         .layout = *pipeline_layout,
     };
-    auto [pipeline_result, pipe] =
-        instance.GetDevice().createComputePipelineUnique(pipeline_cache, compute_pipeline_ci);
+    // PanVK may accept a pipeline and lose the device only at dispatch.
+    // Both variants verify the entire module fingerprint before rewriting.
+    auto create = [&] {
+        if (instance.GetDriverID() == vk::DriverId::eMesaPanvk &&
+            (info_.pgm_hash == 0x4a705408ull || info_.pgm_hash == 0x71859bbbull)) {
+            std::vector<u32> source, lowered;
+            if (!fresh_spirv.empty()) source.assign(fresh_spirv.begin(), fresh_spirv.end());
+            else CopyShaderModuleSource(device, module, source);
+            const bool match = info_.pgm_hash == 0x4a705408ull
+                ? QualcommTLOUU32::Lower(source, lowered, true)
+                : QualcommTLOULds32::Lower(source, lowered);
+            if (match) {
+                const vk::ShaderModuleCreateInfo mi{
+                    .codeSize=lowered.size()*sizeof(u32), .pCode=lowered.data()};
+                auto [mr,sm]=device.createShaderModuleUnique(mi);
+                if (mr == vk::Result::eSuccess) {
+                    auto ci=compute_pipeline_ci;
+                    ci.stage.module=*sm;
+                    auto result=device.createComputePipelineUnique(pipeline_cache,ci);
+                    if (result.result == vk::Result::eSuccess) {
+                        std::fprintf(stderr,"TLOU PanVK R3 exact variant %llx\n",
+                                     (unsigned long long)info_.pgm_hash);
+                        return result;
+                    }
+                    if (result.result == vk::Result::eErrorDeviceLost) return result;
+                }
+            }
+            std::fprintf(stderr,"TLOU PanVK R3 original %llx words=%zu match=%d\n",
+                         (unsigned long long)info_.pgm_hash, source.size(), int(match));
+        }
+        return instance.GetDevice().createComputePipelineUnique(pipeline_cache, compute_pipeline_ci);
+    };
+    auto [pipeline_result, pipe] = create();
 
     // Qualcomm's proprietary compiler sometimes returns VK_ERROR_UNKNOWN
     // for valid compute shaders (TLOU 01.11 Adreno 840, log 31). This is NOT

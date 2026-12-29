@@ -1054,6 +1054,16 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
     ASSERT_MSG(submit_result != vk::Result::eErrorDeviceLost, "Device lost during submit");
 
 #ifdef __ANDROID__
+    // Bound startup run-ahead only for independent draw submissions. Do
+    // not block awaited producers or publish progress on a timeout.
+    if (count_lock_waits && signal_value <= 6 && !info.num_wait_semas &&
+        instance.GetDriverID() == vk::DriverId::eMesaPanvk &&
+        submit_result == vk::Result::eSuccess) {
+        const bool done = work_semaphore.WaitFor(signal_value, 50000000ull);
+        std::fprintf(stderr,"TLOU PanVK R3 draw tick=%llu completed=%d\n",
+                     (unsigned long long)signal_value, int(done));
+        if (!done) work_semaphore.Refresh();
+    }
     // A newly submitted tick is normally not yet complete (0 completed at
     // return in logs 27/28). ResourcePool queries on actual reuse pressure;
     // pending operations poll below. Keep timestamp collection refreshed.

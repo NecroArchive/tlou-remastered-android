@@ -17,9 +17,9 @@ namespace Vulkan {
  * @param device The vulkan device handle
  */
 vk::ShaderModule CompileSPV(std::span<const u32> code, vk::Device device);
-// Proprietary Qualcomm only: actual input of live VkShaderModules, bounded
+// Qualcomm and selected PanVK modules: actual input of live VkShaderModules, bounded
 // by bytes, so recovery is not dependent on asynchronous disk cache writes.
-void EnableShaderSourceRetention(vk::Device device);
+void EnableShaderSourceRetention(vk::Device device, bool selective = false);
 bool CopyShaderModuleSource(vk::Device device,vk::ShaderModule module,std::vector<u32>& out);
 
 } // namespace Vulkan

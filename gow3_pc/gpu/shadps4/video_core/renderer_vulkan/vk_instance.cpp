@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "tlou_panvk.h"
 #include <cstdio>
 #include <algorithm>
 #include "tlou_vertex_divisor.h"
@@ -714,7 +715,14 @@ bool Instance::CreateDevice() {
     // path used by Turnip when it exposes one graphics queue.
     bool single_graphics_queue = false;
 #ifdef __ANDROID__
-    single_graphics_queue = GetDriverID() == vk::DriverId::eQualcommProprietary;
+    // Use the existing no-side-queue readback path on Android PanVK.
+    const auto policy = TlouPanvk::ForDriver(GetDriverID() == vk::DriverId::eMesaPanvk);
+    single_graphics_queue = GetDriverID() == vk::DriverId::eQualcommProprietary ||
+                            policy.single_queue;
+    if (GetDriverID() == vk::DriverId::eMesaPanvk) {
+        std::printf("TLOU PanVK: single_queue=%d skip_timestamps=%d\n",
+                    int(policy.single_queue), int(policy.skip_timestamps));
+    }
 #endif
     const u32 queue_count = single_graphics_queue ? 1u :
         std::min<u32>(present_queue_wanted ? 3u : 2u,
@@ -1041,7 +1049,7 @@ bool Instance::CreateDevice() {
 #endif
     std::printf("GPU: presents on %s\n",
                 queue_count > 2 ? "their own queue (GOW3_PRESENT_QUEUE=0: the graphics queue)"
-                : single_graphics_queue ? "the graphics queue (Android Qualcomm single-queue policy)"
+                : single_graphics_queue ? "the graphics queue (Android single-queue policy)"
                 : present_queue_wanted ? "the graphics queue (the family has no third queue)"
                                        : "the graphics queue (GOW3_PRESENT_QUEUE=0)");
     // A graphics queue without SPARSE_BINDING is NOT a legal fallback for

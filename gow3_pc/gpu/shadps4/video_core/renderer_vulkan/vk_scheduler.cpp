@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2025 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "tlou_panvk.h"
 #include "common/arch.h"
 #include "gow3_profiler.h"
 #include <thread>
@@ -812,6 +813,9 @@ void Scheduler::InitDriverProbe() {
     const char* env=std::getenv("TLOU_DRIVER_WAIT_PROFILE");
     driver_probe_enabled=count_lock_waits && env && env[0]=='1';
     if(!driver_probe_enabled)return;
+    // Keep CPU submission metrics. Without a pool BeginDriverProbe skips writes.
+    if (TlouPanvk::ForDriver(instance.GetDriverID() == vk::DriverId::eMesaPanvk).skip_timestamps)
+        return;
     const auto physical=instance.GetPhysicalDevice();
     const auto features=physical.getFeatures2<vk::PhysicalDeviceFeatures2,vk::PhysicalDeviceVulkan12Features>();
     const auto families=physical.getQueueFamilyProperties();

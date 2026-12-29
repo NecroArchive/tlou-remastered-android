@@ -119,6 +119,9 @@ void Semaphore::Refresh() {
     }
 #endif
     if (counter_result == vk::Result::eErrorDeviceLost) {
+        std::fprintf(stderr, "TLOU device lost: refresh target=%llu known_completed=%llu next=%llu\n",
+                     (unsigned long long)0, (unsigned long long)KnownGpuTick(),
+                     (unsigned long long)CurrentTick());
         DumpGpuCheckpoints(instance);
         DumpDeviceFault(instance);
     }
@@ -205,6 +208,9 @@ void Semaphore::Wait(u64 tick) {
 #endif
         if (result==vk::Result::eSuccess) break;
         if (result==vk::Result::eErrorDeviceLost) {
+            std::fprintf(stderr, "TLOU device lost: wait target=%llu known_completed=%llu next=%llu\n",
+                         (unsigned long long)tick, (unsigned long long)KnownGpuTick(),
+                         (unsigned long long)CurrentTick());
             DumpGpuCheckpoints(instance);
             DumpDeviceFault(instance);
         }

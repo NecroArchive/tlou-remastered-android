@@ -59,4 +59,40 @@ int main() {
         assert(visited.size() == groups*OriginalSize);
     }
     std::puts("TLOU 1024->64 index equivalence: PASS");
+    assert(!Use(Image2D,{32,32,1},0,false));
+    const auto old = PermutationKey(Image2D, 13);
+    panvk.store(true);
+    assert(PermutationKey(Image2D,13)!=old && PermutationKey(Shared32,42)!=42);
+    assert(Use(Image2D,{32,32,1},0,false));
+    assert(!Use(Image2D,{32,32,1},0,true));
+    assert(!Use(Image2D,{32,32,1},512,false));
+    assert(IsPanvkShader(NativeFallbackHash(Image2D)));
+    assert(PermutationKey(NativeFallbackHash(Image2D), 13) != 13);
+    assert(!Use(NativeFallbackHash(Image2D),{32,32,1},0,false));
+    assert(!Use(Shared32,{32,32,1},0,false));
+    std::array<bool,128*128> seen{};
+    for (unsigned gy=0;gy<4;++gy) for (unsigned gx=0;gx<PhysicalGroupsX(4);++gx)
+        for (unsigned ly=0;ly<2;++ly) for (unsigned lx=0;lx<32;++lx) {
+            const auto y=2*(gx%16)+ly;
+            assert(VirtualLocalX(gx,32*ly+lx)==32*y+lx);
+            const auto index=(32*gy+y)*128+32*VirtualGroupX(gx)+lx;
+            assert(index<seen.size() && !seen[index]);
+            seen[index]=true;
+        }
+    for (bool b:seen) assert(b);
+    constexpr std::array<std::uint32_t,16> module{
+        0x07230203u, 0x10000u, 0u, 9u, 0u, (5u<<16)|15u, 5u, 8u, 0x6e69616du, 0u,
+        (6u<<16)|16u, 8u, 17u, 32u, 2u, 1u};
+    static_assert(HasTileLocalSize(module));
+    auto native = module;
+    native[14] = 32;
+    assert(!HasTileLocalSize(native));
+    for (std::size_t i = 0; i < module.size(); ++i)
+        assert(!HasTileLocalSize(std::span{module}.first(i)));
+    auto mismatched = module;
+    mismatched[11] = 7;
+    assert(!HasTileLocalSize(mismatched));
+    panvk.store(false);
+    assert(PermutationKey(Image2D,13)==old);
+    std::puts("PanVK 32x32 -> 16 x 32x2, tile coverage and cache isolation: PASS");
 }

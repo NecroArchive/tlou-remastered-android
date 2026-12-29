@@ -847,6 +847,10 @@ public final class MainActivity extends Activity {
         TlouDialogs.show(this,new AlertDialog.Builder(this)
             .setTitle(TlouLanguage.t(this,"PanVK (Mali experimental)"))
             .setMessage(TlouLanguage.t(this,"Requer Android 15 ou superior e Mali CSF. Pode haver falhas gráficas ou travamentos."))
+            .setNeutralButton(BuiltinDrivers.BACHATA_NAME, (d,w)->task("Importando driver…",()->{
+                BuiltinDrivers.selectBachata(this);
+                update(TlouLanguage.t(this,"Driver instalado")+" • "+BuiltinDrivers.BACHATA_NAME);
+            }))
             .setPositiveButton(TlouLanguage.t(this,"Usar PanVK"), (d,w)->task("Importando driver…",()->{
                 BuiltinDrivers.ensurePanvk(this,true);
                 update(TlouLanguage.t(this,"Driver instalado")+" • "+OnlineDrivers.PANVK.name);

@@ -397,6 +397,11 @@ static bool ExecuteScalarCopyHLE(const Shader::Info& info, const AmdGpu::Compute
     if (cs_program.dim_y != 1 || cs_program.dim_z != 1) {
         return to_gpu("2D dispatch");
     }
+    if (panvk_copy && !Detail::PanvkCopyLocalSize(cs_program.num_thread_x.full,
+                                                   cs_program.num_thread_y.full,
+                                                   cs_program.num_thread_z.full)) {
+        return to_gpu("non-linear PanVK copy group");
+    }
     if (per_group > 1 && cs_program.num_thread_x.full != per_group) {
         return to_gpu("workgroup size");
     }
@@ -484,7 +489,8 @@ static bool ExecuteScalarCopyHLE(const Shader::Info& info, const AmdGpu::Compute
                     const std::array copies{vk::BufferCopy{src_offset, dst_offset, size}};
                     rasterizer.GetRuntime().CopyBuffer(src_buffer, dst_buffer, copies);
                     if (panvk_copy && rasterizer.GetRuntime().GetScheduler().CurrentTick() <= 12)
-                        std::fprintf(stderr, "TLOU PanVK R3 transfer 82c46b8b bytes=%llu\n",
+                        std::fprintf(stderr, "TLOU PanVK R4 transfer 82c46b8b tick=%llu bytes=%llu\n",
+                                     (unsigned long long)rasterizer.GetRuntime().GetScheduler().CurrentTick(),
                                      (unsigned long long)size);
                     return true;
                 }

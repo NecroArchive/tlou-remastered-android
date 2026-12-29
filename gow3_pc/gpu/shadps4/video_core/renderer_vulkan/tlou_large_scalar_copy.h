@@ -21,6 +21,10 @@ namespace Vulkan::Detail {
     return src <= dst ? dst - src >= bytes : src - dst >= bytes;
 }
 
+constexpr bool PanvkCopyLocalSize(std::uint32_t x, std::uint32_t y, std::uint32_t z) {
+    return x == 64 && y == 1 && z == 1;
+}
+
 // The PanVK path also serves small full groups. Never turn a truncated
 // load (which may require zero fill) into a full-range transfer.
 constexpr bool PanvkLinearCopy(std::uint64_t groups, std::uint64_t count,

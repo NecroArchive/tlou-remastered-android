@@ -155,8 +155,17 @@ bool Semaphore::WaitFor(u64 tick, u64 timeout_ns) {
         timeline_stats.Report();
     }
 #endif
+    if (result == vk::Result::eTimeout) return false;
+    if (result == vk::Result::eErrorDeviceLost) {
+        std::fprintf(stderr, "TLOU device lost: timed wait target=%llu known_completed=%llu next=%llu\n",
+                     (unsigned long long)tick, (unsigned long long)KnownGpuTick(),
+                     (unsigned long long)CurrentTick());
+        DumpGpuCheckpoints(instance);
+        DumpDeviceFault(instance);
+    }
     if (result != vk::Result::eSuccess) {
-        return false; // timeout (a lost device shows in the next plain Wait)
+        ASSERT_MSG(false, "GPU timeline wait failed at tick {}: {}", tick, vk::to_string(result));
+        return false;
     }
     // A successful timeline wait itself proves completion of the requested
     // value. Publish only that lower bound; never speculate beyond it.

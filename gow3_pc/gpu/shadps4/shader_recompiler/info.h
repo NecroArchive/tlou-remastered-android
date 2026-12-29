@@ -167,6 +167,13 @@ struct Info : InfoPersistent {
 
     std::array<Interpolation, IR::NumParams> fs_interpolation{};
 
+    bool HasWorkgroupDependencies(bool strict) const {
+        return uses_group_quad || uses_group_shuffle || uses_group_ballot ||
+               (strict && (uses_lane_id || shared_memory_scratch_size != 0 ||
+                           loads.GetAny(IR::Attribute::SubgroupLtMask))) ||
+               static_cast<u32>(shared_types) != 0;
+    }
+
     Info() = default;
     Info(HwStage stage_, SwStage l_stage_, ShaderParams params)
         : InfoPersistent(stage_, l_stage_, params.hash), pgm_base{params.Base()},

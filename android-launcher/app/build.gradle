@@ -86,5 +86,32 @@ def stagePanvk = tasks.register('stagePanvk') {
         }
     }
 }
+def bachataZip = panAssets.map { it.file('drivers/bachata.zip') }
+def bachataSha = '68d4eccc1442cb0bef08228c90127388e68bf6087898abc492c717b9a06ca61f'
+def stageBachata = tasks.register('stageBachata') {
+    inputs.property('sha256', bachataSha)
+    outputs.file(bachataZip)
+    doLast {
+        File archive = bachataZip.get().asFile
+        archive.parentFile.mkdirs()
+        def valid = { File f ->
+            f.isFile() && MessageDigest.getInstance('SHA-256').digest(f.bytes).encodeHex().toString() == bachataSha
+        }
+        if (!valid(archive)) {
+            File tmp = new File(archive.parentFile, 'bachata.download')
+            try {
+                providers.exec {
+                    commandLine 'curl', '-fsSL', '--retry', '3', '--max-time', '120',
+                        'https://github.com/ducvd89/Bloodborne-Android/releases/download/panvk-android-v3.2-2a9358a/PanVK-android-v3.2-universal-2a9358a.zip',
+                        '-o', tmp.absolutePath
+                }.result.get().assertNormalExitValue()
+                if (!valid(tmp)) throw new GradleException('PanVK SHA-256 mismatch')
+                Files.move(tmp.toPath(), archive.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            } finally { tmp.delete() }
+        }
+    }
+}
 android.sourceSets.main.assets.srcDir(panAssets)
 tasks.named('preBuild').configure { dependsOn(stagePanvk) }
+
+tasks.named('preBuild').configure { dependsOn(stageBachata) }

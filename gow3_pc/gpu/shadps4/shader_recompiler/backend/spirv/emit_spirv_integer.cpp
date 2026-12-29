@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "shader_recompiler/backend/spirv/tlou_split_compute.h"
 #include "shader_recompiler/backend/spirv/emit_spirv_instructions.h"
 #include "shader_recompiler/backend/spirv/spirv_emit_context.h"
 
@@ -80,7 +81,23 @@ Id EmitSMulHi(EmitContext& ctx, Id a, Id b) {
     return ctx.OpBitcast(ctx.U32[1], signed_hi);
 }
 
+// Use the actual IR operands; SPIR-V instruction IDs vary across drivers.
+static Id PanvkHigh(EmitContext& ctx, Id a, Id b) {
+    const Id t=ctx.U32[1], mask=ctx.ConstU32(65535u), shift=ctx.ConstU32(16u);
+    const auto lo=[&](Id x){return ctx.OpBitwiseAnd(t,x,mask);};
+    const auto hi=[&](Id x){return ctx.OpShiftRightLogical(t,x,shift);};
+    const auto add=[&](Id x,Id y){return ctx.OpIAdd(t,x,y);};
+    const Id a0=lo(a),a1=hi(a),b0=lo(b),b1=hi(b);
+    const Id p0=ctx.OpIMul(t,a0,b0),p1=ctx.OpIMul(t,a0,b1);
+    const Id p2=ctx.OpIMul(t,a1,b0),p3=ctx.OpIMul(t,a1,b1);
+    const Id carry=hi(add(hi(p0),add(lo(p1),lo(p2))));
+    return add(add(p3,hi(p1)),add(hi(p2),carry));
+}
+
 Id EmitUMulHi(EmitContext& ctx, Id a, Id b) {
+    if (TlouComputeSplit::IsImageProgram(ctx.info.pgm_hash) &&
+        TlouComputeSplit::IsPanvkShader(ctx.info.pgm_hash))
+        return PanvkHigh(ctx,a,b);
     const auto mul_ext{ctx.OpUMulExtended(ctx.full_result_u32x2, a, b)};
     return ctx.OpCompositeExtract(ctx.U32[1], mul_ext, 1);
 }
@@ -90,6 +107,15 @@ Id EmitIMul32(EmitContext& ctx, Id a, Id b) {
 }
 
 Id EmitIMul64(EmitContext& ctx, Id a, Id b) {
+    if (TlouComputeSplit::IsImageProgram(ctx.info.pgm_hash) &&
+        TlouComputeSplit::IsPanvkShader(ctx.info.pgm_hash)) {
+        const Id t=ctx.U32[1], x=ctx.OpBitcast(ctx.U32[2],a), y=ctx.OpBitcast(ctx.U32[2],b);
+        const Id xl=ctx.OpCompositeExtract(t,x,0u), xh=ctx.OpCompositeExtract(t,x,1u);
+        const Id yl=ctx.OpCompositeExtract(t,y,0u), yh=ctx.OpCompositeExtract(t,y,1u);
+        const Id cross=ctx.OpIAdd(t,ctx.OpIMul(t,xl,yh),ctx.OpIMul(t,xh,yl));
+        const Id upper=ctx.OpIAdd(t,PanvkHigh(ctx,xl,yl),cross);
+        return ctx.OpBitcast(ctx.U64,ctx.OpCompositeConstruct(ctx.U32[2],ctx.OpIMul(t,xl,yl),upper));
+    }
     return ctx.OpIMul(ctx.U64, a, b);
 }
 

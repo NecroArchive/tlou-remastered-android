@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2025 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "shader_recompiler/backend/spirv/tlou_split_compute.h"
 #include "shader_recompiler/ir/ir_emitter.h"
 #include "shader_recompiler/ir/program.h"
 #include "shader_recompiler/profile.h"
@@ -62,10 +63,10 @@ IR::Type CalculateSpecialSharedAtomicTypes(IR::Program& program) {
 // Simplifies down U16 and U64 shared memory operations to U32 when aliasing is not supported and
 // atomics of the same type are not used.
 void SharedMemorySimplifyPass(IR::Program& program, const Profile& profile) {
-    if (program.info.hw_stage != HwStage::Compute ||
-        profile.supports_workgroup_explicit_memory_layout) {
-        return;
-    }
+    if (program.info.hw_stage != HwStage::Compute) return;
+    const bool panvk_lds = program.info.pgm_hash == TlouComputeSplit::Shared32 &&
+                           TlouComputeSplit::IsPanvkShader(program.info.pgm_hash);
+    if (profile.supports_workgroup_explicit_memory_layout && !panvk_lds) return;
 
     const auto atomic_types = CalculateSpecialSharedAtomicTypes(program);
     if (True(atomic_types & IR::Type::U16) && True(atomic_types & IR::Type::U64)) {
@@ -82,7 +83,8 @@ void SharedMemorySimplifyPass(IR::Program& program, const Profile& profile) {
             }
             IR::IREmitter ir{*block, IR::Block::InstructionList::s_iterator_to(inst)};
             const IR::U32 offset{inst.Arg(0)};
-            if (False(atomic_types & IR::Type::U16)) {
+            if (!profile.supports_workgroup_explicit_memory_layout &&
+                False(atomic_types & IR::Type::U16)) {
                 switch (inst.GetOpcode()) {
                 case IR::Opcode::LoadSharedU16: {
                     const IR::U32 dword_offset{ir.BitwiseAnd(offset, ir.Imm32(~3U))};
@@ -111,20 +113,28 @@ void SharedMemorySimplifyPass(IR::Program& program, const Profile& profile) {
                 }
             }
             if (False(atomic_types & IR::Type::U64)) {
+                // Emit{Load,Write}SharedU64 index the native array by offset >> 3.
+                // Align *before* adding four, including at the end of the allocation.
+                const auto base = [&]() -> IR::U32 {
+                    if (!panvk_lds) return offset;
+                    return IR::U32{ir.BitwiseAnd(offset, ir.Imm32(~7U))};
+                };
                 switch (inst.GetOpcode()) {
                 case IR::Opcode::LoadSharedU64: {
-                    const IR::U32 value0{ir.LoadShared(32, false, offset)};
-                    const IR::U32 value1{ir.LoadShared(32, false, ir.IAdd(offset, ir.Imm32(4U)))};
+                    const IR::U32 aligned = base();
+                    const IR::U32 value0{ir.LoadShared(32, false, aligned)};
+                    const IR::U32 value1{ir.LoadShared(32, false, ir.IAdd(aligned, ir.Imm32(4U)))};
                     const IR::Value value{ir.PackUint2x32(ir.CompositeConstruct(value0, value1))};
                     inst.ReplaceUsesWithAndRemove(value);
                     continue;
                 }
                 case IR::Opcode::WriteSharedU64: {
+                    const IR::U32 aligned = base();
                     const IR::Value value{ir.UnpackUint2x32(IR::U64{inst.Arg(1)})};
                     const IR::U32 value0{ir.CompositeExtract(value, 0)};
                     const IR::U32 value1{ir.CompositeExtract(value, 1)};
-                    ir.WriteShared(32, value0, offset);
-                    ir.WriteShared(32, value1, ir.IAdd(offset, ir.Imm32(4U)));
+                    ir.WriteShared(32, value0, aligned);
+                    ir.WriteShared(32, value1, ir.IAdd(aligned, ir.Imm32(4U)));
                     inst.Invalidate();
                     continue;
                 }

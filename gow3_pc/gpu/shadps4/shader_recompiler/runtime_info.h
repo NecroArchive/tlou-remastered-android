@@ -261,7 +261,10 @@ struct HwComputeRuntimeInfo {
     std::array<bool, 3> tgid_enable;
 
     bool operator==(const HwComputeRuntimeInfo& other) const noexcept {
-        return workgroup_size == other.workgroup_size && tgid_enable == other.tgid_enable;
+        // DefineSharedMemory sizes the SPIR-V array from this value. Both
+        // specialization lookup and the last-permutation memo must compare it.
+        return shared_memory_size == other.shared_memory_size &&
+               workgroup_size == other.workgroup_size && tgid_enable == other.tgid_enable;
     }
 };
 

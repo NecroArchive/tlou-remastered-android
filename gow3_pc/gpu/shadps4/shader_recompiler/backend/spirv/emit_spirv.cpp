@@ -409,13 +409,20 @@ void DefineEntryPoint(const Info& info, EmitContext& ctx, Id main) {
     case SwStage::Compute: {
         auto workgroup_size = ctx.runtime_info.hw.cs.workgroup_size;
         const auto& info = ctx.info;
-        const bool group_ops = info.uses_group_quad || info.uses_group_shuffle ||
-                               info.uses_group_ballot || static_cast<u32>(info.shared_types) != 0;
+        if (info.pgm_hash == TlouComputeSplit::Shared32 && TlouComputeSplit::IsPanvkShader(info.pgm_hash))
+            std::fprintf(stderr, "TLOU PanVK R4 71859bbb LDS types=%x bytes=%u\n",
+                         unsigned(info.shared_types), unsigned(ctx.runtime_info.hw.cs.shared_memory_size));
+        const bool group_ops = info.HasWorkgroupDependencies(info.pgm_hash == TlouComputeSplit::Image2D);
         if (TlouComputeSplit::Use(info.pgm_hash, workgroup_size,
                                   ctx.runtime_info.hw.cs.shared_memory_size, group_ops)) {
-            workgroup_size[0] = TlouComputeSplit::PhysicalSize;
-            std::printf("TLOU split64 SPIR-V: shader %08llx LocalSize=64 virtual=1024\n",
-                        static_cast<unsigned long long>(info.pgm_hash));
+            if (info.pgm_hash == TlouComputeSplit::Image2D) {
+                workgroup_size[1] = 2;
+                std::fprintf(stderr, "TLOU PanVK R4 4a705408 local=32x2 logical=32x32\n");
+            } else {
+                workgroup_size[0] = TlouComputeSplit::PhysicalSize;
+                std::printf("TLOU split64 SPIR-V: shader %08llx LocalSize=64 virtual=1024\n",
+                            static_cast<unsigned long long>(info.pgm_hash));
+            }
         }
         execution_model = spv::ExecutionModel::GLCompute;
         ctx.AddExecutionMode(main, spv::ExecutionMode::LocalSize, workgroup_size[0],

@@ -48,6 +48,8 @@ static constexpr u32 PipelineKeyVersion = 5u; // gow3: Info layout (ImageResourc
 static std::string ShaderBinaryName(u64 pgm_hash, size_t perm_idx) {
     // Keep split64 SPIR-V separate from the original 1024-thread module.
     // ShaderMeta checks the SPIR-V digest before accepting a stored pipeline.
+    if (TlouComputeSplit::IsPanvkShader(pgm_hash))
+        return fmt::format("{:#018x}_{}_panvk_r4b", pgm_hash, perm_idx);
     const char* split = TlouComputeSplit::Enabled() && TlouComputeSplit::IsTarget(pgm_hash)
                             ? "_tlou64v1" : "";
     return fmt::format("{:#018x}_{}{}{}", pgm_hash, perm_idx,
@@ -918,9 +920,12 @@ bool LoadShaderMeta(Serialization::Archive& ar, Shader::Info& info,
         meta.Read(binary_hash);
     }
 
-    spec.Deserialize(ar);
-    info.Deserialize(ar);
+    if (!spec.Deserialize(ar) || !info.Deserialize(ar)) return false;
 
+    if ((TlouComputeSplit::IsImageProgram(info.pgm_hash) ||
+         info.pgm_hash == TlouComputeSplit::Shared32) &&
+        perm_hash_ar != TlouComputeSplit::PermutationKey(info.pgm_hash,
+            HashCombine(info.pgm_hash, u64(perm_idx)))) return false;
     // Cache warm-up enumerates all stored compute pipelines, including the
     // opposite TLOU split64 mode. Reject that metadata before loading its
     // SPIR-V: treating a valid *other-mode* binary as damaged would delete
@@ -1156,7 +1161,7 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) 
 
     auto [it_pgm, new_program] = program_cache.try_emplace(program->info.pgm_hash);
     if (new_program) {
-        module = CompileSPV(spv, instance.GetDevice());
+        module = CompileSPV(spv, instance.GetDevice(), program->info.pgm_hash);
         it_pgm.value() = std::move(program);
     } else {
         const auto& it = std::ranges::find(it_pgm.value()->modules, spec, &Program::Module::spec);
@@ -1174,7 +1179,7 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) 
             }
             module = it->module;
         } else {
-            module = CompileSPV(spv, instance.GetDevice());
+            module = CompileSPV(spv, instance.GetDevice(), program->info.pgm_hash);
         }
     }
     it_pgm.value()->InsertPermut(module, std::move(spec), perm_idx);
@@ -1360,6 +1365,7 @@ struct PipelineCache::WarmStage {
 
     ~WarmStage() {
         if (module && !module_kept) {
+            ForgetPanvkModule(module);
             device.destroyShaderModule(module);
         }
     }
@@ -1577,7 +1583,7 @@ void PipelineCache::ReadWarmEntry(BackgroundWarmup& warm, std::vector<u8>&& data
                                                           stage->program->info.pgm_hash,
                                                           stage->perm_idx)) {
                         const auto module_started = std::chrono::steady_clock::now();
-                        stage->module = CompileSPV(spv, stage->device);
+                        stage->module = CompileSPV(spv, stage->device, stage->program->info.pgm_hash);
                         module_time = ElapsedNs(module_started);
                         warm.module_ns += module_time;
                         ++warm.modules;

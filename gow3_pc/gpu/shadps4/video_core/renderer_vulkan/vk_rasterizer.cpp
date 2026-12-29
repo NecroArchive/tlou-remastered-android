@@ -3591,7 +3591,8 @@ void Rasterizer::DispatchDirect() {
     });
     Gow3Stats::dispatches.fetch_add(1, std::memory_order_relaxed);
     // gow3: like draws, handed to the draw recording thread after the pipeline selection.
-    const bool pipelined = UseDrawPipe() && !Gow3Toggle::Disabled(Gow3Toggle::PipelinedDispatch);
+    const bool pipelined = UseDrawPipe() && !PanvkStartup(instance, scheduler) &&
+                           !Gow3Toggle::Disabled(Gow3Toggle::PipelinedDispatch);
     if (!pipelined) {
         DrainDrawPipe();
     }
@@ -3642,7 +3643,17 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     if (upscaler->Enabled()) {
         upscaler->OnDispatch(cs.pgm_hash);
     }
+    // A transfer handled by HLE returns before the normal compute barriers.
+    // Keep the same startup ordering for the scalar-copy replacement, including
+    // a sequence of copies followed by a readback instead of another dispatch.
+    const bool guard_copy = cs.pgm_hash == 0x82c46b8bull && PanvkStartup(instance, scheduler);
+    const auto copy_barrier = [&] {
+        scheduler.EndRendering();
+        scheduler.Record([](vk::CommandBuffer cmd) { RecordFullBarrier(cmd); });
+    };
+    if (guard_copy) copy_barrier();
     if (ExecuteShaderHLE(cs, Regs(), cs_program, *this)) {
+        if (guard_copy) copy_barrier();
         return;
     }
     // gow3 31 Oct 2026 (GOW3_NO_MOTION_BLUR=1, The Last of Us): the two motion blur shaders run on
@@ -3752,11 +3763,14 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
 
     const vk::Pipeline handle = pipeline->Handle();
     const u32 dim_x = cs_program.dim_x, dim_y = cs_program.dim_y, dim_z = cs_program.dim_z;
-    const bool split64 = TlouComputeSplit::Use(cs.pgm_hash,
-        {cs_program.num_thread_x.full, cs_program.num_thread_y.full, cs_program.num_thread_z.full},
-        cs_program.SharedMemSize(),
-        cs.uses_group_quad || cs.uses_group_shuffle || cs.uses_group_ballot ||
-        static_cast<u32>(cs.shared_types) != 0);
+    const std::array<u32, 3> local{cs_program.num_thread_x.full, cs_program.num_thread_y.full,
+                                   cs_program.num_thread_z.full};
+    // The pipeline owns the geometry decision, including after disk warmup.
+    // An original 32x2 dispatch must not be expanded just because LocalSize matches.
+    const bool split64 = cs.pgm_hash == TlouComputeSplit::Image2D
+        ? pipeline->UsesPanvkTile() && local == std::array<u32, 3>{32, 32, 1}
+        : TlouComputeSplit::Use(cs.pgm_hash, local, cs_program.SharedMemSize(),
+                                cs.HasWorkgroupDependencies(false));
     // PipelineCache selected a distinct native variant if Vulkan's x-group
     // limit was exceeded; only the split64 module retains the original hash.
     const u32 dispatch_x = split64 ? TlouComputeSplit::PhysicalGroupsX(dim_x) : dim_x;
@@ -3816,7 +3830,21 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
         g_cloth_epoch = runtime.AccessEpoch();
         g_cloth_epoch_shader = cs.pgm_hash;
     }
-    scheduler.KickRecording();
+    // Startup direct path: separate the large image dispatch, its copy
+    // consumers and the LDS reduction into distinct submissions. Wait only in the bounded startup policy.
+    // Do not force a draw-pipe drain from a recording worker.
+    if (PanvkStartup(instance, scheduler) && !DrawPipe::OnStageB() &&
+        (cs.pgm_hash == 0x4a705408ull || cs.pgm_hash == 0x42cb16a5ull ||
+         cs.pgm_hash == 0x71859bbbull || cs.pgm_hash == 0xe772672aull ||
+         cs.pgm_hash == 0x15d34dcbull)) {
+        const auto tick = scheduler.CurrentTick();
+        std::fprintf(stderr,"TLOU PanVK R4 end batch tick=%llu shader=%llx groups=%ux%ux%u\n",
+                     (unsigned long long)tick, (unsigned long long)cs.pgm_hash, dispatch_x, dim_y, dim_z);
+        scheduler.Flush();
+        bound_compute_pipeline = nullptr;
+    } else {
+        scheduler.KickRecording();
+    }
 }
 
 void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {

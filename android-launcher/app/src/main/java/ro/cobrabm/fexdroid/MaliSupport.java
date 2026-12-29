@@ -24,8 +24,13 @@ final class MaliSupport {
         env.put("TLOU_NO_BACKGROUND_WARMUP","1");
         env.put("TLOU_VMA_BLOCK_MIB","128");
         env.put("GOW3_RESIDENCY_CHUNKS","0");
-        env.put("PANVK_UPLOAD_CACHE","1");
-        env.put("PANVK_TEXTURE_CACHE","1");
+        // MineGraph panvk.8: require job completion before resource reuse.
+        env.put("PANVK_KBASE_SAFE_SUBMIT","1");
+        env.put("PANVK_TLS_SPARSE","0");
+        env.put("PANVK_LAZY_CWAIT","0");
+        env.put("PANVK_LAZY_VTWAIT","0");
+        env.put("PANVK_UPLOAD_CACHE","0");
+        env.put("PANVK_TEXTURE_CACHE","0");
         for(String key:new String[]{"PANVK_DEAD_DRAW","PANVK_LOAD_DONTCARE","PANVK_CLEAR_ELIDE","PANVK_CULL_EMPTY_DRAW","PANVK_LOW_QUALITY"})env.put(key,"0");
     }
 }

@@ -366,8 +366,8 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
     sel.regs = &liverpool->regs;
     if(instance.GetDriverID()==vk::DriverId::eQualcommProprietary)
         EnableShaderSourceRetention(instance.GetDevice());
-    else if(instance.GetDriverID()==vk::DriverId::eMesaPanvk)
-        EnableShaderSourceRetention(instance.GetDevice(), true);
+    TlouComputeSplit::panvk.store(instance.GetDriverID() == vk::DriverId::eMesaPanvk,
+                                  std::memory_order_relaxed);
     const auto& vk12_props = instance.GetVk12Properties();
     profile = Shader::Profile{
         .max_viewport_width = instance.GetMaxViewportWidth(),
@@ -462,6 +462,7 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
 PipelineCache::~PipelineCache() {
     StopWarmUp();
     FinishCompilations();
+    if (instance.GetDriverID() == vk::DriverId::eMesaPanvk) ResetPanvkModules();
 }
 
 // gow3: shader/pipeline compile time on the GPU thread, reported by GOW3_FRAME_STATS.
@@ -935,6 +936,14 @@ void PipelineCache::RunPrecompile(PrecompiledCompute& job) {
         }
         runtime_fault_recover = &recover;
         const auto params = AmdGpu::GetParams(job.cs);
+        // The guest can reuse this address between the scan and worker execution.
+        // Do not publish another program's module under the original cache key.
+        if (params.hash != job.hash) {
+            runtime_fault_recover = nullptr;
+            ++precompile_stats[4];
+            finish(false);
+            return;
+        }
         job.program = std::make_unique<Program>(HwStage::Compute, SwStage::Compute, params);
         job.pools = compiler_pools.Acquire().first;
         job.ir.emplace(Shader::TranslateProgram(params.code, *job.pools, job.program->info,
@@ -946,7 +955,7 @@ void PipelineCache::RunPrecompile(PrecompiledCompute& job) {
     auto spv = Shader::Backend::SPIRV::EmitSPIRV(profile, runtime_info, *job.ir, binding);
     job.ir.reset();
     compiler_pools.Recycle(std::move(job.pools));
-    const auto module = CompileSPV(spv, instance.GetDevice());
+    const auto module = CompileSPV(spv, instance.GetDevice(), job.hash);
     job.spirv = std::move(spv);
     job.program->AddPermut(module, std::move(*job.spec));
     job.spec.reset();
@@ -986,6 +995,7 @@ void PipelineCache::Adopt(PrecompiledCompute& job) {
         // The GPU thread compiled it meanwhile.
         job.pipeline.reset();
         for (auto& module : job.program->modules) {
+            ForgetPanvkModule(module.module);
             instance.GetDevice().destroyShaderModule(module.module);
         }
         return;
@@ -1965,6 +1975,12 @@ bool PipelineCache::RefreshComputeKey(bool allow_split64) {
     Shader::Backend::Bindings binding{};
     const auto& cs_pgm = liverpool->GetCsRegs();
     auto cs_params = AmdGpu::GetParams(cs_pgm);
+    if (cs_params.hash == TlouComputeSplit::Image2D &&
+        TlouComputeSplit::IsPanvkShader(cs_params.hash) &&
+        (!allow_split64 || !TlouComputeSplit::CanExpandX(cs_pgm.dim_x,
+                                                       instance.GetMaxComputeWorkGroupCountX()))) {
+        cs_params.hash = TlouComputeSplit::NativeFallbackHash(cs_params.hash);
+    }
     if (TlouComputeSplit::Enabled() && TlouComputeSplit::IsTarget(cs_params.hash)) {
         const std::array<u32, 3> local{cs_pgm.num_thread_x.full,
             cs_pgm.num_thread_y.full, cs_pgm.num_thread_z.full};
@@ -2007,9 +2023,9 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
     const bool is_patched = patch && EmulatorSettings.IsPatchShaders();
     if (is_patched) {
         LOG_INFO(Loader, "Loaded patch for {} shader {:#x}", info.hw_stage, info.pgm_hash);
-        module = CompileSPV(*patch, instance.GetDevice());
+        module = CompileSPV(*patch, instance.GetDevice(), info.pgm_hash);
     } else {
-        module = CompileSPV(spv, instance.GetDevice());
+        module = CompileSPV(spv, instance.GetDevice(), info.pgm_hash);
     }
 
     const auto name = GetShaderName(info.hw_stage, info.pgm_hash, perm_idx);
@@ -2507,8 +2523,9 @@ std::optional<vk::ShaderModule> PipelineCache::ReplaceShader(vk::ShaderModule mo
         for (auto& m : program->modules) {
             if (m.module == module) {
                 const auto& d = instance.GetDevice();
+                ForgetPanvkModule(m.module);
                 d.destroyShaderModule(m.module);
-                m.module = CompileSPV(spv_code, d);
+                m.module = CompileSPV(spv_code, d, program->info.pgm_hash);
                 new_module = m.module;
             }
         }

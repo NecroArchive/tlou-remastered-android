@@ -50,9 +50,11 @@ public:
                     vk::ShaderModule module, SerializationSupport& sdata, bool preloading,
                     std::span<const u32> fresh_spirv = {});
     ~ComputePipeline();
+    bool UsesPanvkTile() const { return panvk_tile; }
 
 private:
     ComputePipelineKey compute_key;
+    bool panvk_tile{};
 };
 
 } // namespace Vulkan

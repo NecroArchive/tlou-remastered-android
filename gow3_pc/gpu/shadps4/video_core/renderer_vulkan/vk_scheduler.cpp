@@ -1011,6 +1011,12 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
         }
     }
 
+    // Slot 1 may protect transfer/compute work too. The wait list does not
+    // promise a swapchain image at that position.
+    auto stages = wait_stage_masks;
+    if (info.num_wait_semas > 1 && instance.GetDriverID() == vk::DriverId::eMesaPanvk)
+        stages[1] = vk::PipelineStageFlagBits::eAllCommands;
+
     const vk::TimelineSemaphoreSubmitInfo timeline_si = {
         .waitSemaphoreValueCount = info.num_wait_semas,
         .pWaitSemaphoreValues = info.wait_ticks.data(),
@@ -1022,7 +1028,7 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
         .pNext = &timeline_si,
         .waitSemaphoreCount = info.num_wait_semas,
         .pWaitSemaphores = info.wait_semas.data(),
-        .pWaitDstStageMask = wait_stage_masks.data(),
+        .pWaitDstStageMask = stages.data(),
         .commandBufferCount = 1U,
         .pCommandBuffers = &current_cmdbuf,
         .signalSemaphoreCount = info.num_signal_semas,
@@ -1033,7 +1039,8 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
     // gow3 diagnostics: a submit the driver held for more than 8 ms (hitch reports: 70 ms in the
     // NVIDIA driver, kernel calls), with the images registered since the previous slow one.
     if (signal_value <= 12 && instance.GetDriverID() == vk::DriverId::eMesaPanvk) {
-        std::fprintf(stderr, "TLOU PanVK R2 submit tick=%llu known=%llu waits=%u signals=%u\n",
+        std::fprintf(stderr, "TLOU PanVK R4 %s submit tick=%llu known=%llu waits=%u signals=%u\n",
+                     count_lock_waits ? "draw" : "aux",
                      (unsigned long long)signal_value, (unsigned long long)work_semaphore.KnownGpuTick(),
                      unsigned(info.num_wait_semas), unsigned(info.num_signal_semas));
     }
@@ -1051,19 +1058,12 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
         last_images = images;
     }
     if (submit_result==vk::Result::eErrorDeviceLost) { ReportCheckpoints(); DumpDeviceFault(instance); }
-    ASSERT_MSG(submit_result != vk::Result::eErrorDeviceLost, "Device lost during submit");
+    // A failed submission has no future timeline signal. Stop at the failing
+    // call instead of recycling its command buffer or waiting on that tick.
+    ASSERT_MSG(submit_result == vk::Result::eSuccess, "Queue submit failed at tick {}: {}",
+               signal_value, vk::to_string(submit_result));
 
 #ifdef __ANDROID__
-    // Bound startup run-ahead only for independent draw submissions. Do
-    // not block awaited producers or publish progress on a timeout.
-    if (count_lock_waits && signal_value <= 6 && !info.num_wait_semas &&
-        instance.GetDriverID() == vk::DriverId::eMesaPanvk &&
-        submit_result == vk::Result::eSuccess) {
-        const bool done = work_semaphore.WaitFor(signal_value, 50000000ull);
-        std::fprintf(stderr,"TLOU PanVK R3 draw tick=%llu completed=%d\n",
-                     (unsigned long long)signal_value, int(done));
-        if (!done) work_semaphore.Refresh();
-    }
     // A newly submitted tick is normally not yet complete (0 completed at
     // return in logs 27/28). ResourcePool queries on actual reuse pressure;
     // pending operations poll below. Keep timestamp collection refreshed.
@@ -1079,6 +1079,20 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
 
     // Apply pending operations
     PopPendingOperations();
+#ifdef __ANDROID__
+    // Do not hold the global queue lock across a driver wait. A timed-out
+    // submission remains in flight and never retires resources speculatively.
+    if (count_lock_waits && signal_value <= 12 && !info.num_wait_semas &&
+        instance.GetDriverID() == vk::DriverId::eMesaPanvk &&
+        submit_result == vk::Result::eSuccess) {
+        lk.unlock();
+        const bool done = work_semaphore.WaitFor(signal_value, 50000000ull);
+        if (!done) work_semaphore.Refresh();
+        std::fprintf(stderr, "TLOU PanVK R4 draw tick=%llu wait=%s known=%llu\n",
+                     (unsigned long long)signal_value, done ? "success" : "timeout",
+                     (unsigned long long)work_semaphore.KnownGpuTick());
+    }
+#endif
 }
 
 void Scheduler::PriorityPendingOpsThread(std::stop_token stoken) {

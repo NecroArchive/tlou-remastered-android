@@ -5,6 +5,11 @@
 #include <vector>
 using namespace Vulkan::Detail;
 int main() {
+    static_assert(PanvkCopyLocalSize(64,1,1));
+    static_assert(!PanvkCopyLocalSize(64,2,1));
+    static_assert(!PanvkCopyLocalSize(64,1,2));
+    static_assert(!PanvkCopyLocalSize(32,2,1));
+    static_assert(!PanvkCopyLocalSize(64,0,1));
     for (unsigned groups : {8,128,1152,4608}) {
         unsigned count=groups*64, bytes=count*4;
         assert(PanvkLinearCopy(groups,count,count,4096,4096+bytes,bytes));

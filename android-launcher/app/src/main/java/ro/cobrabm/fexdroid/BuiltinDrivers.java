@@ -88,6 +88,25 @@ final class BuiltinDrivers {
         return expected.getAbsolutePath().equals(p.getString("driver_path",""));
     }
 
+    static final String BACHATA_NAME="PanVK 3.2 (Bachata)";
+    static synchronized void selectBachata(Context context) throws Exception {
+        if (!MaliSupport.eligible()) throw new java.io.IOException("Unsupported Mali device");
+        final String sha="68d4eccc1442cb0bef08228c90127388e68bf6087898abc492c717b9a06ca61f";
+        File root=new File(context.getFilesDir(),"drivers");
+        DriverArchive.Installed driver;
+        try {
+            driver=DriverArchive.read(root,sha,Build.VERSION.SDK_INT);
+            DriverArchive.validateLibrary(driver.library);
+        } catch (java.io.IOException missing) {
+            try(InputStream in=context.getAssets().open("drivers/bachata.zip")) {
+                driver=DriverArchive.install(root,in,Build.VERSION.SDK_INT,
+                    file->new DriverArchive.Metadata(BACHATA_NAME,"libvulkan_panfrost.so",35),sha);
+            }
+        }
+        PortSettings.prefs(context).edit().putString("driver_path",driver.library.getAbsolutePath())
+            .putString("driver_name",BACHATA_NAME).apply();
+    }
+
     static synchronized void ensurePanvk(Context context, boolean force) throws Exception {
         SharedPreferences p=PortSettings.prefs(context);
         String selected=p.getString("driver_path","");

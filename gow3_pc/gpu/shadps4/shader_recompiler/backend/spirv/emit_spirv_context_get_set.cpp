@@ -220,8 +220,7 @@ Id EmitGetAttributeU32(EmitContext& ctx, IR::Attribute attr, u32 comp) {
     const bool split64 = ctx.info.sw_stage == SwStage::Compute &&
         TlouComputeSplit::Use(ctx.info.pgm_hash, ctx.runtime_info.hw.cs.workgroup_size,
             ctx.runtime_info.hw.cs.shared_memory_size,
-            ctx.info.uses_group_quad || ctx.info.uses_group_shuffle ||
-            ctx.info.uses_group_ballot || static_cast<u32>(ctx.info.shared_types) != 0);
+            ctx.info.HasWorkgroupDependencies(ctx.info.pgm_hash == TlouComputeSplit::Image2D));
     switch (attr) {
     case IR::Attribute::VertexId:
         return ctx.OpLoad(ctx.U32[1], ctx.vertex_index);
@@ -245,13 +244,15 @@ Id EmitGetAttributeU32(EmitContext& ctx, IR::Attribute attr, u32 comp) {
             ? ctx.OpLoad(ctx.U32[1], ctx.local_invocation_index)
             : ctx.OpCompositeExtract(ctx.U32[1],
                 ctx.OpLoad(ctx.U32[3], ctx.local_invocation_id), comp);
-        if (!split64 || (attr == IR::Attribute::LocalInvocationId && comp != 0))
+        const bool tile = ctx.info.pgm_hash == TlouComputeSplit::Image2D;
+        if (!split64 || (attr == IR::Attribute::LocalInvocationId && comp != (tile ? 1u : 0u)))
             return physical;
         const Id group = ctx.OpCompositeExtract(ctx.U32[1],
             ctx.OpLoad(ctx.U32[3], ctx.workgroup_id), 0);
         const Id slot = ctx.OpBitwiseAnd(ctx.U32[1], group, ctx.ConstU32(15u));
         return ctx.OpIAdd(ctx.U32[1],
-            ctx.OpShiftLeftLogical(ctx.U32[1], slot, ctx.ConstU32(6u)), physical);
+            ctx.OpShiftLeftLogical(ctx.U32[1], slot, ctx.ConstU32(
+                tile && attr == IR::Attribute::LocalInvocationId ? 1u : 6u)), physical);
     }
     case IR::Attribute::SampleIndex:
         return ctx.OpLoad(ctx.U32[1], ctx.sample_index);

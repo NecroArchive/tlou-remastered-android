@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <vector>
 #include "common/assert.h"
+#include "shader_recompiler/backend/spirv/tlou_split_compute.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
 
 namespace Vulkan {
@@ -19,7 +20,6 @@ std::atomic<VkDevice> retained_device{VK_NULL_HANDLE};
 struct RetainedShader { std::vector<u32> words; u64 used; };
 std::mutex source_mutex;
 std::unordered_map<VkShaderModule,RetainedShader> shader_sources;
-bool selective_sources=false;
 size_t source_bytes=0;
 u64 source_epoch=0;
 constexpr size_t SourceBudget=32*1024*1024;
@@ -30,7 +30,6 @@ void RetainShaderSource(vk::Device device,vk::ShaderModule module,std::span<cons
     if(auto it=shader_sources.find(id);it!=shader_sources.end()){
         source_bytes-=it->second.words.size()*4;shader_sources.erase(it);
     }
-    if(selective_sources && code.size()!=1505 && code.size()!=8072)return;
     if(code.size_bytes()>4*1024*1024)return;
     while(source_bytes+code.size_bytes()>SourceBudget&&!shader_sources.empty()){
         auto old=std::min_element(shader_sources.begin(),shader_sources.end(),
@@ -116,9 +115,8 @@ std::vector<u32> WithInvariantPosition(std::span<const u32> code) {
 
 } // Anonymous namespace
 
-void EnableShaderSourceRetention(vk::Device device, bool selective) {
+void EnableShaderSourceRetention(vk::Device device) {
     std::scoped_lock lock{source_mutex};
-    selective_sources=selective;
     if(retained_device.load()!=static_cast<VkDevice>(device)){
         shader_sources.clear();source_bytes=0;source_epoch=0;
         retained_device.store(static_cast<VkDevice>(device),std::memory_order_release);
@@ -133,7 +131,26 @@ bool CopyShaderModuleSource(vk::Device device,vk::ShaderModule module,std::vecto
     it->second.used=++source_epoch;out=it->second.words;return true;
 }
 
-vk::ShaderModule CompileSPV(std::span<const u32> code, vk::Device device) {
+// Only this one shader needs a plan. Cache a bit per tiled module, never its
+// SPIR-V. An evictable recovery cache cannot be used to select dispatch geometry.
+namespace {
+std::mutex tile_mutex;
+std::unordered_set<VkShaderModule> tiled_modules;
+}
+void ResetPanvkModules() {
+    std::scoped_lock lock{tile_mutex};
+    tiled_modules.clear();
+}
+bool PanvkTiledModule(vk::ShaderModule module) {
+    std::scoped_lock lock{tile_mutex};
+    return tiled_modules.contains(static_cast<VkShaderModule>(module));
+}
+void ForgetPanvkModule(vk::ShaderModule module) {
+    std::scoped_lock lock{tile_mutex};
+    tiled_modules.erase(static_cast<VkShaderModule>(module));
+}
+
+vk::ShaderModule CompileSPV(std::span<const u32> code, vk::Device device, u64 shader_hash) {
     std::vector<u32> patched;
     if (InvariantPositionEnabled()) {
         patched = WithInvariantPosition(code);
@@ -149,6 +166,12 @@ vk::ShaderModule CompileSPV(std::span<const u32> code, vk::Device device) {
     auto [module_result, module] = device.createShaderModule(shader_info);
     ASSERT_MSG(module_result == vk::Result::eSuccess, "Failed to compile SPIR-V shader: {}",
                vk::to_string(module_result));
+    if (shader_hash == TlouComputeSplit::Image2D && TlouComputeSplit::IsPanvkShader(shader_hash)) {
+        std::scoped_lock lock{tile_mutex};
+        const auto id = static_cast<VkShaderModule>(module);
+        if (TlouComputeSplit::HasTileLocalSize(code)) tiled_modules.insert(id);
+        else tiled_modules.erase(id); // native permutation reusing an old handle
+    }
     RetainShaderSource(device,module,code);
     return module;
 }

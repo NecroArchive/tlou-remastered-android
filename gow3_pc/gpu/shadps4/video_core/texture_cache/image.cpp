@@ -121,10 +121,8 @@ static vk::ImageUsageFlags ImageUsageFlags(const Vulkan::Instance& instance,
             if (instance.IsAttachmentFeedbackLoopLayoutSupported()) {
                 usage |= vk::ImageUsageFlagBits::eAttachmentFeedbackLoopEXT;
             }
-            // Always create images with storage flag to avoid needing re-creation in case of e.g
-            // compute clears This sacrifices a bit of performance but is less work. ExtendedUsage
-            // flag is also used.
-            usage |= vk::ImageUsageFlagBits::eStorage;
+            // ARM render targets acquire storage usage when first needed.
+            if (!info.props.arm_color_only) usage |= vk::ImageUsageFlagBits::eStorage;
         }
     } else {
         // Similarly to above, we specify storage usage. This is typically not supported by
@@ -686,6 +684,26 @@ Image::Image(const Vulkan::Instance& instance, Vulkan::Runtime& runtime_,
             format_features = FormatFeatureFlags(usage_flags);
         } else {
             format_info.usage = usage_flags;
+        }
+    }
+    if (instance.GetVendorID() == 0x13b5 && info.props.is_block &&
+        image_format_properties.result == vk::Result::eErrorFormatNotSupported &&
+        (flags & vk::ImageCreateFlagBits::eExtendedUsage)) {
+        // Retain the compressed format. Drop only optional usage/flags and
+        // keep the create info identical to the successful capability query.
+        auto retry = format_info;
+        retry.flags &= ~vk::ImageCreateFlagBits::eExtendedUsage;
+        auto answer = instance.GetPhysicalDevice().getImageFormatProperties2(retry);
+        if (answer.result == vk::Result::eErrorFormatNotSupported &&
+            (retry.usage & vk::ImageUsageFlagBits::eStorage)) {
+            retry.usage &= ~vk::ImageUsageFlagBits::eStorage;
+            answer = instance.GetPhysicalDevice().getImageFormatProperties2(retry);
+        }
+        if (answer.result == vk::Result::eSuccess) {
+            flags = retry.flags;
+            usage_flags = retry.usage;
+            format_features = FormatFeatureFlags(usage_flags);
+            image_format_properties = answer;
         }
     }
     if (image_format_properties.result == vk::Result::eErrorFormatNotSupported) {

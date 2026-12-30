@@ -1,6 +1,7 @@
 //  SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 //  SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "video_core/renderer_vulkan/tlou_host_sets.h"
 #include "gow3_graphics.h"
 #include "common/assert.h"
 #include "core/emulator_settings.h"
@@ -67,7 +68,7 @@ void FsrPass::Create(vk::Device device, VmaAllocator allocator, u32 num_images) 
 
     descriptor_set_layout =
         Check<"create fsr descriptor set layout">(device.createDescriptorSetLayoutUnique({
-            .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptor,
+            .flags = Vulkan::TlouHostSets::Flags(),
             .bindingCount = layoutBindings.size(),
             .pBindings = layoutBindings.data(),
         }));
@@ -86,7 +87,7 @@ void FsrPass::Create(vk::Device device, VmaAllocator allocator, u32 num_images) 
     ASSERT(cs_rcas_module);
     SetObjectName(device, cs_rcas_module, "fsr.comp [RCAS]");
 
-    pipeline_layout = Check<"fsp pipeline layout">(device.createPipelineLayoutUnique({
+    pipeline_layout = Check<"fsp pipeline layout">(Vulkan::TlouHostSets::Layout(device, {
         .setLayoutCount = 1,
         .pSetLayouts = &descriptor_set_layout.get(),
         .pushConstantRangeCount = 1,
@@ -239,7 +240,7 @@ vk::ImageView FsrPass::Render(vk::CommandBuffer cmdbuf, vk::ImageView input,
             }};
 
             cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, easu_pipeline.get());
-            cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, pipeline_layout.get(), 0,
+            Vulkan::TlouHostSets::Write(cmdbuf, vk::PipelineBindPoint::eCompute, pipeline_layout.get(), 0,
                                         set_writes);
             cmdbuf.pushConstants(pipeline_layout.get(), vk::ShaderStageFlagBits::eCompute, 0,
                                  sizeof(FSRConstants), &consts);
@@ -314,7 +315,7 @@ vk::ImageView FsrPass::Render(vk::CommandBuffer cmdbuf, vk::ImageView input,
             }};
 
             cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, rcas_pipeline.get());
-            cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, pipeline_layout.get(), 0,
+            Vulkan::TlouHostSets::Write(cmdbuf, vk::PipelineBindPoint::eCompute, pipeline_layout.get(), 0,
                                         set_writes);
             cmdbuf.pushConstants(pipeline_layout.get(), vk::ShaderStageFlagBits::eCompute, 0,
                                  sizeof(FSRConstants), &consts);
@@ -370,7 +371,7 @@ vk::ImageView FsrPass::Render(vk::CommandBuffer cmdbuf, vk::ImageView input,
         }};
 
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, easu_pipeline.get());
-        cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, pipeline_layout.get(), 0,
+        Vulkan::TlouHostSets::Write(cmdbuf, vk::PipelineBindPoint::eCompute, pipeline_layout.get(), 0,
                                     set_writes);
         cmdbuf.pushConstants(pipeline_layout.get(), vk::ShaderStageFlagBits::eCompute, 0,
                              sizeof(FSRConstants), &consts);

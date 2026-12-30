@@ -1,6 +1,7 @@
 //  SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 //  SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "video_core/renderer_vulkan/tlou_host_sets.h"
 #include "video_core/renderer_vulkan/host_passes/pp_pass.h"
 
 #include "common/assert.h"
@@ -26,7 +27,7 @@ void PostProcessingPass::Create(vk::Device device, const vk::Format surface_form
     };
 
     const vk::DescriptorSetLayoutCreateInfo desc_layout_ci{
-        .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
+        .flags = Vulkan::TlouHostSets::Flags(),
         .bindingCount = static_cast<u32>(bindings.size()),
         .pBindings = bindings.data(),
     };
@@ -69,7 +70,7 @@ void PostProcessingPass::Create(vk::Device device, const vk::Format surface_form
     };
 
     pipeline_layout =
-        Check<"create pp pipeline layout">(device.createPipelineLayoutUnique(layout_info));
+        Check<"create pp pipeline layout">(Vulkan::TlouHostSets::Layout(device, layout_info));
 
     const std::array pp_color_formats{
         surface_format,
@@ -250,7 +251,7 @@ void PostProcessingPass::Render(vk::CommandBuffer cmdbuf, vk::ImageView input,
                              },
                          });
 
-    cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, *pipeline_layout, 0, set_writes);
+    Vulkan::TlouHostSets::Write(cmdbuf, vk::PipelineBindPoint::eGraphics, *pipeline_layout, 0, set_writes);
     cmdbuf.pushConstants(*pipeline_layout, vk::ShaderStageFlagBits::eFragment, 0, sizeof(Settings),
                          &settings);
 

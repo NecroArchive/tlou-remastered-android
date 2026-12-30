@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "video_core/renderer_vulkan/tlou_host_sets.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -61,7 +62,7 @@ TileManager::TileManager(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
     }};
 
     const vk::DescriptorSetLayoutCreateInfo desc_layout_ci = {
-        .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
+        .flags = Vulkan::TlouHostSets::Flags(),
         .bindingCount = static_cast<u32>(bindings.size()),
         .pBindings = bindings.data(),
     };
@@ -78,7 +79,7 @@ TileManager::TileManager(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
         .pushConstantRangeCount = 0U,
         .pPushConstantRanges = nullptr,
     };
-    auto [layout_result, layout] = device.createPipelineLayoutUnique(layout_info);
+    auto [layout_result, layout] = Vulkan::TlouHostSets::Layout(device, layout_info);
     ASSERT_MSG(layout_result == vk::Result::eSuccess, "Failed to create pipeline layout: {}",
                vk::to_string(layout_result));
     pl_layout = std::move(layout);
@@ -242,7 +243,7 @@ void TileManager::RecordTilingDispatch(vk::Pipeline pipeline, const vk::Descript
                 .pBufferInfo = &params,
             },
         }};
-        cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, layout, 0, set_writes);
+        Vulkan::TlouHostSets::Write(cmdbuf, vk::PipelineBindPoint::eCompute, layout, 0, set_writes);
         if (dim_x <= max_x) {
             cmdbuf.dispatch(dim_x, 1, 1);
         } else {

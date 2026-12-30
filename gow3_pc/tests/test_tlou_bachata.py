@@ -134,5 +134,107 @@ int main(){
         self.assertIn('if (cpu_output) return {VK_QUEUE_FAMILY_IGNORED',s)
 
 
+    def test_upload_leases(self):
+        s=(VK/'vk_staging_buffer_pool.cpp').read_text()
+        lease=s[s.index('template<class Retired>'):s.index('u64 RoundAllocationSize')]
+        run('#include <cassert>\nusing u64=unsigned long long;\n'+lease+r"""
+int main(){
+    for(u64 now=1;now<=128;++now)
+        for(u64 prev=0;prev<131;++prev)
+            for(u64 known=0;known<now;++known) {
+                int calls=0;
+                bool hit=CanLeaseBlock(prev,now,[&](u64 t){
+                    assert(t && t<now); ++calls; return t<=known;
+                });
+                assert(hit==(prev==now || prev<=known));
+                assert(calls==int(prev>0 && prev<now));
+            }
+}
+""")
+
+    def test_host_pool_retirement(self):
+        s=(VK/'tlou_host_sets.h').read_text()
+        body=s[s.index('namespace Vulkan::TlouHostSets'):]
+        run(r"""
+#include <cassert>
+#include <algorithm>
+#include <map>
+#include <mutex>
+#include <span>
+#include <vector>
+#include <cstdint>
+#include <memory>
+#define ASSERT_MSG(expr,...) assert(expr)
+#define ASSERT(expr) assert(expr)
+using VkPipelineLayout=int;
+using VkCommandBuffer=int;
+namespace vk {
+using PipelineLayout=int;
+using PipelineBindPoint=int;
+using DescriptorSetLayout=int;
+using DescriptorSet=int;
+using DescriptorPool=int;
+template<class T>using ArrayProxy=std::span<T>;
+enum class DescriptorSetLayoutCreateFlagBits{ePushDescriptorKHR=1};
+using DescriptorSetLayoutCreateFlags=DescriptorSetLayoutCreateFlagBits;
+enum class DescriptorType {eUniformBuffer,eStorageBuffer,eSampler,eSampledImage,eCombinedImageSampler,eStorageImage};
+enum class Result{eSuccess,eErrorOutOfPoolMemory,eErrorFragmentedPool};
+struct PipelineLayoutCreateInfo{unsigned setLayoutCount;const int *pSetLayouts;};
+struct DescriptorPoolSize{DescriptorType type;unsigned n;};
+struct WriteDescriptorSet{int dstSet;};
+struct DescriptorPoolCreateInfo{unsigned maxSets,poolSizeCount;const DescriptorPoolSize* pPoolSizes;};
+struct DescriptorSetAllocateInfo{int descriptorPool;unsigned descriptorSetCount;const int *pSetLayouts;};
+template<class T>struct Ret{Result result;T value;};
+int nextPool=0,bindings=0,updates=0,pushes=0;
+std::map<int,int> used;
+struct Device {
+    Device& operator=(std::nullptr_t){return *this;}
+    auto createPipelineLayoutUnique(PipelineLayoutCreateInfo ci){
+        return Ret<std::unique_ptr<int>>{Result::eSuccess,std::make_unique<int>(*ci.pSetLayouts+1)};
+    }
+    auto createDescriptorPool(DescriptorPoolCreateInfo){return Ret<int>{Result::eSuccess,++nextPool};}
+    void destroyDescriptorPool(int p){assert(used.erase(p)==1);}
+    Result resetDescriptorPool(int p){used[p]=0;return Result::eSuccess;}
+    Result allocateDescriptorSets(const DescriptorSetAllocateInfo* i,int* set){
+        auto& n=used[i->descriptorPool]; if(n>=2)return Result::eErrorOutOfPoolMemory;
+        assert(*i->pSetLayouts==4);*set=i->descriptorPool*10+(++n); return Result::eSuccess;
+    }
+    void updateDescriptorSets(std::span<const WriteDescriptorSet> ws,std::span<int>){
+        for(auto& w:ws)assert(w.dstSet>0);++updates;
+    }
+};
+struct CommandBuffer {
+    int id;
+    explicit operator VkCommandBuffer()const{return id;}
+    void pushDescriptorSetKHR(int,int,unsigned,std::span<const WriteDescriptorSet>){++pushes;}
+    void bindDescriptorSets(int,int,unsigned,unsigned,const int* set,unsigned,std::nullptr_t){assert(*set);++bindings;}
+};
+}
+"""+body+r"""
+int main(){
+    namespace h=Vulkan::TlouHostSets;
+    int layout=4;
+    vk::WriteDescriptorSet input[2]{};
+    h::Write({1},0,5,0,input);
+    assert(vk::pushes==1 && !vk::nextPool);
+    h::native=false;auto pl=h::Layout(h::device,{1,&layout});
+    for(int i=0;i<5;++i)h::Write({1},0,*pl.value,0,input);
+    h::Write({2},0,5,0,input);
+    assert(vk::bindings==6 && vk::updates==6 && vk::used.size()==4 && !input[0].dstSet);
+    h::Recycle({1});assert(vk::used[4]==1 && !vk::used[1] && !vk::used[2] && !vk::used[3]);
+    for(int i=0;i<6;++i)h::Write({1},0,5,0,input);
+    assert(vk::nextPool==4 && vk::used[4]==1);
+    h::Clear();assert(vk::used.empty() && h::layouts.empty() && h::arenas.empty() && h::native);
+}
+""")
+
+    def test_no_unguarded_host_push(self):
+        for p in VK.parent.rglob('*.cpp'):
+            if p.name!='vk_pipeline_common.cpp':
+                self.assertNotIn('.pushDescriptorSetKHR(',p.read_text(),str(p))
+        self.assertIn('TlouHostSets::Recycle(current_cmdbuf)',(VK/'vk_scheduler.cpp').read_text())
+        self.assertIn('pull_step_attributes',(VK.parent.parent/'shader_recompiler/frontend/translate/translate.cpp').read_text())
+
+
 if __name__ == '__main__':
     unittest.main()

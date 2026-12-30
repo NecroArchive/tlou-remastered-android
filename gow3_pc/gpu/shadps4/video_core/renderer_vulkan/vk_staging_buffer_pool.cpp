@@ -16,6 +16,7 @@
 #include "core/devtools/widget/gpu_memory.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
+#include <optional>
 #include "video_core/renderer_vulkan/vk_staging_buffer_pool.h"
 
 namespace Vulkan {
@@ -44,6 +45,11 @@ const u64 low_memory_idle_limit = [] {
 }();
 constexpr u64 LARGE_MIN_GRANULARITY = 64_KB;
 constexpr u64 BLOCK_SIZE = 16_MB;
+
+template<class Retired>
+bool CanLeaseBlock(u64 previous, u64 current, Retired retired) {
+    return !previous || previous == current || (previous < current && retired(previous));
+}
 
 u64 RoundAllocationSize(u64 size) {
     const u64 step = std::max(std::bit_floor(size) / 4, LARGE_MIN_GRANULARITY);
@@ -165,10 +171,23 @@ StagingBufferRef StagingBufferPool::RequestFromRing(Ring& ring, u64 size, u64 al
     u64 best_offset{};
     // Fill older device-local blocks first, allowing burst-allocated tail blocks
     // to become idle and safely eligible for reclamation.
-    const size_t start = type == MemoryType::DeviceLocal ? 0 : ring.current;
+    // Keep ARM uploads and scratch in one submission generation per block.
+    // Reserve still protects ranges within the current, unsubmitted generation.
+    const bool rotate = instance.GetVendorID() == 0x13b5 &&
+        (type == MemoryType::HostUncached || type == MemoryType::DeviceLocal);
+    const u64 generation = rotate ? scheduler.CurrentTick() : 0;
+    if (rotate && ring.last_generation != generation) {
+        if (!ring.blocks.empty()) ring.current = (ring.current + 1) % ring.blocks.size();
+        ring.last_generation = generation;
+    }
+    std::optional<StagingCompletion> completion;
+    if (rotate) completion.emplace(scheduler);
+    const size_t start = !rotate && type == MemoryType::DeviceLocal ? 0 : ring.current;
     for (size_t i = 0; i < ring.blocks.size(); ++i) {
         const size_t index = (start + i) % ring.blocks.size();
         Block* block = &ring.blocks[index];
+        if (rotate && !CanLeaseBlock(block->buffer->LastTick(), generation,
+                                    [&](u64 tick) { return completion->IsFree(tick); })) continue;
         if (const auto offset = block->buffer->Reserve(size, alignment, false)) {
             ring.current = index;
             best = block;

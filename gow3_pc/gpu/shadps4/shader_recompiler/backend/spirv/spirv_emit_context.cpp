@@ -347,6 +347,8 @@ void EmitContext::DefineInputs() {
             break;
         }
         for (const auto& attrib : fetch_shader->attributes) {
+            if (profile.pull_step_attributes && (attrib.instance_data == 1 || attrib.instance_data == 2))
+                continue;
             ASSERT(attrib.semantic < IR::NumParams);
             const auto sharp = attrib.GetSharp(info);
             const Id type{GetAttributeType(*this, sharp.GetNumberFmt())[4]};

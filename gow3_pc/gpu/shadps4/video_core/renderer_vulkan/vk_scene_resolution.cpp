@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+#include "video_core/renderer_vulkan/tlou_host_sets.h"
 #include "video_core/renderer_vulkan/vk_scene_resolution.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
@@ -275,7 +276,7 @@ void SceneTargets::Resample(vk::Image src, vk::Image dst, const VideoCore::Image
                                    .descriptorType = vk::DescriptorType::eSampledImage,
                                    .pImageInfo = &infos[1]},
         };
-        cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, layout, 0,
+        Vulkan::TlouHostSets::Write(cmd, vk::PipelineBindPoint::eGraphics, layout, 0,
                                  vk::ArrayProxy<const vk::WriteDescriptorSet>(
                                      stencil ? 2u : 1u, writes.data()));
         cmd.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline);
@@ -318,12 +319,12 @@ void SceneTargets::CreateResampleResources() {
                                        vk::ShaderStageFlagBits::eFragment},
     };
     resample_set_layout = Check(device.createDescriptorSetLayoutUnique({
-        .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
+        .flags = Vulkan::TlouHostSets::Flags(),
         .bindingCount = u32(bindings.size()), .pBindings = bindings.data(),
     }));
     const auto set_layout = *resample_set_layout;
     const vk::PushConstantRange push{vk::ShaderStageFlagBits::eFragment, 0, sizeof(u32)};
-    resample_layout = Check(device.createPipelineLayoutUnique({
+    resample_layout = Check(Vulkan::TlouHostSets::Layout(device, {
         .setLayoutCount = 1, .pSetLayouts = &set_layout,
         .pushConstantRangeCount = 1, .pPushConstantRanges = &push,
     }));

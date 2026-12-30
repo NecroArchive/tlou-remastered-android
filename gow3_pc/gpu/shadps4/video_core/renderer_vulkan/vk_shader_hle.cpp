@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "video_core/renderer_vulkan/tlou_host_sets.h"
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -71,14 +72,14 @@ static bool MultiCopy(Rasterizer& rasterizer, const VideoCore::Buffer* src,
                            .stageFlags = vk::ShaderStageFlagBits::eCompute};
         }
         p.set_layout = Check(device.createDescriptorSetLayoutUnique({
-            .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
+            .flags = Vulkan::TlouHostSets::Flags(),
             .bindingCount = static_cast<u32>(bindings.size()),
             .pBindings = bindings.data(),
         }));
         const vk::PushConstantRange range{.stageFlags = vk::ShaderStageFlagBits::eCompute,
                                           .offset = 0,
                                           .size = sizeof(u32)};
-        p.layout = Check(device.createPipelineLayoutUnique({
+        p.layout = Check(Vulkan::TlouHostSets::Layout(device, {
             .setLayoutCount = 1,
             .pSetLayouts = &*p.set_layout,
             .pushConstantRangeCount = 1,
@@ -135,7 +136,7 @@ static bool MultiCopy(Rasterizer& rasterizer, const VideoCore::Buffer* src,
                          .pBufferInfo = &infos[i]};
         }
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, *pipe.pipeline);
-        cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *pipe.layout, 0, writes);
+        Vulkan::TlouHostSets::Write(cmdbuf, vk::PipelineBindPoint::eCompute, *pipe.layout, 0, writes);
         cmdbuf.pushConstants(*pipe.layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(count),
                              &count);
         cmdbuf.dispatch(count, 1, 1);

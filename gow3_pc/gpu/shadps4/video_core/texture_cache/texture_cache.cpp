@@ -1152,6 +1152,8 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
         cached.size == info.guest_size && cached.extent == info.size &&
         cached.format == info.pixel_format && cached.type == info.type &&
         cached.exact_fmt == exact_fmt && cached.binding == desc.type &&
+        !(desc.type == BindingType::Storage && cached.image_id &&
+          slot_images[cached.image_id].info.props.arm_color_only) &&
         cached.levels == info.resources.levels && cached.layers == info.resources.layers &&
         !Gow3Toggle::Disabled(Gow3Toggle::FindImageCache)) {
         Image& image = slot_images[cached.image_id];
@@ -1234,9 +1236,32 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
             LOG_WARNING(Render_Vulkan, "Image overlap resolve failed");
         }
     }
+    // ExpandImage preserves current GPU contents and forces stale views to
+    // rebind. Keep image identity rules for depth, MSAA and compressed layouts.
+    if (image_id && desc.type == BindingType::Storage &&
+        slot_images[image_id].info.props.arm_color_only) {
+        // FindImage already holds mutex. Resolve pending CPU and alias writes
+        // under the same lock, without recursively calling UpdateImage.
+        TrackImage(image_id);
+        TouchImage(slot_images[image_id]);
+        RefreshImage(slot_images[image_id]);
+        SynchronizeAlias(image_id);
+        auto upgraded = slot_images[image_id].info;
+        upgraded.props.arm_color_only = 0;
+        const auto prior_alias = slot_images[image_id].alias_generation;
+        const auto modified = slot_images[image_id].flags & ImageFlagBits::GpuModified;
+        image_id = ExpandImage(upgraded, image_id);
+        slot_images[image_id].alias_generation = prior_alias;
+        slot_images[image_id].flags |= modified;
+    }
     // Create and register a new image
     if (!image_id) {
-        image_id = slot_images.insert(instance, runtime, slot_image_views, info);
+        auto allocation = info;
+        allocation.props.arm_color_only = Vulkan::TlouPanvk::Bachata(instance.GetVendorID()) &&
+            desc.type == BindingType::RenderTarget && !info.props.is_block &&
+            !info.props.is_depth && !info.props.is_volume && info.num_samples == 1 &&
+            info.type == AmdGpu::ImageType::Color2D && info.num_bits <= 32;
+        image_id = slot_images.insert(instance, runtime, slot_image_views, allocation);
         RegisterImage(image_id);
     }
 

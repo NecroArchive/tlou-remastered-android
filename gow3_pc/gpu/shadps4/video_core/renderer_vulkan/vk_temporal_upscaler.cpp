@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+#include "video_core/renderer_vulkan/tlou_host_sets.h"
 #include "video_core/renderer_vulkan/vk_temporal_upscaler.h"
 #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
 #include "video_core/renderer_vulkan/motion_history.h"
@@ -615,14 +616,14 @@ void TemporalUpscaler::CreatePipelines() {
                            .stageFlags = vk::ShaderStageFlagBits::eCompute};
         }
         layout = Check(device.createDescriptorSetLayoutUnique({
-            .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
+            .flags = Vulkan::TlouHostSets::Flags(),
             .bindingCount = count,
             .pBindings = bindings.data(),
         }));
         const vk::PushConstantRange push{.stageFlags = vk::ShaderStageFlagBits::eCompute,
                                          .offset = 0,
                                          .size = push_size};
-        pipeline_layout = Check(device.createPipelineLayoutUnique({
+        pipeline_layout = Check(Vulkan::TlouHostSets::Layout(device, {
             .setLayoutCount = 1,
             .pSetLayouts = &*layout,
             .pushConstantRangeCount = 1,
@@ -652,14 +653,14 @@ void TemporalUpscaler::CreatePipelines() {
                            .stageFlags = vk::ShaderStageFlagBits::eCompute};
         }
         merge_desc_layout = Check(device.createDescriptorSetLayoutUnique({
-            .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
+            .flags = Vulkan::TlouHostSets::Flags(),
             .bindingCount = u32(bindings.size()),
             .pBindings = bindings.data(),
         }));
         const vk::PushConstantRange push{.stageFlags = vk::ShaderStageFlagBits::eCompute,
                                          .offset = 0,
                                          .size = sizeof(u32)};
-        merge_pipeline_layout = Check(device.createPipelineLayoutUnique({
+        merge_pipeline_layout = Check(Vulkan::TlouHostSets::Layout(device, {
             .setLayoutCount = 1,
             .pSetLayouts = &*merge_desc_layout,
             .pushConstantRangeCount = 1,
@@ -681,10 +682,10 @@ void TemporalUpscaler::CreatePipelines() {
                 .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute};
         }
         taa_desc_layout = Check(device.createDescriptorSetLayoutUnique({
-            .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
+            .flags = Vulkan::TlouHostSets::Flags(),
             .bindingCount = u32(bindings.size()), .pBindings = bindings.data()}));
         const vk::PushConstantRange push{vk::ShaderStageFlagBits::eCompute, 0, 64};
-        taa_pipeline_layout = Check(device.createPipelineLayoutUnique({
+        taa_pipeline_layout = Check(Vulkan::TlouHostSets::Layout(device, {
             .setLayoutCount = 1, .pSetLayouts = &*taa_desc_layout,
             .pushConstantRangeCount = 1, .pPushConstantRanges = &push}));
         taa_sampler = Check(device.createSamplerUnique({
@@ -762,7 +763,7 @@ void TemporalUpscaler::RecordTaa(vk::CommandBuffer cmdbuf, vk::ImageView color,
             std::printf("TAA diagnostic: reset=%u jitter=%.6f,%.6f mode=%u\n",
                         params.reset, jitter[0], jitter[1], params.pad);
     }
-    cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *taa_pipeline_layout, 0, writes);
+    Vulkan::TlouHostSets::Write(cmdbuf, vk::PipelineBindPoint::eCompute, *taa_pipeline_layout, 0, writes);
     cmdbuf.pushConstants(*taa_pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0,
                          sizeof(params), &params);
     cmdbuf.dispatch((out_width + 7) / 8, (out_height + 7) / 8, 1);
@@ -784,7 +785,7 @@ void TemporalUpscaler::RecordTaa(vk::CommandBuffer cmdbuf, vk::ImageView color,
             sharpen_writes[i] = {.dstBinding = i, .descriptorCount = 1,
                 .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &sharpen_infos[i]};
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, *taa_sharpen_pipeline);
-        cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute,
+        Vulkan::TlouHostSets::Write(cmdbuf, vk::PipelineBindPoint::eCompute,
                                     *taa_sharpen_pipeline_layout, 0, sharpen_writes);
         cmdbuf.pushConstants(*taa_sharpen_pipeline_layout, vk::ShaderStageFlagBits::eCompute,
                              0, sizeof(strength), &strength);
@@ -874,7 +875,7 @@ void TemporalUpscaler::ExtraSharpen(vk::CommandBuffer cmdbuf, vk::Image target, 
             .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &infos[i]};
     cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute,
                         ldr ? *taa_sharpen_ldr_pipeline : *taa_sharpen_pipeline);
-    cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *taa_sharpen_pipeline_layout, 0,
+    Vulkan::TlouHostSets::Write(cmdbuf, vk::PipelineBindPoint::eCompute, *taa_sharpen_pipeline_layout, 0,
                                 writes);
     cmdbuf.pushConstants(*taa_sharpen_pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0,
                          sizeof(extra), &extra);
@@ -1039,7 +1040,7 @@ bool TemporalUpscaler::RecordReactive(vk::ImageView color_view) {
              .pImageInfo = &mask_info},
         }};
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
-        cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, layout, 0,
+        Vulkan::TlouHostSets::Write(cmdbuf, vk::PipelineBindPoint::eCompute, layout, 0,
                                     writes);
         cmdbuf.pushConstants(layout, vk::ShaderStageFlagBits::eCompute, 0,
                              sizeof(params), params.data());
@@ -1304,7 +1305,7 @@ void TemporalUpscaler::Run() {
                          : debug_view == Gow3Settings::DebugMotion ? 2
                                                                  : 0;
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, *merge_pipeline);
-        cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *merge_pipeline_layout, 0,
+        Vulkan::TlouHostSets::Write(cmdbuf, vk::PipelineBindPoint::eCompute, *merge_pipeline_layout, 0,
                                     writes);
         cmdbuf.pushConstants(*merge_pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0,
                              sizeof(mode), &mode);

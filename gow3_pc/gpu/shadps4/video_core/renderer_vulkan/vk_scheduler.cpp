@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2025 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "video_core/renderer_vulkan/tlou_host_sets.h"
 #include "tlou_panvk.h"
 #include "common/arch.h"
 #include "gow3_profiler.h"
@@ -908,6 +909,7 @@ void Scheduler::AllocateWorkerCommandBuffers() {
     };
 
     current_cmdbuf = command_pool.Commit();
+    TlouHostSets::Recycle(current_cmdbuf);
     Check(current_cmdbuf.begin(begin_info));
     BeginDriverProbe();
     ++record_serial; // gow3: a new command buffer binds nothing (RecordSerial)

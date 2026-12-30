@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+#include "video_core/renderer_vulkan/tlou_host_sets.h"
 #include <algorithm>
 #include "video_core/renderer_vulkan/vk_camera_motion.h"
 #include "shader_recompiler/runtime_info.h"
@@ -105,14 +106,14 @@ CameraMotion::CameraMotion(const Instance& instance_, Scheduler& scheduler_,
              .stageFlags = vk::ShaderStageFlagBits::eCompute},
         }};
         motion_desc_layout = Check(device.createDescriptorSetLayoutUnique({
-            .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
+            .flags = Vulkan::TlouHostSets::Flags(),
             .bindingCount = static_cast<u32>(motion_bindings.size()),
             .pBindings = motion_bindings.data(),
         }));
         const vk::PushConstantRange range{.stageFlags = vk::ShaderStageFlagBits::eCompute,
                                           .offset = 0,
                                           .size = sizeof(PushConstants)};
-        motion_pipeline_layout = Check(device.createPipelineLayoutUnique({
+        motion_pipeline_layout = Check(Vulkan::TlouHostSets::Layout(device, {
             .setLayoutCount = 1,
             .pSetLayouts = &*motion_desc_layout,
             .pushConstantRangeCount = 1,
@@ -150,7 +151,7 @@ CameraMotion::CameraMotion(const Instance& instance_, Scheduler& scheduler_,
          .stageFlags = vk::ShaderStageFlagBits::eCompute},
     }};
     desc_layout = Check(device.createDescriptorSetLayoutUnique({
-        .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
+        .flags = Vulkan::TlouHostSets::Flags(),
         .bindingCount = static_cast<u32>(bindings.size()),
         .pBindings = bindings.data(),
     }));
@@ -159,7 +160,7 @@ CameraMotion::CameraMotion(const Instance& instance_, Scheduler& scheduler_,
         .offset = 0,
         .size = sizeof(PushConstants),
     };
-    pipeline_layout = Check(device.createPipelineLayoutUnique({
+    pipeline_layout = Check(Vulkan::TlouHostSets::Layout(device, {
         .setLayoutCount = 1,
         .pSetLayouts = &*desc_layout,
         .pushConstantRangeCount = 1,
@@ -271,7 +272,7 @@ void CameraMotion::RecordMotion(vk::CommandBuffer cmdbuf, vk::ImageView depth_vi
          .pImageInfo = &object_info},
     }};
     cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, *motion_pipeline);
-    cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *motion_pipeline_layout, 0,
+    Vulkan::TlouHostSets::Write(cmdbuf, vk::PipelineBindPoint::eCompute, *motion_pipeline_layout, 0,
                                 writes);
     cmdbuf.pushConstants(*motion_pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0,
                          sizeof(push), &push);
@@ -395,7 +396,7 @@ void CameraMotion::RecordVelocity(vk::CommandBuffer cmdbuf, vk::ImageView depth_
          .pImageInfo = &velocity_info},
     }};
     cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, *motion_pipeline);
-    cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *motion_pipeline_layout, 0,
+    Vulkan::TlouHostSets::Write(cmdbuf, vk::PipelineBindPoint::eCompute, *motion_pipeline_layout, 0,
                                 writes);
     cmdbuf.pushConstants(*motion_pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0,
                          sizeof(push), &push);
@@ -536,7 +537,7 @@ void CameraMotion::Overlay(VideoCore::ImageId frame) {
     }};
     const auto cmdbuf = scheduler.CommandBuffer();
     cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, *overlay_pipeline);
-    cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *pipeline_layout, 0, writes);
+    Vulkan::TlouHostSets::Write(cmdbuf, vk::PipelineBindPoint::eCompute, *pipeline_layout, 0, writes);
     cmdbuf.pushConstants(*pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push),
                          &push);
     // The previous frame buffer was written by the last dispatch.

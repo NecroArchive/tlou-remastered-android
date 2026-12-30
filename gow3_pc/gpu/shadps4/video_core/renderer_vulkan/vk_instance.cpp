@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "video_core/renderer_vulkan/tlou_host_sets.h"
 #include "tlou_panvk.h"
 #include <cstdio>
 #include <algorithm>
@@ -336,6 +337,7 @@ Instance::Instance(const Frontend::WindowSystemInfo& window_info, s32 physical_d
 Instance::~Instance() {
     ImGui::Core::Shutdown(GetDevice());
     VideoCore::FlushImageReaper();
+    TlouHostSets::Clear();
     vmaDestroyAllocator(allocator);
 }
 
@@ -481,7 +483,11 @@ bool Instance::CreateDevice() {
 #else
     require(add_extension(VK_KHR_SWAPCHAIN_EXTENSION_NAME), VK_KHR_SWAPCHAIN_EXTENSION_NAME);
 #endif
-    require(add_extension(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME), VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
+    const bool native_push = add_extension(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
+    if (!native_push) {
+        require(properties.vendorID == 0x13b5, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
+        push_descriptor_props.maxPushDescriptors = 0;
+    }
     const auto& div = feature_chain.get<vk::PhysicalDeviceVertexAttributeDivisorFeatures>();
     const auto route = ChooseDivisorRoute(div.vertexAttributeInstanceRateDivisor,
         has(VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME),
@@ -1033,6 +1039,11 @@ bool Instance::CreateDevice() {
     device = std::move(dev);
 
     VULKAN_HPP_DEFAULT_DISPATCHER.init(*device);
+    TlouHostSets::device = *device;
+    TlouHostSets::native = MaxPushDescriptors() != 0;
+    if (properties.vendorID == 0x13b5)
+        std::fprintf(stderr, "TLOU R6 ARM hostPush=%u divisor=%u BC=%u\n",
+                     MaxPushDescriptors(), unsigned(vertex_divisor), unsigned(features.textureCompressionBC));
     pipeline_binaries =
         InitializePipelineBinaryCache(*device, pipeline_binaries, pipeline_binary_global_key);
     if (Dlss* dlss = Dlss::Get()) {

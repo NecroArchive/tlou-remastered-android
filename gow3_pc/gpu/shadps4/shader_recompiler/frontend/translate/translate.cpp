@@ -1174,7 +1174,35 @@ void Translator::EmitFetch(const GcnInst& inst) {
         file.WriteRaw<u8>(code, fetch_data->size);
     }
 
+    // Read guest step-rate IDs before fetch destinations can overwrite v1/v2.
+    // The vertex prologue already handles a zero step rate and base instance.
+    const auto step0 = profile.pull_step_attributes ? ir.GetVectorReg(IR::VectorReg{1}) : ir.Imm32(0u);
+    const auto step1 = profile.pull_step_attributes ? ir.GetVectorReg(IR::VectorReg{2}) : ir.Imm32(0u);
     for (const auto& attrib : fetch_data->attributes) {
+        if (profile.pull_step_attributes &&
+            (attrib.instance_data == 1 || attrib.instance_data == 2)) {
+            const IR::ScalarReg base{attrib.sgpr_base};
+            const auto ptr = ir.CompositeConstruct(ir.GetUserData(base), ir.GetUserData(base+1));
+            const auto word = [&](u32 i) {
+                return ir.ReadConst(ptr, ir.Imm32(u32(attrib.dword_offset) + i));
+            };
+            const auto sharp = ir.CompositeConstruct(word(0),word(1),word(2),word(3));
+            const auto index = attrib.instance_data == 1 ? step0 : step1;
+            const auto addr = ir.CompositeConstruct(index,ir.Imm32(0),ir.Imm32(0));
+            IR::BufferInstInfo flags{};
+            flags.typed.Assign(true);
+            flags.index_enable.Assign(true);
+            flags.inst_offset.Assign(attrib.inst_offset);
+            flags.inst_data_fmt.Assign(attrib.data_format ?
+                static_cast<AmdGpu::DataFormat>(attrib.data_format) : AmdGpu::DataFormat::FormatInvalid);
+            flags.inst_num_fmt.Assign(static_cast<AmdGpu::NumberFormat>(attrib.num_format));
+            flags.pc.Assign(pc);
+            const auto value = ir.LoadBufferFormat(sharp,addr,flags);
+            IR::VectorReg dst{attrib.dest_vgpr};
+            for (u32 i=0; i<attrib.num_elements; ++i)
+                ir.SetVectorReg(dst+i,IR::F32{ir.CompositeExtract(value,i)});
+            continue;
+        }
         const IR::Attribute attr{IR::Attribute::Param0 + attrib.semantic};
         IR::VectorReg dst_reg{attrib.dest_vgpr};
 

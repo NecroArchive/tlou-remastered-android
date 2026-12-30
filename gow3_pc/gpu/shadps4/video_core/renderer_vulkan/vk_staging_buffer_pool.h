@@ -58,6 +58,7 @@ private:
     struct Ring {
         std::vector<Block> blocks;
         size_t current = 0;
+        u64 last_generation{};
     };
 
     struct LargeBuffer {

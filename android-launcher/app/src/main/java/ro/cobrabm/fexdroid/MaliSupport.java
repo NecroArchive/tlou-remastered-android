@@ -20,6 +20,24 @@ final class MaliSupport {
         String name=label.toLowerCase(Locale.ROOT);
         return lib.contains("pan") || name.contains("panvk") || name.contains("panfrost");
     }
+    // The two official packages have the same library name. Never infer the
+    // profile from the display label or a substring of a third-party name.
+    static boolean bundled(File root, String path, String id) {
+        return path != null && new File(new File(root,id),"libvulkan_panfrost.so")
+            .getAbsolutePath().equals(path);
+    }
+    static boolean matchesLibrary(File library,String expected) throws java.io.IOException {
+        try (java.io.InputStream in=new java.io.FileInputStream(library)) {
+            java.security.MessageDigest digest=java.security.MessageDigest.getInstance("SHA-256");
+            byte[] buf=new byte[65536];
+            for(int n;(n=in.read(buf))!=-1;)digest.update(buf,0,n);
+            StringBuilder hex=new StringBuilder(64);
+            for(byte b:digest.digest())hex.append(String.format(Locale.ROOT,"%02x",b&255));
+            return expected.equals(hex.toString());
+        } catch(java.security.NoSuchAlgorithmException e) {
+            throw new java.io.IOException("SHA-256", e);
+        }
+    }
     static void configure(Map<String,String> env) {
         configure(env, false);
     }
@@ -28,7 +46,14 @@ final class MaliSupport {
         env.put("TLOU_VMA_BLOCK_MIB","128");
         env.put("GOW3_RESIDENCY_CHUNKS","0");
         env.put("PANVK_KBASE_GPU_SEMAPHORE_WAITS","0");
+        env.remove("TLOU_BACHATA_CSF");
+        env.remove("PANVK_KBASE_THREADED_SUBMIT");
         if (bachata) {
+            env.remove("PANVK_KBASE_SAFE_SUBMIT");
+            env.put("TLOU_BACHATA_CSF","1");
+            env.put("GOW3_FRAMES_AHEAD","1");
+            env.put("GOW3_ASYNC_SHADERS","0");
+            env.put("GOW3_PARALLEL_WARMUP","0");
             // The 3.2 ICD does not implement MineGraph's SAFE_SUBMIT option.
             env.put("PANVK_KBASE_THREADED_SUBMIT","0");
             return;

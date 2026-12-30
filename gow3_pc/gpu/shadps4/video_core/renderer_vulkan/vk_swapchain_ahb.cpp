@@ -4,6 +4,8 @@
 #ifdef __ANDROID__
 #include <android/hardware_buffer.h>
 #include <poll.h>
+#include <cstring>
+#include "tlou_panvk.h"
 #include <unistd.h>
 #include <chrono>
 #include <cstdio>
@@ -44,7 +46,9 @@ bool WaitSyncFile(int fd, int timeout_ms) {
     do {
         ready = poll(&pfd, 1, timeout_ms);
     } while (ready < 0 && errno == EINTR);
-    return ready > 0;
+    ASSERT_MSG(ready >= 0 && !(pfd.revents & (POLLNVAL | POLLERR | POLLHUP)),
+               "AHB release fence failed fd={} revents={}", fd, pfd.revents);
+    return ready > 0 && (pfd.revents & POLLIN);
 }
 
 } // namespace
@@ -52,15 +56,22 @@ bool WaitSyncFile(int fd, int timeout_ms) {
 Swapchain::Swapchain(const Instance& instance_, const Frontend::WindowSDL& window_)
     : instance{instance_}, window{window_} {
     image_count = BufferCount();
-    const vk::PhysicalDeviceExternalSemaphoreInfo semaphore_info{
-        .handleType = vk::ExternalSemaphoreHandleTypeFlagBits::eSyncFd,
-    };
-    const auto semaphore_props = instance.GetPhysicalDevice().getExternalSemaphoreProperties(semaphore_info);
-    ASSERT_MSG(
-        (semaphore_props.externalSemaphoreFeatures & vk::ExternalSemaphoreFeatureFlagBits::eExportable) &&
-            (semaphore_props.externalSemaphoreFeatures & vk::ExternalSemaphoreFeatureFlagBits::eImportable),
-        "The Vulkan driver cannot export and import sync-file semaphores (SYNC_FD): the AHB "
-        "swapchain cannot synchronize with the app");
+    fifo_mode = Gow3Settings::Get().vsync.load();
+    cpu_output = TlouPanvk::Bachata(instance.GetVendorID());
+    if (cpu_output) {
+        sync_import_ok = false;
+        std::fprintf(stderr, "TLOU R6 Bachata ordered CPU AHB buffers=%u\n", image_count);
+    } else {
+        const vk::PhysicalDeviceExternalSemaphoreInfo semaphore_info{
+            .handleType = vk::ExternalSemaphoreHandleTypeFlagBits::eSyncFd,
+        };
+        const auto semaphore_props = instance.GetPhysicalDevice().getExternalSemaphoreProperties(semaphore_info);
+        ASSERT_MSG(
+            (semaphore_props.externalSemaphoreFeatures & vk::ExternalSemaphoreFeatureFlagBits::eExportable) &&
+                (semaphore_props.externalSemaphoreFeatures & vk::ExternalSemaphoreFeatureFlagBits::eImportable),
+            "The Vulkan driver cannot export and import sync-file semaphores (SYNC_FD): the AHB "
+            "swapchain cannot synchronize with the app");
+    }
     if (Gow3Present::Client::Configured()) {
         if (!client.Connect(window.GetWidth(), window.GetHeight(), AhbFormat, image_count,
                             Gow3Settings::Get().vsync.load())) {
@@ -76,6 +87,8 @@ void Swapchain::UpdateVsync(bool interpolate) {
     // A synthetic and its real successor are often submitted within one
     // refresh. Wait for a compositor commit before attaching the successor.
     const bool fifo = interpolate || Gow3Settings::Get().vsync.load();
+    if (cpu_output && fifo != fifo_mode) StopWorker();
+    fifo_mode = fifo;
     if (client.Connected()) client.SetFifo(fifo);
 }
 
@@ -85,14 +98,17 @@ Swapchain::~Swapchain() {
 }
 
 std::pair<u32, u32> Swapchain::AcquireQueues() const {
+    if (cpu_output) return {VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED};
     return {VK_QUEUE_FAMILY_FOREIGN_EXT, instance.GetGraphicsQueueFamilyIndex()};
 }
 
 std::pair<u32, u32> Swapchain::ReleaseQueues() const {
+    if (cpu_output) return {VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED};
     return {instance.GetGraphicsQueueFamilyIndex(), VK_QUEUE_FAMILY_FOREIGN_EXT};
 }
 
 void Swapchain::Create(u32 width_, u32 height_) {
+    StopWorker(); // finish old jobs before changing size, even when minimized
     width = width_;
     height = height_;
     crop_offset = crop_extent = 0;
@@ -119,20 +135,22 @@ void Swapchain::Create(u32 width_, u32 height_) {
     present_ready.resize(image_count);
     for (u32 i = 0; i < image_count; ++i) {
         CreateBuffer(i);
-        auto [acquired_result, acquired] = device.createSemaphore({});
-        ASSERT_MSG(acquired_result == vk::Result::eSuccess, "Failed to create semaphore: {}",
-                   vk::to_string(acquired_result));
-        image_acquired[i] = acquired;
-        // The present-ready semaphore is exported as a sync file after its signal is submitted.
-        const vk::ExportSemaphoreCreateInfo export_info{
-            .handleTypes = vk::ExternalSemaphoreHandleTypeFlagBits::eSyncFd,
-        };
-        auto [ready_result, ready] = device.createSemaphore({.pNext = &export_info});
-        ASSERT_MSG(ready_result == vk::Result::eSuccess, "Failed to create exportable semaphore: {}",
-                   vk::to_string(ready_result));
-        present_ready[i] = ready;
-        SetObjectName(device, image_acquired[i], "AHB swapchain image_acquired {}", i);
-        SetObjectName(device, present_ready[i], "AHB swapchain present_ready {}", i);
+        if (!cpu_output) {
+            auto [acquired_result, acquired] = device.createSemaphore({});
+            ASSERT_MSG(acquired_result == vk::Result::eSuccess, "Failed to create semaphore: {}",
+                       vk::to_string(acquired_result));
+            image_acquired[i] = acquired;
+            // The present-ready semaphore is exported as a sync file after its signal is submitted.
+            const vk::ExportSemaphoreCreateInfo export_info{
+                .handleTypes = vk::ExternalSemaphoreHandleTypeFlagBits::eSyncFd,
+            };
+            auto [ready_result, ready] = device.createSemaphore({.pNext = &export_info});
+            ASSERT_MSG(ready_result == vk::Result::eSuccess, "Failed to create exportable semaphore: {}",
+                       vk::to_string(ready_result));
+            present_ready[i] = ready;
+            SetObjectName(device, image_acquired[i], "AHB swapchain image_acquired {}", i);
+            SetObjectName(device, present_ready[i], "AHB swapchain present_ready {}", i);
+        }
         free_queue.push_back(i);
         if (client.Connected() &&
             !client.SendBuffer(generation, i, width, height, AhbFormat, buffers[i].ahb)) {
@@ -148,16 +166,24 @@ void Swapchain::CreateBuffer(u32 index) {
     const vk::Device device = instance.GetDevice();
     Buffer& buffer = buffers[index];
 
-    const AHardwareBuffer_Desc desc{
+    AHardwareBuffer_Desc desc{
         .width = width,
         .height = height,
         .layers = 1,
         .format = AhbFormat,
         .usage = AhbUsage,
     };
-    const int allocated = AHardwareBuffer_allocate(&desc, &buffer.ahb);
+    if (cpu_output) desc.usage = AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN |
+        AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY;
+    int allocated = AHardwareBuffer_allocate(&desc, &buffer.ahb);
+    if (allocated && cpu_output) {
+        desc.usage = AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN | AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE;
+        allocated = AHardwareBuffer_allocate(&desc, &buffer.ahb);
+    }
     ASSERT_MSG(allocated == 0 && buffer.ahb, "AHardwareBuffer_allocate {}x{} failed: {}", width,
                height, allocated);
+
+    if (cpu_output) return CreateLocal(buffer);
 
     auto [props_result, props_chain] = device.getAndroidHardwareBufferPropertiesANDROID<
         vk::AndroidHardwareBufferPropertiesANDROID, vk::AndroidHardwareBufferFormatPropertiesANDROID>(
@@ -258,6 +284,7 @@ void Swapchain::Recreate(u32 width_, u32 height_) {
 }
 
 void Swapchain::Destroy() {
+    StopWorker();
     vk::Device device = instance.GetDevice();
     const auto wait_result = device.waitIdle();
     if (wait_result != vk::Result::eSuccess) {
@@ -266,8 +293,13 @@ void Swapchain::Destroy() {
     }
     for (Buffer& buffer : buffers) {
         device.destroyImageView(buffer.view);
-        device.destroyImage(buffer.image);
-        device.freeMemory(buffer.memory);
+        if (buffer.local_image) {
+            vmaDestroyImage(instance.GetAllocator(), static_cast<VkImage>(buffer.image), buffer.local_image);
+            vmaDestroyBuffer(instance.GetAllocator(), buffer.staging, buffer.readback);
+        } else {
+            device.destroyImage(buffer.image);
+            device.freeMemory(buffer.memory);
+        }
         // The app and the compositor keep the memory while they use it (reference counted).
         if (buffer.ahb) {
             AHardwareBuffer_release(buffer.ahb);
@@ -406,9 +438,9 @@ int Swapchain::ExportPresentReady() {
     return fd; // -1 is possible too: the semaphore was already signaled
 }
 
-bool Swapchain::Present(u64 deadline_ns, bool non_game) {
+bool Swapchain::Present(u64 deadline_ns, bool non_game, vk::Semaphore timeline, u64 tick) {
     Gow3Stats::WaitTimer timer{Gow3Stats::present_ns};
-    const int fence_fd = ExportPresentReady();
+    const int fence_fd = cpu_output ? -1 : ExportPresentReady();
     ++frame_counter;
     if (client.Connected()) {
         // The previous Presenter::MakeImageBlitFit identified the exact
@@ -419,12 +451,24 @@ bool Swapchain::Present(u64 deadline_ns, bool non_game) {
         // FRAME/RELEASE cookie is opaque. Reserve the top bits for pacing and HUD.
         const u64 cookie = (deadline_ns ? (deadline_ns | (1ULL << 62)) : frame_counter) |
                            (non_game ? (1ULL << 63) : 0);
-        if (!client.SendFrame(generation, image_index, cookie, width, height,
+        if (cpu_output) {
+            StartWorker();
+            {
+                std::lock_guard lock{queue_mutex};
+                jobs.push_back({image_index, cookie, sent_offset, sent_extent, timeline, tick});
+            }
+            cv.notify_one();
+        } else if (!client.SendFrame(generation, image_index, cookie, width, height,
                               fence_fd, sent_offset, sent_extent)) {
             PeerGone();
         }
         // The buffer is the app's until its release.
     } else {
+        if (cpu_output) {
+            const vk::SemaphoreWaitInfo wait{.semaphoreCount=1, .pSemaphores=&timeline, .pValues=&tick};
+            const auto done = instance.GetDevice().waitSemaphores(wait, ~0ULL);
+            ASSERT_MSG(done == vk::Result::eSuccess, "Bachata offscreen wait: {}", vk::to_string(done));
+        }
         // Nobody shows it: the sync file is dropped, the buffer is free at once.
         free_queue.push_back(image_index);
         buffers[image_index].release_fd = -1;
@@ -434,6 +478,113 @@ bool Swapchain::Present(u64 deadline_ns, bool non_game) {
     }
     buffers[image_index].acquire_imported = false;
     return !needs_recreation;
+}
+
+void Swapchain::CreateLocal(Buffer& b) {
+    const auto allocator = instance.GetAllocator();
+    VkImageCreateInfo ci{};
+    ci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    ci.imageType = VK_IMAGE_TYPE_2D;
+    ci.format = VK_FORMAT_R8G8B8A8_UNORM;
+    ci.extent = {width, height, 1};
+    ci.mipLevels = ci.arrayLayers = 1;
+    ci.samples = VK_SAMPLE_COUNT_1_BIT;
+    ci.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+               VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    VmaAllocationCreateInfo ai{};
+    ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+    VkImage image{};
+    auto result = vmaCreateImage(allocator,&ci,&ai,&image,&b.local_image,nullptr);
+    ASSERT_MSG(result == VK_SUCCESS, "Bachata image allocation: {}", int(result));
+    b.image = vk::Image{image};
+    auto [status,view] = instance.GetDevice().createImageView({
+        .image=b.image,.viewType=vk::ImageViewType::e2D,.format=vk::Format::eR8G8B8A8Unorm,
+        .subresourceRange={.aspectMask=vk::ImageAspectFlagBits::eColor,.levelCount=1,.layerCount=1}});
+    ASSERT_MSG(status == vk::Result::eSuccess, "Bachata image view: {}", vk::to_string(status));
+    b.view = view;
+    VkBufferCreateInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bi.size = VkDeviceSize(width)*height*4;
+    bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+    ai.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+    VmaAllocationInfo mapping{};
+    result = vmaCreateBuffer(allocator,&bi,&ai,&b.staging,&b.readback,&mapping);
+    ASSERT_MSG(result == VK_SUCCESS && mapping.pMappedData, "Bachata staging buffer: {}", int(result));
+    b.mapped = mapping.pMappedData;
+}
+
+void Swapchain::RecordReadback(vk::CommandBuffer cmd) {
+    const auto& b = buffers[image_index];
+    const vk::ImageMemoryBarrier src{
+        .srcAccessMask=vk::AccessFlagBits::eMemoryWrite,.dstAccessMask=vk::AccessFlagBits::eTransferRead,
+        .oldLayout=vk::ImageLayout::eGeneral,.newLayout=vk::ImageLayout::eTransferSrcOptimal,
+        .srcQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,
+        .image=b.image,.subresourceRange={.aspectMask=vk::ImageAspectFlagBits::eColor,.levelCount=1,.layerCount=1}};
+    cmd.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,vk::PipelineStageFlagBits::eTransfer,
+                        {},{},{},src);
+    const vk::BufferImageCopy region{
+        .imageSubresource={.aspectMask=vk::ImageAspectFlagBits::eColor,.layerCount=1},
+        .imageExtent={width,height,1}};
+    cmd.copyImageToBuffer(b.image,vk::ImageLayout::eTransferSrcOptimal,vk::Buffer{b.staging},region);
+    const vk::MemoryBarrier host{.srcAccessMask=vk::AccessFlagBits::eTransferWrite,
+                                 .dstAccessMask=vk::AccessFlagBits::eHostRead};
+    cmd.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,vk::PipelineStageFlagBits::eHost,
+                        {},host,{},{});
+}
+
+// Only the presentation thread removes free slots. A slot cannot return until
+// SendFrame and Android RELEASE, so the FIFO is bounded by image_count.
+void Swapchain::StartWorker() {
+    if (worker.joinable()) return;
+    stopping=false;
+    worker=std::thread([this] {
+        for (;;) {
+            std::unique_lock lock{queue_mutex};
+            this->cv.wait(lock,[this]{ return stopping || !jobs.empty(); });
+            if (jobs.empty()) return;
+            auto job=jobs.front();
+            jobs.pop_front();
+            lock.unlock();
+            Deliver(job);
+        }
+    });
+}
+
+void Swapchain::StopWorker() {
+    if (!worker.joinable()) return;
+    {
+        std::lock_guard lock{queue_mutex};
+        stopping=true;
+    }
+    cv.notify_one();
+    worker.join();
+}
+
+void Swapchain::Deliver(const Job& job) {
+    const auto& b=buffers[job.index];
+    const vk::SemaphoreWaitInfo wait{
+        .semaphoreCount=1, .pSemaphores=&job.timeline, .pValues=&job.tick};
+    const auto done = instance.GetDevice().waitSemaphores(wait, ~0ULL);
+    ASSERT_MSG(done == vk::Result::eSuccess, "Bachata frame wait {}: {}", job.tick, vk::to_string(done));
+    const auto result = vmaInvalidateAllocation(instance.GetAllocator(), b.readback, 0,
+                                                VkDeviceSize(width) * height * 4);
+    ASSERT_MSG(result == VK_SUCCESS, "Bachata invalidation: {}", int(result));
+    AHardwareBuffer_Desc desc{};
+    AHardwareBuffer_describe(b.ahb, &desc);
+    void* dst{};
+    const int rc = AHardwareBuffer_lock(b.ahb, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN,
+                                        -1, nullptr, &dst);
+    ASSERT_MSG(!rc && dst && desc.width == width && desc.height == height &&
+               desc.stride >= width && desc.format == AhbFormat, "Bachata AHB mapping: {}", rc);
+    TlouPanvk::CopyRgba(dst, b.mapped, width, height, desc.stride);
+    int fd = -1;
+    const int unlock = AHardwareBuffer_unlock(b.ahb, &fd);
+    ASSERT_MSG(!unlock, "Bachata AHB unlock: {}", unlock);
+    const bool sent = client.SendFrame(generation, job.index, job.cookie, width, height,
+                                       fd, job.offset, job.extent);
+    if (fd >= 0) close(fd);
+    if (!sent) PeerGone();
 }
 
 } // namespace Vulkan

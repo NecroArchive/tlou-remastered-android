@@ -90,46 +90,53 @@ final class BuiltinDrivers {
 
     static final String BACHATA_SHA="68d4eccc1442cb0bef08228c90127388e68bf6087898abc492c717b9a06ca61f";
     static final String BACHATA_NAME="PanVK 3.2 (Bachata)";
+    private static final String BACHATA_LIB="9002ddaf65a16b3a4b404a5004ac6952a075879809415bd01aa0ec93d118b971";
+    private static final String MINEGRAPH_LIB="e894207420d5a166a7c56bccc10dd8361a557c62d7b4216d00757e3749d61aea";
+
     static synchronized void selectBachata(Context context) throws Exception {
         if (!MaliSupport.eligible()) throw new java.io.IOException("Unsupported Mali device");
-        final String sha=BACHATA_SHA;
-        File root=new File(context.getFilesDir(),"drivers");
-        DriverArchive.Installed driver;
-        try {
-            driver=DriverArchive.read(root,sha,Build.VERSION.SDK_INT);
-            DriverArchive.validateLibrary(driver.library);
-        } catch (java.io.IOException missing) {
-            try(InputStream in=context.getAssets().open("drivers/bachata.zip")) {
-                driver=DriverArchive.install(root,in,Build.VERSION.SDK_INT,
-                    file->new DriverArchive.Metadata(BACHATA_NAME,"libvulkan_panfrost.so",35),sha);
-            }
-        }
-        PortSettings.prefs(context).edit().putString("driver_path",driver.library.getAbsolutePath())
-            .putString("driver_name",BACHATA_NAME).apply();
+        activatePanvk(context,true,true);
     }
 
     static synchronized void ensurePanvk(Context context, boolean force) throws Exception {
+        String selected=PortSettings.prefs(context).getString("driver_path","");
+        File root=new File(context.getFilesDir(),"drivers");
+        boolean bachata=!force && MaliSupport.bundled(root,selected,BACHATA_SHA);
+        // Preserve imported selections, including a missing driver which the
+        // launcher will report. A missing bundled file is repaired in place.
+        if(!force && !selected.isEmpty() && !bachata &&
+                !MaliSupport.bundled(root,selected,OnlineDrivers.PANVK.sha))return;
+        activatePanvk(context,bachata,force);
+    }
+
+    private static void activatePanvk(Context context,boolean bachata,boolean force) throws Exception {
         SharedPreferences p=PortSettings.prefs(context);
         String selected=p.getString("driver_path","");
         File root=new File(context.getFilesDir(),"drivers");
-        String sha=OnlineDrivers.PANVK.sha;
-        if(!force && !selected.isEmpty() && new File(selected).isFile() &&
-                !new File(root,sha).equals(new File(selected).getParentFile()))return;
+        String sha=bachata?BACHATA_SHA:OnlineDrivers.PANVK.sha;
+        String librarySha=bachata?BACHATA_LIB:MINEGRAPH_LIB;
+        String name=bachata?BACHATA_NAME:OnlineDrivers.PANVK.name;
         DriverArchive.Installed installed;
         try {
             installed=DriverArchive.read(root,sha,Build.VERSION.SDK_INT);
             DriverArchive.validateLibrary(installed.library);
+            if(!MaliSupport.bundled(root,installed.library.getAbsolutePath(),sha) ||
+                    !MaliSupport.matchesLibrary(installed.library,librarySha))
+                throw new java.io.IOException("Invalid cached PanVK library");
         } catch(java.io.IOException missing) {
-            try(InputStream in=context.getAssets().open("drivers/panvk.zip")) {
+            try(InputStream in=context.getAssets().open(bachata?"drivers/bachata.zip":"drivers/panvk.zip")) {
                 installed=DriverArchive.install(root,in,Build.VERSION.SDK_INT,
-                    file->new DriverArchive.Metadata(OnlineDrivers.PANVK.name,"libvulkan_panfrost.so",35),sha);
+                    file->new DriverArchive.Metadata(name,"libvulkan_panfrost.so",35),sha);
             }
+            if(!MaliSupport.bundled(root,installed.library.getAbsolutePath(),sha) ||
+                    !MaliSupport.matchesLibrary(installed.library,librarySha))
+                throw new java.io.IOException("Bundled PanVK library digest mismatch");
         }
         if(!force && installed.library.getAbsolutePath().equals(selected) &&
-                OnlineDrivers.PANVK.name.equals(p.getString("driver_name","")))return;
+                name.equals(p.getString("driver_name","")))return;
         if(force || selected.equals(p.getString("driver_path",""))) {
             p.edit().putString("driver_path",installed.library.getAbsolutePath())
-                .putString("driver_name",OnlineDrivers.PANVK.name).apply();
+                .putString("driver_name",name).apply();
         }
     }
 

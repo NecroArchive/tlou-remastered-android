@@ -21,11 +21,15 @@
 #pragma once
 
 #ifdef __ANDROID__
+#include <condition_variable>
 #include <deque>
+#include <mutex>
+#include <thread>
 #include <vector>
 #include "gow3_present_client.h"
 #include "common/types.h"
 #include "video_core/renderer_vulkan/vk_common.h"
+#include <vk_mem_alloc.h>
 
 struct AHardwareBuffer;
 
@@ -49,7 +53,9 @@ public:
     /// Takes the next free buffer; false when the buffers must be recreated (0x0 size).
     bool AcquireNextImage();
     /// Hands the current buffer to the app.
-    bool Present(u64 deadline_ns = 0, bool non_game = false);
+    bool Present(u64 deadline_ns, bool non_game, vk::Semaphore timeline, u64 tick);
+    bool CpuOutput() const { return cpu_output; }
+    void RecordReadback(vk::CommandBuffer cmd);
     // Crop rectangle of the game image inside the AHB. Vulkan blits the scene
     // to a centred viewport, leaving black bars already inside the buffer.
     // The Android presentation layer can remove those bars for Fill Screen.
@@ -104,10 +110,33 @@ private:
         vk::Image image{};
         vk::DeviceMemory memory{};
         vk::ImageView view{};
+        VmaAllocation local_image{};
+        VmaAllocation readback{};
+        VkBuffer staging{};
+        void* mapped{};
         int release_fd{-1}; ///< the app's release fence of the last frame, until it is waited on
         bool acquire_imported{false}; ///< release_fd was imported into image_acquired[index]
     };
 
+    struct Job {
+        u32 index;
+        u64 cookie;
+        u32 offset;
+        u32 extent;
+        vk::Semaphore timeline;
+        u64 tick;
+    };
+    bool cpu_output{};
+    bool fifo_mode{};
+    std::mutex queue_mutex;
+    std::condition_variable cv;
+    std::deque<Job> jobs;
+    bool stopping{};
+    std::thread worker;
+    void StartWorker();
+    void StopWorker();
+    void Deliver(const Job& job);
+    void CreateLocal(Buffer& buffer);
     void Destroy();
     void CreateBuffer(u32 index);
     void HandleRelease(Gow3Present::Release& release);

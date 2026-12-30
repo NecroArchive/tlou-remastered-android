@@ -924,12 +924,18 @@ void Presenter::PresentLoadingFrame() {
             vk::AccessFlagBits::eColorAttachmentWrite, {});
     SubmitInfo info{};
     AddImageAcquiredWait(info, swapchain.GetImageAcquiredSemaphore());
-    info.AddSignal(swapchain.GetPresentReadySemaphore());
+#ifdef __ANDROID__
+    const auto output_tick = present_scheduler.CurrentTick();
+    if (swapchain.CpuOutput()) swapchain.RecordReadback(cmdbuf);
+    else
+#endif
+        info.AddSignal(swapchain.GetPresentReadySemaphore());
     present_scheduler.Flush(info);
     {
         std::scoped_lock present_lock{PresentLock(instance)};
 #ifdef __ANDROID__
-        swapchain.Present(0, true);
+        swapchain.Present(0, true,
+            present_scheduler.GetWorkSemaphore()->Handle(), output_tick);
 #else
         swapchain.Present();
 #endif
@@ -1134,7 +1140,12 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
         SubmitInfo info{};
         AddImageAcquiredWait(info, swapchain.GetImageAcquiredSemaphore());
         info.AddWait(frame->ready_semaphore, frame->ready_tick);
-        info.AddSignal(swapchain.GetPresentReadySemaphore());
+#ifdef __ANDROID__
+        const auto output_tick = scheduler.CurrentTick();
+        if (swapchain.CpuOutput()) swapchain.RecordReadback(cmdbuf);
+        else
+#endif
+            info.AddSignal(swapchain.GetPresentReadySemaphore());
         if (!generated) info.AddSignal(frame->present_done);
         scheduler.Flush(info);
 
@@ -1142,7 +1153,8 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
         {
             std::scoped_lock present_lock{PresentLock(instance)};
 #ifdef __ANDROID__
-            const bool shown = swapchain.Present(deadline, generated || is_reusing_frame || !is_game_frame);
+            const bool shown = swapchain.Present(deadline, generated || is_reusing_frame || !is_game_frame,
+                scheduler.GetWorkSemaphore()->Handle(), output_tick);
 #else
             const bool shown = swapchain.Present();
 #endif

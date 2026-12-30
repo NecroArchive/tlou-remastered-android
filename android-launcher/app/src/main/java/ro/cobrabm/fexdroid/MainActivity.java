@@ -851,7 +851,7 @@ public final class MainActivity extends Activity {
                 BuiltinDrivers.selectBachata(this);
                 update(TlouLanguage.t(this,"Driver instalado")+" • "+BuiltinDrivers.BACHATA_NAME);
             }))
-            .setPositiveButton(TlouLanguage.t(this,"Usar PanVK"), (d,w)->task("Importando driver…",()->{
+            .setPositiveButton("MineGraph PanVK", (d,w)->task("Importando driver…",()->{
                 BuiltinDrivers.ensurePanvk(this,true);
                 update(TlouLanguage.t(this,"Driver instalado")+" • "+OnlineDrivers.PANVK.name);
             }))

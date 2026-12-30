@@ -1,0 +1,94 @@
+name: TLOU Mali Bachata native checks
+on:
+  push:
+    branches: [integration/tlou-mali-bachata-r6]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: tlou-bachata-native-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      TLOU_JOBS: '3'
+      TLOU_ANDROID_API: '30'
+      TLOU_CPU_BACKEND: 'aot'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Verify isolated application identity
+        run: |
+          grep -Fq "applicationId 'com.daedalus.tlou.remastered.daedalus'" android-launcher/app/build.gradle
+          bash -n android/bionic/package_daedalus_030.sh
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.14.3'
+          cache-read-only: true
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0 ndk;29.0.14206865'
+      - uses: mamba-org/setup-micromamba@v2
+        with:
+          environment-file: ci/environment.yml
+          cache-environment: false
+          init-shell: bash
+      - name: Test queue, staging copy and affinity policies
+        run: |
+          python3 gow3_pc/tests/test_tlou_bachata.py -v
+          cc -O2 -std=c11 -Wall -Wextra -Werror -pthread gow3_pc/tests/test_android_cpu_policy.c -o /tmp/tlou-cpu-policy
+          /tmp/tlou-cpu-policy
+      - name: Compile Android launcher without packaging
+        working-directory: android-launcher
+        run: gradle --no-daemon :app:compileReleaseJavaWithJavac
+      - name: Restore pinned Bionic native dependencies read-only
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            .local-deps/android/bionic-prefix
+            .local-deps/android/bionic-src
+            .local-deps/android/bionic-build
+            .local-deps/FEX
+            ~/.cache/ccache
+          key: tlou-bionic-arm64-v2-${{ runner.os }}-${{ hashFiles('android/bionic/build_deps.sh', 'android/bionic/build_fex.sh') }}
+      - name: Set native cross-compiler environment
+        shell: bash -el {0}
+        run: |
+          bash ci/setup-deps.sh "$CONDA_PREFIX"
+          echo "TLOU_BIONIC_HEADERS=$CONDA_PREFIX" >> "$GITHUB_ENV"
+          echo "TLOU_NDK=$ANDROID_HOME/ndk/29.0.14206865" >> "$GITHUB_ENV"
+      - name: Build current Bionic dependency libraries
+        shell: bash -el {0}
+        run: bash android/bionic/build_deps.sh
+      - name: Build real ARM64 AOT CPU (never build or stage FEX CPU)
+        shell: bash -el {0}
+        run: |
+          set -euo pipefail
+          bash android/bionic/build_aot_cpu.sh
+          mkdir -p out/android-bionic/lib
+          cp out/android-bionic/aot-backend/libgow3cpu.so out/android-bionic/lib/libgow3cpu.so
+          cp "$TLOU_NDK/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" out/android-bionic/lib/
+          cmp out/android-bionic/aot-backend/libgow3cpu.so out/android-bionic/lib/libgow3cpu.so
+      - name: Build source-native Vulkan renderer
+        shell: bash -el {0}
+        run: |
+          bash android/bionic/build_gpu.sh --configure-only
+          bash android/bionic/build_gpu.sh
+      - name: Link the actual native TLOU executable AGAINST AOT CPU
+        shell: bash -el {0}
+        run: bash android/bionic/build_runtime.sh --link-only
+      - name: Check CPU output integration in the ARM64 library
+        run: |
+          grep -aFq 'TLOU R6 Bachata ordered CPU AHB' out/android-bionic/lib/libgow3gpu.so
+          grep -aFq 'TLOU PanVK R5 depth' out/android-bionic/lib/libgow3gpu.so

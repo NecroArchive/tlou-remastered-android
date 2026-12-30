@@ -18,6 +18,7 @@
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/page_manager.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
+#include "video_core/renderer_vulkan/tlou_panvk.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_wait_diagnostics.h"
@@ -1918,11 +1919,15 @@ void TextureCache::GarbageCollectImages() {
             ? (aggresive ? 96 : pressured ? 32 : 10)
             : (aggresive ? 40 : pressured ? 20 : 10);
     };
+    // Preserve TLOU's headroom, low-RAM quotas and critical fallback. While
+    // pressured, spend the first pass on images without a GPU write-back.
+    bool clean_first = Vulkan::TlouPanvk::Bachata(instance.GetVendorID()) &&
+                       total_used_memory >= pressure_gc_memory;
+    size_t probes = 0;
     const auto clean_up = [&](ImageId image_id) {
-        if (num_deletions == 0) {
-            return true;
-        }
-        --num_deletions;
+        if (num_deletions == 0 || (clean_first && probes == 0)) return true;
+        if (clean_first) --probes;
+        else --num_deletions;
         auto& image = slot_images[image_id];
         // Never evict an image touched in the current submission, even
         // after a long CPU stall advances the wall-clock LRU.
@@ -1935,9 +1940,8 @@ void TextureCache::GarbageCollectImages() {
             // This is a workaround for now. We can't handle non-linear image downloads.
             return false;
         }
-        if (download && !pressured) {
-            return false;
-        }
+        if (download && (!pressured || clean_first)) return false;
+        if (clean_first) --num_deletions;
         if (download) {
             // gow3: synchronously, while the image still protects its pages. A deferred
             // write-back landed after FreeImage had unprotected them, over whatever the game
@@ -1964,9 +1968,16 @@ void TextureCache::GarbageCollectImages() {
     // Try to remove anything old enough and not high priority.
     const u64 age_now = image_wall_age ? image_lru_tick : gc_tick;
     configure(false);
+    if (clean_first) probes = num_deletions + 8;
     if (age_now >= ticks_to_destroy)
         lru_cache.ForEachItemBelow(age_now - ticks_to_destroy, clean_up);
 
+    if (clean_first) {
+        clean_first = false;
+        if (num_deletions && total_used_memory >= pressure_gc_memory &&
+            total_used_memory < critical_gc_memory && age_now >= ticks_to_destroy)
+            lru_cache.ForEachItemBelow(age_now - ticks_to_destroy, clean_up);
+    }
     if (total_used_memory >= critical_gc_memory) {
         // If we are still over the critical limit, run an aggressive GC
         configure(true);

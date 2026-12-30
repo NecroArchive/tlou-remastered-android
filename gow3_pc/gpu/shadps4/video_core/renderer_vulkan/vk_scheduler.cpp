@@ -926,6 +926,15 @@ void Scheduler::AllocateWorkerCommandBuffers() {
 }
 
 void Scheduler::SubmitExecution(SubmitInfo& info) {
+#ifdef __ANDROID__
+    // Each scheduler serializes its own submissions. Wait only for previous
+    // signals on this timeline, before taking the device-wide queue mutex.
+    if (TlouPanvk::Bachata(instance.GetVendorID())) {
+        const u64 target = TlouPanvk::WaitBeforeSubmit(work_semaphore.CurrentTick(),
+                                                        work_semaphore.KnownGpuTick());
+        if (target) work_semaphore.Wait(target);
+    }
+#endif
     std::unique_lock lk{submit_mutex, std::try_to_lock};
     if (!lk.owns_lock()) {
         if (count_lock_waits) {

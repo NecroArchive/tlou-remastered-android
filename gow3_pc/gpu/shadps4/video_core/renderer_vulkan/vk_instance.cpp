@@ -471,10 +471,12 @@ bool Instance::CreateDevice() {
                available_extensions.end();
     };
 #ifdef __ANDROID__
-    for (const char* extension : {VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME,
-                                  VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME,
-                                  VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME}) {
-        require(add_extension(extension), extension);
+    if (!TlouPanvk::Bachata(properties.vendorID)) {
+        for (const char* extension : {VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME,
+                                      VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME,
+                                      VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME}) {
+            require(add_extension(extension), extension);
+        }
     }
 #else
     require(add_extension(VK_KHR_SWAPCHAIN_EXTENSION_NAME), VK_KHR_SWAPCHAIN_EXTENSION_NAME);

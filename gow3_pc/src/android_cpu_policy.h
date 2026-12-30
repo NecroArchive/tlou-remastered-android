@@ -190,6 +190,17 @@ static inline void tlou_cpu_policy_apply(const char *role,int critical) {
     if (!CPU_COUNT(&wanted) || sched_getaffinity(0,sizeof(current),&current)) return;
     int result=0;
     if (memcmp(&current,&wanted,sizeof(current))) result=sched_setaffinity(0,sizeof(wanted),&wanted);
+    // Android can shrink a cpuset between startup and thread creation. A
+    // failed preferred mask may only fall back inside the original grant.
+    if (result && errno == EINVAL) {
+        const char *bachata=getenv("TLOU_BACHATA_CSF");
+        if (bachata && !strcmp(bachata,"1") && !sched_getaffinity(0,sizeof(current),&current)) {
+            cpu_set_t fallback;
+            CPU_AND(&fallback,&baseline,&current);
+            if (CPU_COUNT(&fallback)) result=sched_setaffinity(0,sizeof(fallback),&fallback);
+            else errno=EINVAL;
+        }
+    }
     int error=result ? errno : 0;
     if (role) {
         cpu_set_t actual;char text[CPU_SETSIZE*6];

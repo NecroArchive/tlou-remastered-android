@@ -515,12 +515,13 @@ public final class GameActivity extends Activity {
                 }
                 if(MaliSupport.isPanvk(custom.getName(),PortSettings.prefs(this).getString("driver_name",""))) {
                     if(!panvkDevice && !MaliSupport.eligible()) throw new IllegalStateException("Unsupported PanVK device");
-                    File driverDirectory=custom.getParentFile();
-                    boolean bachata=driverDirectory!=null &&
-                        BuiltinDrivers.BACHATA_SHA.equals(driverDirectory.getName());
+                    File panvkRoot=new File(getFilesDir(),"drivers");
+                    boolean bachata=MaliSupport.bundled(panvkRoot,driver,BuiltinDrivers.BACHATA_SHA);
+                    boolean minegraph=MaliSupport.bundled(panvkRoot,driver,OnlineDrivers.PANVK.sha);
                     MaliSupport.configure(env,bachata);
-                    RunLog.write(this,bachata ? "PanVK R5 Bachata 3.2 • threaded submit off" :
-                        "PanVK R5 • MineGraph compatibility profile");
+                    RunLog.write(this,bachata ? "TLOU R6 Bachata 3.2 • CPU AHB • 2 envios • 1 compilador" :
+                        minegraph ? "TLOU R6 MineGraph PanVK • AHB direto" :
+                        "TLOU R6 PanVK importado • AHB direto");
                 }
                 env.put("GOW3_VULKAN_DRIVER",custom.getAbsolutePath());
                 env.put("TLOU_ADRENOTOOLS_HOOK_DIR",getApplicationInfo().nativeLibraryDir);
